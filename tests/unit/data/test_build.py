@@ -1,200 +1,180 @@
-"""Building the data side from config: schema from tasks, source by suffix, transforms."""
+"""Declarations become data objects: encoders from tasks and preprocessing, a module from the data section."""
 
 from __future__ import annotations
 
-import logging
+from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import Any, cast
 
-import numpy as np
+import pandas as pd
 import pytest
+from torch.utils.data import Dataset
 
-from src.core import Geometry, Sample, Stage
-from src.data import ImageLoader, LabelTargetEncoder, MaskTargetEncoder, TableDataModule
-from src.data.build import build_transforms
-from tests.support.configs import disk_config, disk_data, pipeline_of, resizing_transforms, schema_of
-from tests.support.datasets import write_dataset
+from src.config import ComponentConfig
+from src.core import DatasetInfo, Geometry, Sample
+from src.data import DataModule, StandardPreprocessor
+from src.data.build import build_data_module, build_preprocessor, build_target_encoder
+from src.data.encoders import IdentityEncoder, LabelEncoder, ScalarEncoder
+from src.data.table import TableDataModule
+from tests.support.declarations import CLASSES, component, preprocessing_config, task_config
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-
-class VectorLoader:
-    """A non-pixel input for these tests: geometry NONE, resolvable by ``_target_``."""
-
-    geometry: ClassVar[Geometry] = Geometry.NONE
-
-    def __call__(self, value: Any) -> np.ndarray:
-        return np.full(4, 1.0, dtype=np.float32)
+PREPROCESSING = preprocessing_config()
+task = task_config
 
 
-def plain_vector() -> Callable[[Any], np.ndarray]:
-    """A loader that is only a function: no class, so nowhere to declare a geometry."""
-    return lambda value: np.full(4, 1.0, dtype=np.float32)
+class TestTargetEncoder:
+    def test_the_kind_default_serves_when_nothing_is_declared(self) -> None:
+        encoder = build_target_encoder("species", task(classes=CLASSES), ComponentConfig(name="label"))
+
+        assert isinstance(encoder, LabelEncoder) and encoder.info.num_classes == 2
+
+    def test_a_kind_whose_vocabulary_the_training_split_settles_needs_no_declared_classes(self) -> None:
+        """Identities are learned rather than written, so a run naming fifty thousand of them names none.
+
+        This is also what keeps the closed arrangement expressible: a run that wants the vocabulary
+        pinned declares `target_encoder: label` with `classes`, and the row below still refuses the pair
+        this one leaves out.
+        """
+        encoder = build_target_encoder("identity", task(), ComponentConfig(name="identity"))
+
+        assert isinstance(encoder, IdentityEncoder)
+
+    def test_a_declared_encoder_wins_over_the_default(self) -> None:
+        assert isinstance(
+            build_target_encoder("age", task(target_encoder="scalar"), ComponentConfig(name="label")), ScalarEncoder
+        )
+
+    def test_classes_may_come_from_a_file(self, tmp_path: Path) -> None:
+        (tmp_path / "classes.txt").write_text("cat\n\ndog\n")
+
+        encoder = build_target_encoder(
+            "species", task(classes={"file": str(tmp_path / "classes.txt")}), ComponentConfig(name="label")
+        )
+
+        assert encoder.info.classes == {0: "cat", 1: "dog"}
+
+    @pytest.mark.parametrize(
+        ("declared", "default", "reason"),
+        [
+            pytest.param(
+                {"target_encoder": {"name": "label", "classes": {0: "x"}}},
+                "label",
+                "on the task",
+                id="classes inside the encoder",
+            ),
+            pytest.param({}, "label", "declare classes", id="vocabulary without classes"),
+            pytest.param(
+                {"classes": {0: "x"}, "target_encoder": "scalar"}, None, "no vocabulary", id="classes nobody reads"
+            ),
+            pytest.param({}, None, "no default", id="no encoder at all"),
+        ],
+    )
+    def test_refuses_a_vocabulary_declared_in_the_wrong_place(
+        self, declared: dict[str, Any], default: str | None, reason: str
+    ) -> None:
+        with pytest.raises(ValueError, match=reason):
+            build_target_encoder("t", task(**declared), ComponentConfig(name=default) if default else None)
 
 
-def test_a_loader_declaring_no_geometry_is_treated_as_a_picture_and_the_run_says_so(
-    dataset_root: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The port admits a plain callable, which carries no geometry, and the pipeline then treats the
-    column as pixels. Substituting that default is allowed; substituting it silently is not."""
-    data = disk_data(dataset_root)
-    data["inputs"] = dict(data["inputs"]) | {
-        "vector": {"column": "label", "loader": {"_target_": "tests.unit.data.test_build.plain_vector"}}
-    }
-    with caplog.at_level(logging.INFO, logger="src.data.build"):
-        schema = schema_of(disk_config(dataset_root, data=data))
+class TestPreprocessor:
+    def test_inputs_come_from_preprocessing_and_targets_from_tasks(self) -> None:
+        tasks = {"species": task(classes=CLASSES), "age": task(target_column="age", target_encoder="scalar")}
 
-    assert schema.inputs["vector"].geometry is Geometry.IMAGE
-    assert "'vector'" in caplog.text and "geometry" in caplog.text
+        built = build_preprocessor(PREPROCESSING, tasks, {"species": ComponentConfig(name="label")})
 
+        assert isinstance(built, StandardPreprocessor)
+        assert set(built.inputs) == {"image"} and set(built.targets) == {"species", "age"}
+        assert built.geometries == {
+            "inputs": {"image": Geometry.IMAGE},
+            # Published rather than filtered: what a pipeline can carry is the pipeline's to decide.
+            "targets": {"species": Geometry.NONE, "age": Geometry.NONE},
+            "auxiliary_inputs": {},
+        }
 
-def test_the_schema_takes_targets_from_tasks_and_inputs_from_data(dataset_root: Path) -> None:
-    """A target column is declared once, in the task that owns it."""
-    schema = schema_of(disk_config(dataset_root))
+    def test_a_task_without_a_target_gets_no_encoder(self) -> None:
+        built = build_preprocessor(PREPROCESSING, {"align": task_config(kind="contrastive", target_column=None)}, {})
 
-    assert set(schema.inputs) == {"image"}
-    assert set(schema.targets) == {"label"}
-    assert isinstance(schema.inputs["image"].loader, ImageLoader)
-    assert isinstance(schema.targets["label"].encoder, LabelTargetEncoder)
+        assert isinstance(built, StandardPreprocessor) and built.targets == {}
 
+    def test_a_declared_cache_is_attached(self) -> None:
+        built = build_preprocessor(preprocessing_config(cache={"name": "ram", "max_gib": 0.01}), {}, {})
 
-def test_the_source_format_is_inferred_from_the_suffix(dataset_root: Path) -> None:
-    assert isinstance(pipeline_of(disk_config(dataset_root)), TableDataModule)
+        assert isinstance(built, StandardPreprocessor) and built.cache is not None
 
 
-def test_an_unknown_suffix_lists_the_registered_formats(dataset_root: Path) -> None:
-    config = disk_config(dataset_root, data=disk_data(dataset_root, source="a.parquet"))
+class TestDataModule:
+    @pytest.fixture
+    def rows(self, tmp_path: Path) -> Path:
+        pd.DataFrame({"image_path": ["a.png"] * 4, "species": ["cat", "dog"] * 2}).to_csv(
+            tmp_path / "rows.csv", index=False
+        )
+        return tmp_path / "rows.csv"
 
-    with pytest.raises(LookupError, match="csv"):
-        pipeline_of(config)
+    @pytest.fixture
+    def preprocessor(self) -> StandardPreprocessor:
+        built = build_preprocessor(PREPROCESSING, {"species": task(classes=CLASSES)}, {"species": component("label")})
+        assert isinstance(built, StandardPreprocessor)
+        return built
 
-
-def test_an_explicit_format_overrides_the_suffix(dataset_root: Path) -> None:
-    source = {"path": str(dataset_root / "annotations.csv"), "format": "csv"}
-    data = disk_data(dataset_root, source=source)
-
-    assert isinstance(pipeline_of(disk_config(dataset_root, data=data)), TableDataModule)
-
-
-def test_each_source_carries_its_own_format(dataset_root: Path) -> None:
-    """A run may combine datasets stored differently; one setting for all could not say that."""
-    sources = [
-        {"path": str(dataset_root / "annotations.csv"), "format": "csv"},
-        str(dataset_root / "annotations.csv"),
-    ]
-    data = disk_data(dataset_root, source=sources)
-
-    assert isinstance(pipeline_of(disk_config(dataset_root, data=data)), TableDataModule)
-
-
-def test_setup_returns_the_facts_the_encoders_learned(dataset_root: Path) -> None:
-    """The facts are a value handed back, not a bag filled behind the caller's back."""
-    facts = pipeline_of(disk_config(dataset_root)).setup()
-
-    assert facts["label"].num_classes == 2
-
-
-def test_target_geometries_are_derived_from_the_encoders_never_configured(tmp_path: Path) -> None:
-    """The transform learns how each target rides geometry from the schema, not from YAML."""
-    write_dataset(tmp_path, masks=True)
-    config = disk_config(
-        tmp_path,
-        tasks={
-            "mask": {
-                "kind": "segmentation",
-                "target": "mask",
-                "classes": {0: "a", 1: "b", 2: "c"},
-                "target_encoder": {"name": "mask", "root": str(tmp_path)},
+    def test_the_table_grammar_is_translated(self, rows: Path, preprocessor: StandardPreprocessor) -> None:
+        declared = component(
+            {
+                "name": "table",
+                "source": str(rows),
+                "inputs": {"image": {"column": "image_path"}},
+                "split": {"train": 0.5, "val": 0.5, "seed": 1},
             }
-        },
-    )
-    schema = schema_of(config)
+        )
 
-    transforms = build_transforms(config.transforms, schema)
+        module = build_data_module(declared, preprocessor=preprocessor, targets={"species": "species"}, transforms={})
+        module.setup(("train", "val"))
 
-    assert isinstance(schema.targets["mask"].encoder, MaskTargetEncoder)
-    sample = Sample(
-        inputs={"image": np.zeros((32, 32, 3), np.uint8)},
-        targets={"mask": np.zeros((32, 32), np.int64)},
-    )
-    transformed = transforms[Stage.TRAIN](sample)
-    assert transformed.targets["mask"].shape == (16, 16)  # resized together with the image
+        assert isinstance(module, TableDataModule) and module.info.splits == ("train", "val")
 
+    def test_pre_divided_sources_by_split_name(self, rows: Path, preprocessor: StandardPreprocessor) -> None:
+        declared = component(
+            {
+                "name": "table",
+                "source": {"train": str(rows), "val": {"path": str(rows), "format": "csv"}},
+                "inputs": {"image": "image_path"},
+            }
+        )
 
-def test_no_transforms_section_means_no_transforms(dataset_root: Path) -> None:
-    config = disk_config(dataset_root, transforms=None)
+        module = build_data_module(declared, preprocessor=preprocessor, targets={}, transforms={})
+        module.setup(("val",))
 
-    assert build_transforms(config.transforms, schema_of(config)) == {}
+        assert module.info.splits == ("val",)
 
+    def test_a_custom_module_receives_the_same_facts(self, preprocessor: StandardPreprocessor) -> None:
+        declared = component({"_target_": "tests.unit.data.test_build.Recording", "flag": True})
 
-@pytest.mark.parametrize(("missing", "taken_from"), [(Stage.TEST, Stage.VAL), (Stage.VAL, Stage.TEST)])
-def test_a_missing_eval_pipeline_takes_the_other_eval_stages_and_says_so(
-    dataset_root: Path, missing: Stage, taken_from: Stage, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Evaluation is declared once: the two eval stages complete each other, out loud."""
-    declared = {stage: pipeline for stage, pipeline in resizing_transforms().items() if stage != missing}
-    config = disk_config(dataset_root, transforms=declared)
+        module = build_data_module(
+            declared, preprocessor=preprocessor, targets={"t": "c"}, transforms={"train": lambda s: s}
+        )
 
-    with caplog.at_level(logging.INFO, logger="src.data.build"):
-        built = build_transforms(config.transforms, schema_of(config))
-
-    assert built[missing] is built[taken_from]
-    assert any(str(missing) in record.message and str(taken_from) in record.message for record in caplog.records)
-
-
-def test_a_train_pipeline_without_an_eval_pipeline_is_refused_by_name(dataset_root: Path) -> None:
-    """A train-only section would evaluate on pictures that were never resized or normalised — in silence."""
-    config = disk_config(dataset_root, transforms={"train": resizing_transforms()["train"]})
-
-    with pytest.raises(ValueError, match="val"):
-        build_transforms(config.transforms, schema_of(config))
+        assert (
+            isinstance(module, Recording)
+            and module.received["flag"] is True
+            and module.received["targets"] == {"t": "c"}
+        )
 
 
-def test_a_sources_own_transforms_are_taken_as_declared(dataset_root: Path) -> None:
-    """A source overrides only the stages it names; the rule above is the experiment section's."""
-    data = disk_data(dataset_root)
-    data["source"] = {"path": data["source"], "transforms": {"train": resizing_transforms(8)["train"]}}
-    config = disk_config(dataset_root, data=data)
+class Recording(DataModule):
+    """A module of one's own, reached by `_target_`: it records what the builder handed it."""
 
-    module = pipeline_of(config)
-    module.setup()
+    def __init__(self, **received: Any) -> None:
+        self.received = received
 
-    assert module.dataset(Stage.VAL) is not None  # built as declared: no refusal, nothing completed
+    @property
+    def preprocessor(self) -> StandardPreprocessor:
+        return cast(StandardPreprocessor, self.received["preprocessor"])
 
+    @property
+    def info(self) -> DatasetInfo:
+        return self.preprocessor.info
 
-def test_a_non_pixel_input_never_enters_the_pipeline_and_reaches_the_batch_untouched(
-    dataset_root: Path,
-) -> None:
-    """The filter the targets side already has, applied to inputs: a NONE-geometry
-    column is left out rather than handed to albumentations as a fake picture."""
-    data = disk_data(dataset_root)
-    data["inputs"] = dict(data["inputs"]) | {
-        "embedding": {"column": "label", "loader": {"_target_": "tests.unit.data.test_build.VectorLoader"}}
-    }
-    config = disk_config(dataset_root, data=data)
-    schema = schema_of(config)
-    transforms = build_transforms(config.transforms, schema)
+    def setup(self, splits: Sequence[str]) -> None:
+        return None
 
-    sample = Sample(
-        inputs={"image": np.zeros((32, 32, 3), np.uint8), "embedding": np.full(4, 1.0, np.float32)},
-        targets={"label": 0},
-    )
-    transformed = transforms[Stage.TRAIN](sample)
-
-    assert transformed.inputs["embedding"].shape == (4,)  # untouched: never resized, never normalised
-
-
-@pytest.mark.parametrize(
-    ("classes", "why"),
-    [({0: "cat", 2: "dog"}, "missing: 1"), ({0: "cat", 1: "cat"}, "duplicated")],
-)
-def test_a_broken_vocabulary_is_refused_where_its_encoder_is_built_naming_the_task(
-    dataset_root: Path, classes: dict[int, str], why: str
-) -> None:
-    """The index space is the encoder's contract, so the encoder is the one place it is checked — and
-    the refusal names the task, which the encoder alone cannot know."""
-    tasks = {"label": {"kind": "classification", "target": "label", "classes": classes}}
-
-    with pytest.raises(ValueError, match=rf"Task 'label'.*{why}"):
-        schema_of(disk_config(dataset_root, tasks=tasks))
+    def dataset(self, split: str) -> Dataset[Sample]:
+        raise LookupError(split)

@@ -1,5 +1,6 @@
 # @package _global_
-# One TorchScript artifact in {run.directory}/export/, verified against the model it came from.
-# Triton's `pytorch_libtorch` backend loads this file directly.
+# The one format libtorch loads from C++ — Triton's `pytorch_libtorch` backend among others.
+# Written by tracing, so its batch axis is generalized out of the example rather than declared; export
+# proves it at a second size for exactly that reason.
 export:
-  - {name: torchscript}
+  - name: torchscript

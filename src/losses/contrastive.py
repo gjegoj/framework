@@ -1,121 +1,79 @@
-"""Contrastive criteria over stacked view embeddings ``[B, N, D]``, supervised in-batch."""
+"""Learning from the batch itself: two draws of one sample belong together, and every other pair does not."""
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
-from torch import nn
-from torch.nn import functional
+from torch import Tensor, nn
+from torch.nn.functional import cross_entropy, normalize
 
-from src.losses.base import WrappedCriterion, split_views
-from src.losses.registry import criterion_registry
+from src.core import LossOutput
+from src.losses.base import Loss
+from src.losses.registry import loss_registry
 
-if TYPE_CHECKING:
-    from torch import Tensor
-
-
-def _normalized_pair(logits: Tensor, owner: str) -> tuple[Tensor, Tensor]:
-    """The ``[B, 2, D]`` pair as L2-normalized views — what similarity losses consume."""
-    first, second = split_views(logits, 2, owner)
-    return functional.normalize(first, dim=-1), functional.normalize(second, dim=-1)
+PAIR = 2
+"""How many draws this objective reads. A third has no place in a similarity matrix of two sides."""
 
 
-class InfoNceLoss(nn.Module):
-    """Symmetric InfoNCE over in-batch pairs — the CLIP objective.
+@loss_registry.register("info_nce")
+class InfoNce(Loss):
+    """A sample's two answers against every other sample's, both ways round — the CLIP objective.
 
-    Cross-entropy against the diagonal of the similarity matrix, averaged over both
-    directions. The input is ``[B, N, D]`` from a multi-view or multi-stream backbone; the
-    ``target`` argument is ignored — supervision *is* the in-batch diagonal.
+    What supervises it is the batch: the answer that came from the same sample is the right one and the
+    rest of the batch is wrong, so the target is which row a sample is, and a run needs no column for
+    it. Both directions are scored and averaged, because a matrix read one way only makes one side of
+    every pair responsible for the match.
+
+    Where the two answers came from is not this objective's business and is deliberately not asked.
+    Drawing one picture twice and pairing a picture with its caption arrive here as the same thing —
+    twice as many rows as the batch has samples, a sample's own adjacent — which is why the pairing
+    this library is named for needed nothing added here.
+
+    The comparison is between *directions*: the vectors are normalised here rather than by whatever
+    produced them. A backbone that normalised would be answering for an objective it does not know it
+    has, and the same features feed a head, a metric and an export that each want them as they are.
+
+    The temperature is learned, as CLIP's is, and kept as the log of the scale so that it stays
+    positive without being clamped. It is a parameter of the objective, so it is optimized and written
+    into the checkpoint with the run rather than beside it — the arrangement an angular margin already
+    uses here.
 
     Parameters:
-        temperature (float): Initial softmax temperature; a learnable log-scale, as in CLIP.
+        temperature: What the similarities are divided by before they are read as a distribution; the
+            value the scale starts from, and a run learns on from there.
     """
 
+    reads_per_sample: int = PAIR
+    """Two, which is what `_two_draws` recovers below and what a head declared over a pair is checked against."""
+
     def __init__(self, temperature: float = 0.07) -> None:
+        if temperature <= 0:
+            raise ValueError(f"A temperature divides the similarities, so it is positive; got {temperature}.")
         super().__init__()
         self.log_scale = nn.Parameter(torch.tensor(math.log(1.0 / temperature)))
 
-    def forward(self, logits: Tensor, target: Tensor) -> Tensor:
-        first, second = _normalized_pair(logits, type(self).__name__)
-        similarities = first @ second.T * self.log_scale.exp()
-        labels = torch.arange(similarities.shape[0], device=similarities.device)
-        return (functional.cross_entropy(similarities, labels) + functional.cross_entropy(similarities.T, labels)) / 2
+    def forward(self, outputs: Tensor, targets: Tensor) -> LossOutput:
+        first, second = self._two_draws(outputs, len(targets))
+        similarity = normalize(first, dim=-1) @ normalize(second, dim=-1).T * self.log_scale.exp()
+        both_ways = cross_entropy(similarity, targets) + cross_entropy(similarity.T, targets)
+        return self.reported(both_ways / PAIR)
 
+    def _two_draws(self, outputs: Tensor, samples: int) -> tuple[Tensor, Tensor]:
+        """The pair to compare, recovered from the rows alone, or a refusal naming both ways to make one.
 
-@criterion_registry.register("infonce")
-class InfoNceCriterion(WrappedCriterion):
-    """InfoNCE as a criterion.
-
-    Parameters:
-        **kwargs: Forwarded verbatim to :class:`InfoNceLoss` (``temperature``).
-    """
-
-    part_name: ClassVar[str] = "infonce"
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(InfoNceLoss(**kwargs))
-
-
-class SigLipLoss(nn.Module):
-    """Pairwise sigmoid loss — the SigLIP objective.
-
-    Every pair is scored independently (positive on the diagonal, negative elsewhere), so no
-    batch-wide softmax is needed. Scale and bias are learnable, initialized as in the paper.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.log_scale = nn.Parameter(torch.tensor(math.log(10.0)))
-        self.bias = nn.Parameter(torch.tensor(-10.0))
-
-    def forward(self, logits: Tensor, target: Tensor) -> Tensor:
-        first, second = _normalized_pair(logits, type(self).__name__)
-        pairwise = first @ second.T * self.log_scale.exp() + self.bias
-        labels = 2 * torch.eye(pairwise.shape[0], device=pairwise.device) - 1
-        return -functional.logsigmoid(labels * pairwise).mean()
-
-
-@criterion_registry.register("siglip")
-class SigLipCriterion(WrappedCriterion):
-    """SigLIP as a criterion."""
-
-    part_name: ClassVar[str] = "siglip"
-
-    def __init__(self) -> None:
-        super().__init__(SigLipLoss())
-
-
-class TripletLoss(nn.Module):
-    """Triplet margin loss over ``[B, 3, D]`` anchor/positive/negative views.
-
-    Views are consumed raw — the margin is defined in the embedding space the backbone
-    produces, so no normalization is applied.
-
-    Parameters:
-        **kwargs: Forwarded verbatim to ``nn.TripletMarginLoss`` (``margin``, ``p``, ``swap``, ...).
-    """
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__()
-        self._distance = nn.TripletMarginLoss(**kwargs)
-
-    def forward(self, logits: Tensor, target: Tensor) -> Tensor:
-        anchor, positive, negative = split_views(logits, 3, type(self).__name__)
-        result: Tensor = self._distance(anchor, positive, negative)
-        return result
-
-
-@criterion_registry.register("triplet")
-class TripletCriterion(WrappedCriterion):
-    """Triplet margin as a criterion.
-
-    Parameters:
-        **kwargs: Forwarded verbatim to :class:`TripletLoss`.
-    """
-
-    part_name: ClassVar[str] = "triplet"
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(TripletLoss(**kwargs))
+        Nothing declares the number of answers here. The target says how many samples the batch holds
+        and the rows say how many answers came back, and whatever produced them left a sample's own next
+        to each other — so the two are the halves of one unflattening, and a run answering some other
+        number of times is a run this objective cannot read.
+        """
+        if outputs.ndim != 2 or outputs.shape[0] != samples * PAIR:
+            raise ValueError(
+                f"This objective reads two answers for every sample: {samples} samples should have "
+                f"answered with {samples * PAIR} rows, and it was handed {list(outputs.shape)}. Two come "
+                f"either from one input drawn twice — `MultiViewTransform(views: {PAIR})` under a "
+                f"`multiview` backbone — or from two inputs read side by side, a `multiencoder` backbone "
+                f"under a head declared over both its streams."
+            )
+        drawn = outputs.unflatten(0, (samples, PAIR))
+        return drawn[:, 0], drawn[:, 1]

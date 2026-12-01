@@ -1,17 +1,17 @@
 # @package _global_
-# A serialized TensorRT engine in {run.directory}/export/, for Triton's `tensorrt_plan`.
-#
-# CUDA only, and built on the node that will serve it: an engine is specific to the GPU,
-# the driver and the TensorRT version it was built against, so one built elsewhere will
-# not load. `tensorrt` is deliberately not a declared dependency — NVIDIA publishes no
-# macOS build, so it cannot be locked from every machine. Install it where the engine is
-# built: `uv pip install tensorrt`.
-#
-# The profile is a batch range because the exported graph already pins channels and
-# spatial size; fp16 comes with its own looser parity tolerance.
+# An engine for one NVIDIA GPU, compiled from the ONNX graph declared under it.
+# Needs the `tensorrt` package, which is not a dependency of this framework: it ships a build per
+# platform and needs a GPU at import. Everything a declaration can get wrong — the precision, the batch
+# profile — is refused on any machine; the engine is built only where one can be.
+# `min/opt/max_batch` are the sizes it will serve and the one it is optimized for, and half precision
+# drifts further than the default tolerances allow: raise `atol`/`rtol` with it, deliberately.
 export:
   - name: tensorrt
-    precision: fp16
+    precision: fp32
     min_batch: 1
-    opt_batch: 4
-    max_batch: 8
+    opt_batch: 1
+    max_batch: 1
+    onnx:
+      _target_: src.export.backends.onnx.OnnxExporter
+      opset: 18
+      simplify: true

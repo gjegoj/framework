@@ -1,58 +1,56 @@
-"""The config boundary: raw mappings in, one typed contract out."""
+"""Validated declarations; importing schemas does not resolve implementations.
+
+The resolver is one import further in, at ``src.config.instantiate``, and deliberately not re-exported
+here: a declaration and the construction of what it names are two things, and a builder that does both
+says so in two lines. Reading a schema stays free of everything a ``_target_`` could reach.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
 
-from src.config.components import ComponentConfig, MetricConfig, ModelConfig, TransformConfig
-from src.config.data import CacheConfig, DataConfig, InputColumnConfig, InputLoaderConfig, SplitConfig
-from src.config.distillation import DistillationConfig, TeacherConfig
-from src.config.experiment import CallbackConfig, ExperimentConfig, LoggerConfig
-from src.config.run import RunConfig
-from src.config.tasks import HeadConfig, LossConfig, TargetEncoderConfig, TaskConfig
-from src.config.training import LoaderConfig, OptimizerConfig, SchedulerConfig, TrainerConfig
+from src.config.experiment import (
+    ExperimentConfig,
+    LoaderConfig,
+    RunConfig,
+    SchedulerConfig,
+    TrainerConfig,
+)
+from src.config.schema import (
+    ClassFile,
+    ComponentConfig,
+    DistilledLossConfig,
+    HeadConfig,
+    LearnerConfig,
+    ModelConfig,
+    PreprocessingConfig,
+    TaskConfig,
+    TeacherConfig,
+    WeightedLossConfig,
+)
 
 
 def load_config(raw: Mapping[str, Any]) -> ExperimentConfig:
-    """Validate a raw mapping into the typed experiment contract.
-
-    The single entry point of the config boundary: pydantic lives inside this package
-    alone, and capability layers receive plain typed objects. Composition (Hydra groups,
-    CLI overrides) is the composition root's business.
-
-    Parameters:
-        raw (Mapping[str, Any]): The composed config, with every interpolation resolved.
-
-    Raises:
-        pydantic.ValidationError: On any violation, naming the offending section and key.
-    """
+    """The config boundary: a composed, resolved mapping in, one validated experiment out."""
     return ExperimentConfig.model_validate(raw)
 
 
 __all__ = [
-    "CacheConfig",
-    "CallbackConfig",
+    "ClassFile",
     "ComponentConfig",
-    "DataConfig",
-    "DistillationConfig",
+    "DistilledLossConfig",
     "ExperimentConfig",
     "HeadConfig",
-    "InputColumnConfig",
-    "InputLoaderConfig",
+    "LearnerConfig",
     "LoaderConfig",
-    "LoggerConfig",
-    "LossConfig",
-    "MetricConfig",
     "ModelConfig",
-    "OptimizerConfig",
+    "PreprocessingConfig",
     "RunConfig",
     "SchedulerConfig",
-    "SplitConfig",
-    "TargetEncoderConfig",
     "TaskConfig",
     "TeacherConfig",
     "TrainerConfig",
-    "TransformConfig",
+    "WeightedLossConfig",
     "load_config",
 ]

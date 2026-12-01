@@ -1,5 +1,5 @@
-/* Prototype restyle: same structure, same behaviour, fresh skin.
-   Tokens first — every colour on the page is one of these. */
+/* The page's look. Tokens first: every colour on the page is one of these.
+   Class colours are not here — they come from the data, and `palette.py` decides them. */
 :root {
   --bg: #0e1013;
   --surface: #14171c;
@@ -131,8 +131,8 @@ input[type=checkbox], input[type=radio] { margin: 0; cursor: pointer; accent-col
 .badge.ok { background: var(--good-tint); color: #9fdcbb; border: 1px solid rgba(61,146,104,.55); }
 
 .frame { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-         max-width: 100%; max-height: 100%; display: flex; }
-.picture { flex: 1 1 0; min-width: 0; width: 100%; height: 100%; object-fit: fill; display: block; }
+         max-width: 100%; max-height: 100%; }
+.image { width: 100%; height: 100%; object-fit: fill; display: block; }
 .cover { position: absolute; inset: 0; pointer-events: none; }
 .cover .mask { position: absolute; inset: 0; width: 100%; height: 100%; }
 
@@ -142,8 +142,6 @@ input[type=checkbox], input[type=radio] { margin: 0; cursor: pointer; accent-col
 .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 8px 6px; }
 .chips .kind { font-size: 9px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase;
                color: var(--ink-2); min-width: 28px; }
-.caption { padding: 7px 9px; font-size: 11px; line-height: 1.35; background: var(--scrim); color: var(--ink); }
-.caption .alias { color: var(--ink-3); margin-right: 6px; }
 .chip { font-size: 11px; line-height: 1.15; padding: 3px 9px; border-radius: 999px; white-space: nowrap;
         font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.4); }
 .chip.gt { color: #fff; }
@@ -175,7 +173,6 @@ input[type=checkbox], input[type=radio] { margin: 0; cursor: pointer; accent-col
 .lb .stage .cell:hover { transform: none; }
 .lb .stage .cell .chips { font-size: 13px; gap: 6px; padding: 0 12px 12px; }
 .lb .stage .cell .chip { white-space: normal; word-break: break-word; }
-.lb .stage .cell .caption { font-size: 14px; padding: 10px 13px; }
 .lb .stage .cell .src { font-size: 13px; top: 10px; right: 10px; }
 .lb .nav { position: absolute; top: 50%; transform: translateY(-50%); width: 46px; height: 76px;
            border: 1px solid rgba(255,255,255,.14); border-radius: 12px;

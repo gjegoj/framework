@@ -1,71 +1,61 @@
-"""The data capability: from annotation tables to model-ready batches."""
+"""Data preparation: encoders, the preprocessor that runs them, the cache they fill, and the table module.
+
+Importing this package is what makes its names resolvable: every implementation below registers as its
+module runs, so `preprocessing.inputs.image={name: image}` in a config finds its encoder here.
+"""
 
 from __future__ import annotations
 
-from src.data.cache import LoaderCache, RamCache, cached
-from src.data.collate import collate_samples
-from src.data.datamodules import DataModule, DeclaredSource, TableDataModule
-from src.data.dataset import TableDataset
-from src.data.encoders import (
-    BinnedTargetEncoder,
-    BoxesTargetEncoder,
-    FileTargetEncoder,
-    GaussianBinsTargetEncoder,
-    LabelTargetEncoder,
-    LinearBinsTargetEncoder,
-    MaskTargetEncoder,
-    MultiLabelTargetEncoder,
-    ScalarTargetEncoder,
-    TargetEncoder,
-    VocabularyTargetEncoder,
-)
-from src.data.loaders import ImageLoader, InputLoader, single_threaded_cv2
-from src.data.schema import ColumnRole, DataSchema, InputColumn, TargetColumn
-from src.data.sources import (
-    CsvSource,
-    FileSource,
-    JsonLinesSource,
-    JsonSource,
-    Table,
+from src.data.base import (
+    Collator,
+    DataModule,
+    Encoder,
+    InputEncoder,
+    Preprocessor,
     TableSource,
+    TargetEncoder,
 )
-from src.data.split import Splitter, group_split, random_split, stratified_split
+from src.data.cache import Cache, RamCache
+from src.data.collate import StackCollator
+from src.data.encoders import (
+    GaussianBinsEncoder,
+    ImageEncoder,
+    LabelEncoder,
+    LinearBinsEncoder,
+    MaskEncoder,
+    MultilabelEncoder,
+    ScalarEncoder,
+    single_threaded_cv2,
+)
+from src.data.preprocessor import StandardPreprocessor
+from src.data.sources import FileSource
+from src.data.split import GroupedSplit, RandomSplit, Splitter, StratifiedSplit
+from src.data.table import TableDataModule
 
 __all__ = [
-    "BinnedTargetEncoder",
-    "BoxesTargetEncoder",
-    "ColumnRole",
-    "CsvSource",
+    "Cache",
+    "Collator",
     "DataModule",
-    "DataSchema",
-    "DeclaredSource",
+    "Encoder",
     "FileSource",
-    "FileTargetEncoder",
-    "GaussianBinsTargetEncoder",
-    "ImageLoader",
-    "InputColumn",
-    "InputLoader",
-    "JsonLinesSource",
-    "JsonSource",
-    "LabelTargetEncoder",
-    "LinearBinsTargetEncoder",
-    "LoaderCache",
-    "MaskTargetEncoder",
-    "MultiLabelTargetEncoder",
+    "GaussianBinsEncoder",
+    "GroupedSplit",
+    "ImageEncoder",
+    "InputEncoder",
+    "LabelEncoder",
+    "LinearBinsEncoder",
+    "MaskEncoder",
+    "MultilabelEncoder",
+    "Preprocessor",
     "RamCache",
-    "ScalarTargetEncoder",
+    "RandomSplit",
+    "ScalarEncoder",
     "Splitter",
-    "Table",
+    "StackCollator",
+    "StandardPreprocessor",
+    "StratifiedSplit",
     "TableDataModule",
-    "TableDataset",
     "TableSource",
-    "TargetColumn",
     "TargetEncoder",
-    "VocabularyTargetEncoder",
-    "cached",
-    "collate_samples",
-    "group_split",
-    "random_split",
     "single_threaded_cv2",
-    "stratified_split",
 ]

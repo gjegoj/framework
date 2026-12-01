@@ -1,13 +1,14 @@
-"""Registries of the tasks capability."""
+"""The kinds of task a run may declare."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from src.core.registry import Registry
+from src.core import Registry
 
 if TYPE_CHECKING:
-    from src.tasks.kinds import TaskKind
+    from src.tasks.base import Task
 
-task_kind_registry: Registry[TaskKind] = Registry("task kind")
-"""The familiar kinds of task by the name config spells them; a kind of your own arrives by ``_target_``."""
+task_registry: Registry[Task] = Registry("task kind")
+"""What `tasks.<name>.kind` writes; a kind of your own is reached by ``_target_``, or named here
+as ``Registry`` describes — a decorator alone leaves the name unresolvable until the module runs."""

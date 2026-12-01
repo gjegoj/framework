@@ -1,66 +1,65 @@
-"""The test stage's headline numbers, pushed to the tracker's summary table."""
+"""The test stage's headline numbers, put where a backend shows a run at a glance."""
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import lightning as L
 
-from src.core import log_keys
-from src.core.taxonomy import Stage
-from src.loggers.ports import SingleValueLogger
+from src.callbacks.registry import callback_registry
+from src.core import Stage
+from src.tracking import MetricKey, RecordsSummary
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from torch import Tensor
+
 log = logging.getLogger(__name__)
 
+SUMMARY_DECIMALS = 3
+"""A summary table is read rather than computed with: 0.795 reads at a glance, 0.7948718070983887 does not.
 
-def headline_metrics(metrics: Mapping[str, Any], stage: str) -> dict[str, float]:
-    """The stage's headline numbers, keyed without the stage prefix.
-
-    A free function so the selection is testable without Lightning. Scalars
-    pass as they are; a vector metric contributes its ``mean`` under the
-    collapsed name; per-class leaves and other stages drop.
-    """
-    selected: dict[str, float] = {}
-    for key, value in metrics.items():
-        parsed = log_keys.parse(key)
-        if parsed.stage != stage or not parsed.path:
-            continue
-        if parsed.per_class:
-            if not parsed.is_mean:
-                continue  # a vector's per-class leaf: noise at summary altitude
-            selected[log_keys.join(*parsed.path[:-1])] = float(value)
-        else:
-            selected[parsed.rest] = float(value)
-    return selected
+Here rather than at each backend, because every table a run keeps shows the same reading, and a number
+that differed between two of them would be the same measurement under two answers.
+"""
 
 
+@callback_registry.register("metric_summary")
 class MetricSummary(L.Callback):
-    """Report the test metrics to the tracker's single-value table at ``on_test_end``.
+    """After the test stage, its headline numbers go to every backend that keeps such a table.
 
-    After ``trainer.test`` the final numbers sit spread across scalar log keys, and a
-    backend with a summary table (ClearML's "Single Values") shows them at a glance.
-    Headline means aggregates — the loss, each scalar metric, and a vector metric's
-    ``mean`` — never its per-class leaves.
+    Once a run is over its final numbers sit spread across as many lines as it drew, and what a
+    reader wants then is one screen of them. Headline means the readings that stand for something
+    whole — the objective, each number a task was measured by, a family at its mean — and never the
+    classes below one: twenty leaves is not a glance.
 
-    A backend without a summary table is skipped quietly: the numbers are still in the
-    logs and the plots, and this only adds the at-a-glance view where one exists.
+    A backend without such a table is left alone: its numbers are in its lines either way, and this
+    only adds the at-a-glance view where one exists. Rank is not checked here — a backend guards its
+    own reporting, which is where that rule already lives.
     """
 
     def on_test_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
-        if not trainer.is_global_zero:
+        # Every backend the run declared, rather than `trainer.logger`, which is only the first.
+        tables = [one for one in trainer.loggers if isinstance(one, RecordsSummary)]
+        if not tables:
+            log.debug("Nothing this run records to keeps a summary table; its headline numbers stay in the lines.")
             return
-        # Every configured backend, not `trainer.logger`, which is only the first of them.
-        summaries = [one for one in trainer.loggers if isinstance(one, SingleValueLogger)]
-        if not summaries:
-            log.debug("No configured backend has a summary table; test headline metrics stay in the logs.")
-            return
-        reported = headline_metrics(trainer.callback_metrics, Stage.TEST)
-        for backend in summaries:
-            for name, value in reported.items():
-                backend.log_single_value(name, value)
-        if reported:
-            log.info("Reported %d test metrics to %d summary table(s).", len(reported), len(summaries))
+        for name, value in headlines(trainer.callback_metrics, Stage.TEST).items():
+            for table in tables:
+                table.record_summary(name, value)
+
+
+def headlines(logged: Mapping[str, Tensor], stage: Stage) -> dict[str, float]:
+    """One stage's headline readings, named the way every stage names the same measurement.
+
+    A free function because the selection is a rule about keys, and a rule about keys is worth
+    reading and testing without a trainer to run it through.
+    """
+    found: dict[str, float] = {}
+    for key, value in logged.items():
+        headline = MetricKey.headline(key)
+        if headline is not None and headline.stage is stage:
+            found[headline.series] = round(float(value), SUMMARY_DECIMALS)
+    return found

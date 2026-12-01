@@ -1,55 +1,51 @@
-"""smp backbone adapter: an encoder+decoder pair as a two-stream feature source."""
+"""smp as a backbone: an encoder-decoder pair as two streams, with its segmentation head on offer."""
 
 from __future__ import annotations
 
 import copy
 import logging
-from typing import TYPE_CHECKING, Any, override
+from collections.abc import Mapping
+from typing import Any, cast
 
 import segmentation_models_pytorch as smp
-from torch import nn
+from torch import Tensor, nn
 
-from src.core.entities import Features
-from src.core.ports import Backbone
-from src.core.taxonomy import Modality, Stream
-from src.models.backbones.checkpoints import (
-    SMP_HEAD_PREFIXES,
-    load_checkpoint_weights,
-    replace_last_projection,
-    transplanted_segmentation_head,
-)
+from src.core import Axis, Modality, Stream, TensorShape, TensorTree, require_tensor
+from src.models.base import Backbone, required_input
 from src.models.registry import backbone_registry
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from pathlib import Path
-
-    from torch import Tensor
+from src.models.weights import start_from
 
 log = logging.getLogger(__name__)
+
+HEADS = ("segmentation_head.", "classification_head.")
+"""The two heads every smp model carries, whichever architecture it is.
+
+Named here rather than asked of the model, unlike timm's: smp fixes both attributes for every family,
+so there is nothing to ask. Measured on smp 0.5: an smp file shares all 180 of this backbone's names
+and brings exactly these on top, because the head leaves the graph in the constructor below.
+"""
+
+PREFIX_TOKEN_HOOK = "_forward_with_prefix_tokens"
+"""The smp hook that reads a ViT's intermediate features; replaced to add the encoder's final norm."""
 
 
 @backbone_registry.register("smp")
 class SmpBackbone(Backbone):
-    """Encoder+decoder from smp, exposing ``Stream.ENCODER`` and ``Stream.DECODER``.
+    """Publishes ``encoder`` (the last encoder stage) and ``decoder`` (the full-size map).
 
-    smp's built-in segmentation head leaves the forward path, so the framework's per-task
-    heads apply; the original head is kept as an unregistered template ``native_head`` can
-    rebuild at any ``out_features``. ``ENCODER`` is the last encoder stage ``[B, D, H', W']``,
-    ``DECODER`` the full decoder output ``[B, D, H, W]``. For DPT with ViT encoders, the
-    encoder's final LayerNorm is applied to the intermediate features (upstream skips it).
+    smp's own segmentation head leaves the forward path so that this run's heads apply instead; it is
+    kept as an unregistered template ``native_head`` rebuilds at any number of classes. That is what
+    lets one backbone serve segmentation from the decoder and classification from the encoder at once.
 
-    Parameters:
-        arch (str): smp architecture, e.g. ``"unet"``, ``"dpt"``.
-        encoder_name (str): Encoder backbone, e.g. ``"resnet34"``, or a timm ViT for DPT.
-        pretrained (bool): Load ImageNet encoder weights; moot when ``checkpoint_path`` is given.
-        input_name (str): Which batch input to encode.
-        checkpoint_path (str | Path | None): A full smp model's checkpoint; encoder and
-            decoder load, the segmentation head is stashed for ``native_head``.
-        use_ema (bool): Prefer the checkpoint's EMA branch when present.
-        strict (bool): Refuse a checkpoint that does not match exactly; ``False`` allows partial loads.
-        weights_only (bool): ``torch.load`` safety knob, forwarded.
-        **kwargs: Forwarded verbatim to ``smp.create_model``.
+    Args:
+        arch: smp architecture, e.g. ``"unet"``, ``"dpt"``.
+        encoder_name: Encoder backbone, e.g. ``"resnet18"``, or a timm ViT for DPT.
+        pretrained: Load the encoder's ImageNet weights; ``encoder_weights`` overrides this.
+        input_name: Which of the batch's inputs to encode.
+        checkpoint_path: Weights of this architecture from elsewhere, put in after smp has built the
+            graph. The head such a file carries is held back rather than loaded, because this one has
+            taken its own off the forward path.
+        **options: Forwarded to ``smp.create_model``.
     """
 
     def __init__(
@@ -58,125 +54,117 @@ class SmpBackbone(Backbone):
         encoder_name: str = "resnet18",
         pretrained: bool = True,
         input_name: str = Modality.IMAGE,
-        checkpoint_path: str | Path | None = None,
-        use_ema: bool = True,
-        strict: bool = True,
-        weights_only: bool = True,
-        **kwargs: Any,
+        *,
+        checkpoint_path: str | None = None,
+        **options: Any,
     ) -> None:
         super().__init__()
-        self._architecture = f"{arch}-{encoder_name}"
-        hub_default = "imagenet" if pretrained and checkpoint_path is None else None
-        encoder_weights = kwargs.pop("encoder_weights", hub_default)
-        model = smp.create_model(
-            arch=arch,
-            encoder_name=encoder_name,
-            encoder_weights=encoder_weights,
-            classes=1,  # Placeholder: the head is dropped; only encoder+decoder are kept.
-            **kwargs,
-        )
-        # The placeholder head leaves the model before any loading: its keys are
-        # stashed by the filter, so a strict load must not expect them either.
-        # The original module survives as the cloning template for native_head.
-        head_template = model.segmentation_head
-        model.segmentation_head = nn.Identity()
-        if getattr(model, "classification_head", None) is not None:
-            model.classification_head = nn.Identity()
-        self._carried_head: dict[str, Tensor] | None = None
+        options.setdefault("encoder_weights", "imagenet" if pretrained else None)
+        # One class is a placeholder: the head is taken off the graph right below.
+        model = smp.create_model(arch=arch, encoder_name=encoder_name, classes=1, **options)
+        self.encoder = model.encoder
+        self.decoder = model.decoder
+        self.input_name = input_name
+        # A one-tuple hides the template from module registration: its weights never run in a forward
+        # pass, so they must not appear in a checkpoint, a summary or an export.
+        self._template: tuple[nn.Module] = (model.segmentation_head,)
+        self.encoder_width = int(model.encoder.out_channels[-1])
+        # Every smp head starts with a Conv2d over the decoder's output, whatever the architecture.
+        self.decoder_width = _first_conv(model.segmentation_head).in_channels
+        # DPT-style encoders return their spatial features beside the prefix tokens their decoder reads;
+        # asking the encoder is safer than matching an architecture name against a list.
+        self.carries_prefix_tokens = bool(getattr(model.encoder, "has_prefix_tokens", False))
+        if self.carries_prefix_tokens:
+            _apply_the_encoders_final_norm(self.encoder, encoder_name)
         if checkpoint_path is not None:
-            self._carried_head = load_checkpoint_weights(
-                model,
-                f"{arch}/{encoder_name}",
-                checkpoint_path,
-                use_ema=use_ema,
-                strict=strict,
-                weights_only=weights_only,
-                stash_prefixes=SMP_HEAD_PREFIXES,
-            )
-        self._input_name = input_name
-        self._encoder = model.encoder
-        self._decoder = model.decoder
-        # Kept ONLY as a cloning template for native_head. The 1-tuple hides it
-        # from module registration: its weights never run in forward, so they
-        # must not appear in checkpoints, summaries, or exports.
-        self._head_template: tuple[nn.Module] = (head_template,)
-        self._encoder_dim = int(model.encoder.out_channels[-1])
-        # Every smp head starts with Conv2d(decoder_out_channels, ...), so the
-        # first Conv2d's in_channels is the decoder width — for any head type.
-        self._decoder_dim = _first_conv_in_channels(head_template)
-        # DPT is the only smp arch whose encoder returns (features, prefix_tokens)
-        # and whose decoder takes both.
-        self._dpt_style = arch.lower() == "dpt"
-        if self._dpt_style:
-            self._normalize_prefix_token_intermediates(encoder_name)
-
-    def forward(self, inputs: dict[str, Tensor]) -> Features:
-        encoder_output = self._encoder(inputs[self._input_name])
-        if self._dpt_style:
-            spatial_features, prefix_tokens = encoder_output[0], encoder_output[1]
-            decoder_output = self._decoder(spatial_features, prefix_tokens)
-            encoder_last = spatial_features[-1]
-        else:
-            decoder_output = self._decoder(encoder_output)
-            encoder_last = encoder_output[-1]
-        return Features(streams={Stream.ENCODER: encoder_last, Stream.DECODER: decoder_output})
+            # No prefix: smp writes `encoder.`/`decoder.` and this adapter keeps both under those names.
+            self.carried_head = start_from(self, checkpoint_path, aside=HEADS)
 
     @property
-    @override
-    def architecture(self) -> str:
-        """Composed rather than asked: measured, smp calls a Unet on a ResNet-34 `u-resnet34`."""
-        return self._architecture
+    def feature_shapes(self) -> Mapping[str, TensorShape]:
+        return {
+            Stream.ENCODER: _map(self.encoder_width),
+            Stream.DECODER: _map(self.decoder_width),
+        }
 
-    def feature_dims(self) -> Mapping[str, int]:
-        return {Stream.ENCODER: self._encoder_dim, Stream.DECODER: self._decoder_dim}
+    def forward(self, inputs: Mapping[str, TensorTree]) -> Mapping[str, Tensor]:
+        images = require_tensor(required_input(inputs, self.input_name, type(self).__name__), name=self.input_name)
+        encoded = self.encoder(images)
+        if self.carries_prefix_tokens:
+            stages, prefix_tokens = encoded
+            return {Stream.ENCODER: stages[-1], Stream.DECODER: self.decoder(stages, prefix_tokens)}
+        return {Stream.ENCODER: encoded[-1], Stream.DECODER: self.decoder(encoded)}
 
-    @override
-    def native_head(
-        self, streams: tuple[str, ...], in_features: int | tuple[int, ...], out_features: int
-    ) -> nn.Module | None:
-        if streams == (Stream.DECODER,):
-            if self._carried_head is not None:
-                return transplanted_segmentation_head(self._head_template[0], self._carried_head, out_features)
-            head = copy.deepcopy(self._head_template[0])
-            replace_last_projection(head, out_features)
+    def native_head(self, stream: str, out_features: int) -> nn.Module | None:
+        """smp's segmentation head over the decoder, or its pooling classifier over the encoder."""
+        if stream == Stream.DECODER:
+            head = copy.deepcopy(self._template[0])
+            _resize_last_projection(head, out_features)
             return head
-        if streams == (Stream.ENCODER,):
+        if stream == Stream.ENCODER:
             from segmentation_models_pytorch.base import ClassificationHead
 
-            assert isinstance(in_features, int)  # one stream matched, so one width
-            classifier: nn.Module = ClassificationHead(in_channels=in_features, classes=out_features, pooling="avg")
-            return classifier
+            return cast(nn.Module, ClassificationHead(self.encoder_width, classes=out_features, pooling="avg"))
         return None
 
-    def _normalize_prefix_token_intermediates(self, encoder_name: str) -> None:
-        """Apply the ViT's final LayerNorm to intermediate features (DINO recipe).
 
-        smp calls ``forward_intermediates`` without ``norm`` and exposes no
-        flag for it, so the encoder's private hook is wrapped. A no-op for
-        encoders without prefix tokens (CNNs).
-        """
-        encoder: Any = self._encoder
-        if not getattr(encoder, "has_prefix_tokens", False):
-            return
-        log.info(
-            "Encoder '%s' carries prefix tokens; applying its final LayerNorm to "
-            "intermediate features before DPT reassembly (DINO recipe).",
+def _apply_the_encoders_final_norm(encoder: nn.Module, encoder_name: str) -> None:
+    """Read a ViT's intermediate features through its own final LayerNorm, as the DINO recipe does.
+
+    smp calls ``forward_intermediates`` without ``norm`` and exposes no flag for it, so its hook is
+    replaced. Measured on smp 0.5.0 with a ViT-S: the last stage goes from std 0.84 to 1.0, which is
+    what a DPT decoder trained on normalized features expects. The way in is private, so a version
+    that moves it leaves a warning rather than a run that quietly reassembles unnormalized features.
+    """
+    inner, indices = getattr(encoder, "model", None), getattr(encoder, "_output_indices", None)
+    if inner is None or indices is None or not hasattr(encoder, PREFIX_TOKEN_HOOK):
+        log.warning(
+            "Encoder %r carries prefix tokens, but this version of smp does not expose %s over a timm model: "
+            "its intermediate features reach the decoder without the encoder's final norm.",
             encoder_name,
+            PREFIX_TOKEN_HOOK,
         )
-        model, indices = encoder.model, encoder._output_indices
+        return
 
-        def forward_with_norm(x: Tensor) -> tuple[list[Tensor], list[Tensor]]:
-            outputs = model.forward_intermediates(
-                x, indices=indices, intermediates_only=True, return_prefix_tokens=True, norm=True
-            )
-            return [output[0] for output in outputs], [output[1] for output in outputs]
+    def read_with_norm(images: Tensor) -> tuple[list[Tensor], list[Tensor]]:
+        stages = inner.forward_intermediates(
+            images, indices=indices, intermediates_only=True, return_prefix_tokens=True, norm=True
+        )
+        return [stage for stage, _ in stages], [tokens for _, tokens in stages]
 
-        encoder._forward_with_prefix_tokens = forward_with_norm
+    setattr(encoder, PREFIX_TOKEN_HOOK, read_with_norm)
 
 
-def _first_conv_in_channels(module: nn.Module) -> int:
-    """Return ``in_channels`` of the first ``Conv2d`` in depth-first order."""
+def _map(width: int) -> TensorShape:
+    """A feature map: its width is known at build, its extent only once an image arrives."""
+    return TensorShape(axes=(Axis.CHANNELS, Axis.HEIGHT, Axis.WIDTH), sizes=(width, None, None))
+
+
+def _first_conv(module: nn.Module) -> nn.Conv2d:
     for layer in module.modules():
         if isinstance(layer, nn.Conv2d):
-            return int(layer.in_channels)
-    raise ValueError(f"No Conv2d found in {type(module).__name__}; cannot infer the decoder width.")
+            return layer
+    raise ValueError(f"No Conv2d in {type(module).__name__}; the decoder's width cannot be read from its head.")
+
+
+def _resize_last_projection(head: nn.Module, out_features: int) -> None:
+    """Swap the head's last projection for one of the same kind with ``out_features`` outputs."""
+    parents = [(parent, name, child) for parent in head.modules() for name, child in parent.named_children()]
+    projections = [(parent, name, child) for parent, name, child in parents if isinstance(child, nn.Conv2d | nn.Linear)]
+    if not projections:
+        raise ValueError(f"No projection in {type(head).__name__}; it cannot be rebuilt at another size.")
+    parent, name, layer = projections[-1]
+    setattr(parent, name, _resized(layer, out_features))
+
+
+def _resized(layer: nn.Conv2d | nn.Linear, out_features: int) -> nn.Module:
+    if isinstance(layer, nn.Linear):
+        return nn.Linear(layer.in_features, out_features, bias=layer.bias is not None)
+    return nn.Conv2d(
+        layer.in_channels,
+        out_features,
+        kernel_size=cast(Any, layer.kernel_size),
+        stride=cast(Any, layer.stride),
+        padding=cast(Any, layer.padding),
+        bias=layer.bias is not None,
+    )

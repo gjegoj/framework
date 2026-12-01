@@ -1,236 +1,212 @@
-"""Stage splitting: one annotation table in, one table per stage out."""
+"""One table into named splits, by a rule the run declares.
+
+Three rules ship — at random, keeping class shares, keeping whole groups together — and a fourth
+arrives by import path with its own options, like a pixel chain or a network. A rule is a callable of
+``(rows, fractions, seed)``; everything it needs to know about *how* to divide is its own constructor's
+business, which is why no two of them have to be told apart here.
+"""
 
 from __future__ import annotations
 
 import logging
 import math
 from collections.abc import Callable, Mapping
-from typing import Any
+from dataclasses import dataclass, field, fields
+from typing import Any, Self
 
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 from skmultilearn.model_selection import IterativeStratification
 
-from src.core.taxonomy import Stage
-from src.data.encoders.label import labels_in
-from src.data.sources import Table
+from src.core import validate_name
+from src.data.base import Table
+from src.data.encoders.label import SEPARATOR, labels_in
 
 log = logging.getLogger(__name__)
 
-type Splitter = Callable[[Table], dict[Stage, Table]]
-"""Splits the full annotation table into per-stage tables."""
+type Splitter = Callable[[Table, Mapping[str, float], int], dict[str, Table]]
+"""A rule for dividing a table: the rows, the share wanted for each name, and the seed to repeat it by."""
 
 
-def random_split(fractions: Mapping[Stage, float], seed: int) -> Splitter:
-    """Build a splitter that shuffles rows and cuts them by ``fractions``.
+@dataclass(frozen=True, slots=True)
+class RandomSplit:
+    """Shuffle, then cut: the default, and the only one that needs nothing about the rows."""
 
-    Fractions must sum to 1. Cut sizes are floored, and the last stage absorbs
-    the rounding remainder, so every row lands in exactly one stage.
-
-    Parameters:
-        fractions (Mapping[Stage, float]): Per-stage share of rows, summing to 1.
-        seed (int): Shuffle seed; the same seed always yields the same split.
-    """
-    _refuse_bad_fractions(fractions, caller="random_split")
-
-    def split(table: Table) -> dict[Stage, Table]:
-        shuffled = table.sample(frac=1, random_state=seed).reset_index(drop=True)
-        parts: dict[Stage, Table] = {}
-        stages = list(fractions)
+    def __call__(self, rows: Table, fractions: Mapping[str, float], seed: int) -> dict[str, Table]:
+        shuffled = rows.sample(frac=1, random_state=seed).reset_index(drop=True)
+        parts: dict[str, Table] = {}
+        names = list(fractions)
         start = 0
-        for position, stage in enumerate(stages):
-            is_last = position == len(stages) - 1
-            end = len(shuffled) if is_last else start + int(len(shuffled) * fractions[stage])
-            parts[stage] = shuffled.iloc[start:end].reset_index(drop=True)
+        for position, name in enumerate(names):
+            end = len(shuffled) if position == len(names) - 1 else start + int(len(shuffled) * fractions[name])
+            parts[name] = shuffled.iloc[start:end].reset_index(drop=True)
             start = end
-        _refuse_empty_stages(parts, f"{len(shuffled)} rows do not stretch across the requested fractions.")
-        return parts
-
-    return split
+        return _refusing_empty(parts, f"{len(rows)} rows do not stretch across the requested fractions")
 
 
-def stratified_split(
-    fractions: Mapping[Stage, float],
-    by: str,
-    seed: int,
-    bins: int = 10,
-    separator: str = ",",
-) -> Splitter:
-    """Build a splitter that gives every stage the same distribution of ``by``.
-
-    Grouping follows the column's *content*: repeating values group by value, a numeric
-    column with more distinct values than ``bins`` groups by quantile — deciding on dtype
-    would quantile-bin integer class labels. Multi-label cells are balanced one label at a
-    time (iterative stratification). Values too rare to spread join the earliest stage that
-    claims them.
+@dataclass(frozen=True, slots=True)
+class StratifiedSplit:
+    """Keep each split's mix of a column the same as the whole table's.
 
     Parameters:
-        fractions (Mapping[Stage, float]): Per-stage share of rows, summing to 1.
-        by (str): Column whose distribution is held equal across stages.
-        seed (int): Split seed; the same seed always yields the same split.
-        bins (int): Quantile count used for continuous columns.
-        separator (str): Separator splitting a multi-label cell into labels.
+        by: The column whose shares are kept. Several labels in one cell make it a multilabel
+            column, and the division becomes an iterative one over all of them.
+        bins: How many quantile bins a numeric column is grouped into before its shares are kept.
+        separator: How a cell lists several labels.
     """
-    _refuse_bad_fractions(fractions, caller="stratified_split")
-    if bins < 2:
-        raise ValueError(f"stratified_split needs at least 2 bins, got {bins}.")
 
-    def split(table: Table) -> dict[Stage, Table]:
-        rows = _rows_with_column(table, by, purpose="stratify")
-        indicators = _label_indicators(rows[by], separator)
+    by: str
+    bins: int = 10
+    separator: str = SEPARATOR
+
+    def __post_init__(self) -> None:
+        if self.bins < 2:
+            raise ValueError(f"A stratified split needs at least 2 bins, got {self.bins}.")
+
+    def __call__(self, rows: Table, fractions: Mapping[str, float], seed: int) -> dict[str, Table]:
+        column = _column(rows, self.by, purpose="stratify")
+        indicators = _label_indicators(rows[column], self.separator)
         if indicators is not None:
-
-            def take_iterative(frame: Table, share: float) -> tuple[Table, Table]:
-                return _take_iterative(frame, indicators.loc[frame.index], share, seed)
-
-            return _divide(rows, fractions, take_iterative)
-
-        strata = _strata(rows[by], bins)
-
-        def take(frame: Table, share: float) -> tuple[Table, Table]:
-            return _take_stratified(frame, strata.loc[frame.index], share, seed, by)
-
-        return _divide(rows, fractions, take)
-
-    return split
+            return _divide(
+                rows, fractions, lambda frame, share: _take_iterative(frame, indicators.loc[frame.index], share, seed)
+            )
+        strata = _strata(rows[column], self.bins)
+        return _divide(
+            rows, fractions, lambda frame, share: _take_stratified(frame, strata.loc[frame.index], share, seed, column)
+        )
 
 
-def group_split(fractions: Mapping[Stage, float], by: str, seed: int) -> Splitter:
-    """Build a splitter that keeps rows sharing a value of ``by`` in one stage.
+@dataclass(frozen=True, slots=True)
+class GroupedSplit:
+    """Keep every row of a group on one side, so nothing a group shares leaks between splits.
 
-    Scans of one patient, frames of one video: split row-wise, the model meets in test what
-    it memorised in train. Whole groups move together, so stage sizes approximate the
-    fractions. The fractions still count *rows* — sklearn's ``GroupShuffleSplit`` counts
-    groups, and with unequal groups asking for 0.6 can hand over a fifth of the data.
+    A row whose group is missing is refused rather than dropped: ``groupby`` leaves it out of every
+    group, and the parts are gathered from the groups, so it would vanish from the run entirely while
+    both splits stayed satisfyingly non-empty. Whether unknown patients are one patient or none is a
+    question about the data, and it is asked of whoever wrote it.
 
     Parameters:
-        fractions (Mapping[Stage, float]): Per-stage share of rows, summing to 1.
-        by (str): Column identifying the group a row belongs to.
-        seed (int): Split seed; the same seed always yields the same split.
+        by: The column whose equal values belong together — a patient, a scene, a session.
     """
-    _refuse_bad_fractions(fractions, caller="group_split")
 
-    def split(table: Table) -> dict[Stage, Table]:
-        rows = _rows_with_column(table, by, purpose="group")
-        sizes = rows.groupby(by, sort=False).size().sample(frac=1, random_state=seed)
-        log.info("Splitting by whole groups: %d distinct values of '%s'.", len(sizes), by)
+    by: str
 
-        targets = {stage: fraction * len(rows) for stage, fraction in fractions.items()}
-        members: dict[Stage, list[Any]] = {stage: [] for stage in fractions}
+    def __call__(self, rows: Table, fractions: Mapping[str, float], seed: int) -> dict[str, Table]:
+        column = _column(rows, self.by, purpose="group")
+        blank = rows.index[rows[column].isna()]
+        if len(blank):
+            raise ValueError(
+                f"Cannot group by {column!r}: {len(blank)} rows name no group, the first at {blank[0]}. "
+                "Whole groups move together, so a row belonging to none would be dropped from every "
+                "split without a word. Give them a group, or divide by a rule that needs none."
+            )
+        sizes = rows.groupby(column, sort=False).size().sample(frac=1, random_state=seed)
+        wanted = {name: fraction * len(rows) for name, fraction in fractions.items()}
+        members: dict[str, list[object]] = {name: [] for name in fractions}
         filled = dict.fromkeys(fractions, 0)
         for group, size in sizes.items():
-            # Every stage is served at once rather than peeled off one by one: filling train
-            # first lets it take the groups a later stage needed and leaves that stage empty.
-            stage = max(fractions, key=lambda candidate: targets[candidate] - filled[candidate])
-            members[stage].append(group)
-            filled[stage] += int(size)
+            name = max(fractions, key=lambda candidate: wanted[candidate] - filled[candidate])
+            members[name].append(group)
+            filled[name] += int(size)
+        parts = {name: rows[rows[column].isin(groups)].reset_index(drop=True) for name, groups in members.items()}
+        return _refusing_empty(parts, f"whole groups move together and {column!r} has only {len(sizes)} of them")
 
-        parts = {stage: rows[rows[by].isin(groups)].reset_index(drop=True) for stage, groups in members.items()}
-        _refuse_empty_stages(
-            parts,
-            f"whole groups move together, and '{by}' has only {len(sizes)} of them. Use a finer grouping "
-            f"column, or drop 'group_by' if the rows are independent.",
+
+@dataclass(frozen=True, slots=True)
+class Split:
+    """How to divide: a fraction per split name, summing to one, and the rule that does the dividing.
+
+    ``seed`` is separate from the experiment's on purpose: runs at different seeds must share
+    one test set, or their numbers are not comparable.
+    """
+
+    fractions: Mapping[str, float]
+    seed: int = 42
+    rule: Splitter = field(default_factory=RandomSplit)
+
+    def __post_init__(self) -> None:
+        if not self.fractions:
+            raise ValueError("A split needs at least one named fraction.")
+        for name in self.fractions:
+            validate_name(name, label="Split")
+        if any(fraction < 0 for fraction in self.fractions.values()):
+            raise ValueError("Split fractions are nonnegative.")
+        if not math.isclose(sum(self.fractions.values()), 1.0, abs_tol=1e-6):
+            # Named, because a run writes the shares flat: a misspelled option reads as one more split.
+            raise ValueError(
+                f"Split fractions must sum to 1, got {sum(self.fractions.values())} over {', '.join(self.fractions)}."
+            )
+
+    @classmethod
+    def declared(cls, values: Mapping[str, Any]) -> Self:
+        """A split as a run writes it — ``{train: 0.7, val: 0.3, rule: {_target_: …, by: species}}``.
+
+        One flat mapping rather than a nested ``fractions:``, because that is how a division reads: the
+        two names below are this class's own options and every other key is a split with its share. The
+        cost is that a split cannot be called ``seed`` or ``rule``, and that a misspelled option becomes
+        a split — which is why the refusal above names them.
+        """
+        options = {one.name for one in fields(cls)} - {"fractions"}
+        return cls(
+            {name: float(value) for name, value in values.items() if name not in options},
+            **{name: value for name, value in values.items() if name in options},
         )
-        return parts
-
-    return split
 
 
-def _rows_with_column(table: Table, column: str, purpose: str) -> Table:
-    """The table re-indexed for positional work, once the column it is split by exists."""
-    if column not in table.columns:
-        raise KeyError(
-            f"Cannot {purpose} by '{column}': the annotation table has no such column. "
-            f"Available columns: {sorted(map(str, table.columns))}."
-        )
-    return table.reset_index(drop=True)
+def split_table(table: Table, split: Split) -> dict[str, Table]:
+    """The rule the split declared, run over the rows: which rule it is was settled when it was built."""
+    return split.rule(table.reset_index(drop=True), split.fractions, split.seed)
+
+
+def _column(rows: Table, column: str | None, *, purpose: str) -> str:
+    if column is None or column not in rows.columns:
+        raise KeyError(f"Cannot {purpose} by {column!r}: the table has columns {sorted(map(str, rows.columns))}.")
+    return column
 
 
 def _divide(
-    rows: Table,
-    fractions: Mapping[Stage, float],
-    take: Callable[[Table, float], tuple[Table, Table]],
-) -> dict[Stage, Table]:
-    """Peel one stage at a time off the rows that are left, ``take`` deciding which ones."""
-    parts: dict[Stage, Table] = {}
-    stages = list(fractions)
+    rows: Table, fractions: Mapping[str, float], take: Callable[[Table, float], tuple[Table, Table]]
+) -> dict[str, Table]:
+    parts: dict[str, Table] = {}
+    names = list(fractions)
     remaining, remaining_share = rows, 1.0
-    for stage in stages[:-1]:
-        taken, remaining = take(remaining, fractions[stage] / remaining_share)
-        parts[stage] = taken.reset_index(drop=True)
-        remaining_share -= fractions[stage]
-    parts[stages[-1]] = remaining.reset_index(drop=True)
-    _refuse_empty_stages(parts, f"{len(rows)} rows do not stretch across the requested fractions.")
+    for name in names[:-1]:
+        taken, remaining = take(remaining, fractions[name] / remaining_share)
+        parts[name] = taken.reset_index(drop=True)
+        remaining_share -= fractions[name]
+    parts[names[-1]] = remaining.reset_index(drop=True)
+    return _refusing_empty(parts, f"{len(rows)} rows do not stretch across the requested fractions")
+
+
+def _refusing_empty(parts: dict[str, Table], because: str) -> dict[str, Table]:
+    if empty := [name for name, part in parts.items() if part.empty]:
+        raise ValueError(f"The split left {', '.join(empty)} without a single row: {because}.")
     return parts
 
 
-def _refuse_empty_stages(parts: Mapping[Stage, Table], because: str) -> None:
-    """A stage with no rows would report nothing under a stage's name, so every splitter refuses it here.
-
-    One place for the three splitters, because the random one had none: floored cuts over a
-    handful of rows left ``val`` empty (measured: 3 rows over 0.7/0.15/0.15 split 2/0/1) and
-    the run went on to evaluate on nothing.
-    """
-    if empty := [str(stage) for stage, part in parts.items() if part.empty]:
-        raise ValueError(
-            f"The split left {', '.join(empty)} without a single row, so those stages would report nothing: {because}"
-        )
-
-
-def _refuse_bad_fractions(fractions: Mapping[Stage, float], caller: str) -> None:
-    if not fractions:
-        raise ValueError(f"{caller} needs a non-empty fractions mapping.")
-    total = sum(fractions.values())
-    if not math.isclose(total, 1.0, abs_tol=1e-6):
-        raise ValueError(f"Fractions must sum to 1, got {total}.")
-
-
 def _label_indicators(column: pd.Series, separator: str) -> Table | None:
-    """The ``[rows, labels]`` indicator frame when cells carry several labels, else ``None``.
-
-    ``None`` means one label per row at most, where balancing the values
-    themselves is exact and no approximation is called for.
-    """
     parsed = [labels_in(value, separator) for value in column]
     if all(len(labels) <= 1 for labels in parsed):
         return None
     vocabulary = sorted({label for labels in parsed for label in labels})
     log.info(
-        "Stratifying '%s' by %d labels carried across rows (iterative stratification).",
-        column.name,
-        len(vocabulary),
+        "Stratifying %r by %d labels carried across rows (iterative stratification).", column.name, len(vocabulary)
     )
     return pd.DataFrame(
-        {label: [label in labels for labels in parsed] for label in vocabulary},
-        index=column.index,
-        dtype=int,
+        {label: [label in labels for labels in parsed] for label in vocabulary}, index=column.index, dtype=int
     )
 
 
 def _take_iterative(rows: Table, indicators: Table, share: float, seed: int) -> tuple[Table, Table]:
-    """Take ``share`` of ``rows`` while holding every label's rate steady, not every combination's.
-
-    With more than a handful of labels their combinations are nearly unique, so
-    treating a combination as a class leaves almost every row unsplittable.
-    Iterative stratification balances one label at a time instead, rarest first.
-    """
     if share <= 0.0:
         return rows.iloc[:0], rows
     if share >= 1.0:
         return rows, rows.iloc[:0]
-
-    # IterativeStratification takes no random_state and draws from numpy's global RNG.
-    # Seed it for a reproducible split, then hand the caller's state back: borrowing
-    # global randomness must leave no trace on the rest of the run.
     state = np.random.get_state()
     np.random.seed(seed)
     try:
-        stratifier = IterativeStratification(
-            n_splits=2,
-            order=2,
-            sample_distribution_per_fold=[1.0 - share, share],
-        )
+        stratifier = IterativeStratification(n_splits=2, order=2, sample_distribution_per_fold=[1.0 - share, share])
         taken, rest = next(stratifier.split(np.zeros((len(rows), 1)), indicators.to_numpy()))
     finally:
         np.random.set_state(state)
@@ -238,56 +214,37 @@ def _take_iterative(rows: Table, indicators: Table, share: float, seed: int) -> 
 
 
 def _strata(column: pd.Series, bins: int) -> pd.Series:
-    """The group each row is balanced within: its own value, or its quantile bin."""
     distinct = column.nunique(dropna=False)
     if pd.api.types.is_numeric_dtype(column) and distinct > bins:
         quantiles = min(bins, max(2, len(column) // 2))
         binned = pd.qcut(column, q=quantiles, labels=False, duplicates="drop")
         log.info(
-            "Stratifying by %d quantile bins of '%s' (%d distinct values, treated as continuous).",
-            int(binned.nunique()),
-            column.name,
-            distinct,
+            "Stratifying by %d quantile bins of %r (%d distinct values).", int(binned.nunique()), column.name, distinct
         )
         return binned.astype(str)
-    log.info("Stratifying by the %d distinct values of '%s' (treated as classes).", distinct, column.name)
+    log.info("Stratifying by the %d distinct values of %r.", distinct, column.name)
     return column.astype(str)
 
 
 def _take_stratified(rows: Table, strata: pd.Series, share: float, seed: int, column: str) -> tuple[Table, Table]:
-    """Take ``share`` of ``rows`` while keeping every stratum's proportion intact."""
     if share <= 0.0:
         return rows.iloc[:0], rows
     if share >= 1.0:
         return rows, rows.iloc[:0]
-
     counts = strata.value_counts()
     unsplittable = strata.isin(counts[counts < 2].index)
-    if unsplittable.any():
-        log.info(
-            "%d row(s) hold a value of '%s' that occurs once in the rows left to split; "
-            "a single row cannot be spread across stages, so they join this stage.",
-            int(unsplittable.sum()),
-            column,
-        )
     kept, splittable = rows[unsplittable], rows[~unsplittable]
     if splittable.empty:
         return kept, splittable
-
     wanted = max(0, round(share * len(rows)) - len(kept))
     adjusted = min(max(wanted / len(splittable), 1e-9), 1.0 - 1e-9)
     try:
         taken, rest = train_test_split(
-            splittable,
-            train_size=adjusted,
-            random_state=seed,
-            stratify=strata.loc[splittable.index],
+            splittable, train_size=adjusted, random_state=seed, stratify=strata.loc[splittable.index]
         )
     except ValueError as error:
         raise ValueError(
-            f"Cannot stratify by '{column}': every stage needs at least one row of each of its "
-            f"{strata.nunique()} distinct values, and {len(rows)} rows do not stretch that far "
-            f"(pandas: {error}). Use a coarser column, merge rare values, or drop 'stratify_by' "
-            f"to fall back on random_split."
+            f"Cannot stratify by {column!r}: every split needs one row of each of its {strata.nunique()} values and "
+            f"{len(rows)} rows do not stretch that far ({error}). Use a coarser column, or a rule that needs none."
         ) from error
     return pd.concat([kept, taken]), rest

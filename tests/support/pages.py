@@ -1,46 +1,58 @@
-"""Reading a drawn page back: the picture it embeds, and a batch whose picture is known in advance.
-
-A samples page is the only public face of the grid's de-normalisation, so a test about
-the numbers it undoes reads the pixels off the page rather than the attribute they came from.
-"""
+"""Trackers a test can look inside: one that shows pages, one that keeps files, and one that only holds numbers."""
 
 from __future__ import annotations
 
-import base64
-import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
-import cv2
-import numpy as np
-import torch
-
-from src.core import Batch
-
-COLOUR: tuple[int, int, int] = (51, 128, 204)
-"""The RGB every pixel of ``colour_batch`` shows once de-normalised: (0.2, 0.5, 0.8) of 255."""
-
-_EMBEDDED_PNG = re.compile(r"data:image/png;base64,([A-Za-z0-9+/=]+)")
+from lightning.pytorch.loggers import Logger
 
 
-def first_image(page: str) -> np.ndarray:
-    """The first picture on the page, decoded to an RGB array."""
-    embedded = _EMBEDDED_PNG.search(page)
-    assert embedded is not None, "the page embeds no picture"
-    decoded = cv2.imdecode(np.frombuffer(base64.b64decode(embedded.group(1)), np.uint8), cv2.IMREAD_COLOR)
-    assert decoded is not None, "the embedded picture is not a PNG cv2 can read"
-    return cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)
+class NumbersOnly(Logger):
+    """What most backends are: a place for scalars, and nothing that renders."""
+
+    @property
+    def name(self) -> str:
+        return "numbers"
+
+    @property
+    def version(self) -> str:
+        return "0"
+
+    def log_hyperparams(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def log_metrics(self, metrics: Mapping[str, float], step: int | None = None) -> None:
+        return None
 
 
-def colour_batch(mean: Sequence[float], std: Sequence[float], rows: int = 4) -> Batch:
-    """Four 2x2 images of one colour, normalised by ``mean``/``std`` the way the transforms would.
+class PageRecorder(NumbersOnly):
+    """A backend that can show a page, and keeps every one it was given."""
 
-    Drawn by a grid that undoes the same numbers, every pixel comes back as ``COLOUR``;
-    drawn by one that undoes different numbers, none does.
-    """
-    value = torch.tensor([channel / 255 for channel in COLOUR]).view(1, 3, 1, 1)
-    normalised = (value - torch.tensor(mean).view(1, 3, 1, 1)) / torch.tensor(std).view(1, 3, 1, 1)
-    return Batch(
-        inputs={"image": normalised.expand(rows, 3, 2, 2).clone()},
-        targets={"label": torch.tensor([index % 2 for index in range(rows)])},
-        meta={"cells": [{"image": f"images/{index}.png"} for index in range(rows)]},
-    )
+    def __init__(self) -> None:
+        super().__init__()
+        self.pages: list[tuple[str, str, int]] = []
+        self.fails = False
+        """Set by a test that needs the far end to be unreachable, which is what a real one may be."""
+
+    @property
+    def name(self) -> str:
+        return "pages"
+
+    def log_html(self, title: str, html: str, iteration: int) -> None:
+        if self.fails:
+            raise OSError("the page could not be written")
+        self.pages.append((title, html, iteration))
+
+
+class FileRecorder(NumbersOnly):
+    """A backend that can keep files, and remembers every one it was handed, by name, with its companions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.files: list[tuple[str, tuple[str, ...]]] = []
+
+    def log_file(self, path: Path, travels_with: Sequence[Path] = ()) -> None:
+        assert path.exists() and all(one.exists() for one in travels_with), "a run handed over a file it never wrote"
+        self.files.append((path.name, tuple(one.name for one in travels_with)))

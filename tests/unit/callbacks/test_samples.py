@@ -1,407 +1,237 @@
-"""The samples callback: due-gating, loud refusals, and one page per due batch."""
+"""A batch of samples as a page in the tracker: when one is drawn, and what it holds."""
 
 from __future__ import annotations
 
-import logging
-from functools import partial
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
-import numpy as np
+import lightning as L
 import pytest
-import torch
-from torch.utils.data import DataLoader
 
 from src.callbacks.samples import SampleGrid
-from src.config import ExperimentConfig
-from src.core import Batch
-from src.core.taxonomy import Stage
-from src.tasks import MetricLearning, Task
-from src.training import TrainingModule
-from src.training.ports import preview_of
-from tests.support.entities import a_task
-from tests.support.fakes import Batches, PageLogger, a_composite
-from tests.support.lightning import quiet_trainer
-from tests.support.narrowing import tensor
-from tests.support.pages import COLOUR, colour_batch, first_image
-
-MEAN = (0.0, 0.0, 0.0)
-STD = (1.0, 1.0, 1.0)
-
-
-def task_of() -> Task:
-    return a_task(class_names=["cat", "dog"])
-
-
-def module(tasks: list[Task] | None = None) -> TrainingModule:
-    return TrainingModule(
-        model=a_composite(12),
-        tasks=tasks if tasks is not None else [task_of()],
-        optimizer_factory=partial(torch.optim.SGD, lr=0.1),
-    )
-
-
-def batch(**meta: Any) -> Batch:
-    return Batch(
-        inputs={"image": torch.rand(4, 3, 2, 2)},
-        targets={"label": torch.tensor([0, 1, 0, 1])},
-        meta={"cells": [{"image": f"images/{index}.png"} for index in range(4)], **meta},
-    )
-
-
-def grid(**overrides: Any) -> SampleGrid:
-    declared: dict[str, Any] = {
-        "every_n_epochs": 1,
-        "stages": ("val",),
-        "mean": MEAN,
-        "std": STD,
-    }
-    return SampleGrid(**(declared | overrides))
-
-
-def drawn(callback: SampleGrid, trained: TrainingModule, logger: PageLogger, sample: Batch) -> PageLogger:
-    """Drive the two calls Lightning makes: the step, then the hook it feeds the step's return to."""
-    trainer = quiet_trainer(logger=logger)
-    callback.setup(trainer, trained, stage="fit")
-    outputs = trained.validation_step(sample, 0)
-    callback.on_validation_batch_end(trainer, trained, outputs, sample, 0)
-    return logger
-
-
-def test_a_step_that_returns_no_preview_is_named_not_skipped(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Only a step can show what a step returns, so this is checked at the first drawn batch — and said, not skipped.
-
-    A run that draws nothing while saying nothing is the worst outcome a page can have.
-    """
-    trained = module()
-    trainer = quiet_trainer(logger=(logger := PageLogger()))
-    callback = grid()
-    callback.setup(trainer, trained, stage="fit")
-
-    with caplog.at_level(logging.WARNING):
-        callback.on_validation_batch_end(trainer, trained, torch.tensor(1.0), batch(), 0)
-        callback.on_validation_batch_end(trainer, trained, torch.tensor(1.0), batch(), 0)
-
-    assert logger.pages == []
-    said = [record.message for record in caplog.records if "StepPreview" in record.message]
-    assert len(said) == 1  # once, however many batches pass
-    assert "Tensor" in said[0]
-
-
-def test_a_task_the_preview_does_not_carry_is_named_not_silently_lost(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A module that previews only some of the declared tasks loses the rest from the
-    page; the loss is said once, naming the task and what the preview lacked, and the
-    tasks the preview does carry are still drawn."""
-    extra = a_task(name="extra", class_names=["a", "b"])
-    callback, trained = grid(), module([task_of(), extra])
-
-    with caplog.at_level(logging.WARNING):
-        logger = drawn(callback, trained, PageLogger(), batch())
-        drawn(callback, trained, logger, batch())
-
-    assert len(logger.pages) == 2  # the page itself survives the missing task
-    said = [record.message for record in caplog.records if "'extra'" in record.message]
-    assert len(said) == 1  # once, however many batches pass
-    assert "outputs and targets" in said[0]
-
-
-def test_a_tracker_without_log_html_warns_once_and_the_run_proceeds(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A CSV run with the callback declared should say so once, not die and not stay silent."""
-    trainer = quiet_trainer()
-    callback = grid()
-    trained = module()
-
-    with caplog.at_level(logging.WARNING):
-        callback.setup(trainer, trained, stage="fit")
-        callback.setup(trainer, trained, stage="test")  # Lightning calls setup per stage
-
-    assert len([record for record in caplog.records if "log_html" in record.message]) == 1
-
-
-def test_the_grid_denormalises_by_what_the_root_config_normalises_by() -> None:
-    """Two readers of one set of numbers, and a drift between them is invisible.
-
-    The transforms normalise by the root's `mean`/`std`; this grid undoes exactly
-    that to show the pixels back. If the two defaults were written separately and
-    one moved, every page would be mis-coloured — and wrong colours read as a model
-    problem, which is the one thing a page of samples exists to rule out.
-    """
-    mean = ExperimentConfig.model_fields["mean"].get_default(call_default_factory=True)
-    std = ExperimentConfig.model_fields["std"].get_default(call_default_factory=True)
-
-    page = drawn(
-        SampleGrid(mean=mean, std=std, every_n_epochs=1, stages=("val",)),
-        module(),
-        PageLogger(),
-        colour_batch(mean, std),
-    )
-
-    assert first_image(page.pages[0][1])[0, 0].tolist() == pytest.approx(COLOUR, abs=1)
-
-
-def test_the_default_draws_on_every_stage_the_framework_has() -> None:
-    """Derived from `Stage`, so a new member is drawable by existing rather than by an edit here."""
-    assert set(SampleGrid(mean=MEAN, std=STD)._stages) == set(Stage)
-
-
-def test_an_unknown_stage_is_refused_with_the_valid_ones() -> None:
-    """At build time, not by drawing nothing for a whole run."""
-    with pytest.raises(ValueError, match="train, val, test"):
-        grid(stages=("validation",))
-
-
-@pytest.mark.parametrize(
-    ("declared", "expected"),
-    [
-        ({"num_images": 0}, "num_images >= 1"),
-        ({"every_n_epochs": 0}, "every_n_epochs >= 1"),
-        ({"batch_index": -1}, "batch_index >= 0"),
-        ({"threshold": 1.5}, r"\[0, 1\]"),
-        ({"std": (1.0,)}, "one std per mean"),
-        # `max_side: 0` scales every picture and every mask to a single pixel, and
-        # the page builds and uploads a grid of dots without a word.
-        ({"max_side": 0}, "max_side >= 1"),
-        ({"max_chip_chars": 0}, "max_chip_chars >= 1"),
-    ],
-)
-def test_a_value_that_could_only_draw_nothing_is_refused_by_name(declared: dict[str, Any], expected: str) -> None:
-    """Build time is where these fail; an epoch of silence is not a diagnosis."""
-    with pytest.raises(ValueError, match=expected):
-        grid(**declared)
+from src.core import DatasetInfo, InputInfo, TargetInfo
+from src.data import DataModule
+from src.experiment import Experiment
+from src.tasks.regression import Regression as RegressionTask
+from src.tasks.segmentation import DenseOutput
+from src.training import TrainingData
+from tests.support.pages import PageRecorder
+from tests.unit.callbacks.conftest import prepared
 
+SHOWING = {"_target_": "tests.support.pages.PageRecorder"}
+NUMBERS = {"_target_": "tests.support.pages.NumbersOnly"}
 
-def test_the_page_is_drawn_from_the_hooks_own_argument_not_from_anything_kept() -> None:
-    """A step returns its preview and Lightning hands it back per batch; nothing is retained.
 
-    Written so it can fail. Two batches with opposite truth go through the hook in
-    turn, and each page must show its own. Anything retained between calls — a
-    module field, a cache in the callback — leaves the second page labelled with the
-    first batch's truth, which is the whole failure mode returning-not-remembering
-    removes. The earlier version of this test passed ``outputs=None``, so ``_draw``
-    bailed before it reached the batch and the assertion held under any
-    implementation, including one that drew the wrong batch.
-    """
-    trained, logger = module(), PageLogger()
-    trainer = quiet_trainer(logger=logger)
-    callback = grid()
-    callback.setup(trainer, trained, stage="fit")
-    cats, dogs = batch(), batch()
-    cats.targets["label"] = torch.zeros(4, dtype=torch.long)
-    dogs.targets["label"] = torch.ones(4, dtype=torch.long)
-
-    callback.on_validation_batch_end(trainer, trained, trained.validation_step(cats, 0), cats, 0)
-    callback.on_validation_batch_end(trainer, trained, trained.validation_step(dogs, 0), dogs, 0)
+def drawing(**declared: Any) -> list[dict[str, Any]]:
+    return [{"name": "samples", "every_n_epochs": 1, **declared}]
 
-    first, second = logger.pages[0][1], logger.pages[1][1]
-    assert 'data-key="label::gt::cat"' in first and 'data-key="label::gt::dog"' not in first
-    assert 'data-key="label::gt::dog"' in second and 'data-key="label::gt::cat"' not in second
 
+def fitted(declaration: Mapping[str, Any], **overrides: Any) -> PageRecorder:
+    """A run that trains and is tested, and the backend that kept every page it drew."""
+    built = prepared(declaration, tracker=SHOWING, **overrides)
+    built.trainer.fit(built.module, datamodule=built.data)
+    built.trainer.test(built.module, datamodule=built.data)
+    return _recorder(built)
 
-def test_the_grid_asks_for_a_preview_only_on_the_batch_it_will_draw() -> None:
-    """One policy, read twice: what it declares before the step is what it draws after.
 
-    The request is what keeps a preview from being built on every step of every run
-    — it shares storage with the activated outputs, which Lightning then holds alive
-    through the optimizer step. If this drifted from `_is_due`, the grid would
-    either draw nothing or pay for every batch again.
-    """
-    callback = grid(batch_index=1)
-    trainer = quiet_trainer(logger=PageLogger())
-    trained = module()
+def titles(shown: PageRecorder) -> list[str]:
+    return [title for title, _, _ in shown.pages]
 
-    asked = []
-    for index in range(3):
-        callback.on_validation_batch_start(trainer, trained, batch(), index)
-        asked.append(callback.awaiting_preview)
 
-    assert asked == [False, True, False]
+def _recorder(built: Experiment) -> PageRecorder:
+    return next(one for one in built.trainer.loggers if isinstance(one, PageRecorder))
 
 
-def test_a_due_validation_batch_becomes_one_page() -> None:
-    logger = drawn(grid(), module(), PageLogger(), batch())
+class TestWhenAPageIsDrawn:
+    def test_one_page_per_stage_the_run_declared(self, declaration: Mapping[str, Any]) -> None:
+        shown = fitted(declaration, callbacks=drawing(stages=["val", "test"]))
 
-    title, page, iteration = logger.pages[0]
-    assert title == "samples/val"
-    assert "label::gt::" in page
-    assert "label::pred::" in page
-    assert iteration == 0
+        assert sorted(titles(shown)) == ["samples/test", "samples/val"]
 
+    def test_a_stage_left_out_draws_nothing(self, declaration: Mapping[str, Any]) -> None:
+        assert titles(fitted(declaration, callbacks=drawing(stages=["test"]))) == ["samples/test"]
 
-def test_the_page_draws_the_forward_that_trained_not_a_second_one() -> None:
-    """Same weights, same batch: the chips must agree with the step the module kept."""
-    trained = module()
-    sample = batch()
-    logger = drawn(grid(), trained, PageLogger(), sample)
+    def test_only_the_batch_the_run_named_is_drawn(self, declaration: Mapping[str, Any]) -> None:
+        """A fixed batch rather than a lucky one: two pages of a run compare only if it is the same samples."""
+        assert fitted(declaration, callbacks=drawing(stages=["train"], batch_index=99)).pages == []
 
-    kept = preview_of(trained.validation_step(sample, 0))
-    assert kept is not None
-    predicted = int(tensor(kept.outputs["label"])[0].argmax().item())
-    assert f'data-key="label::pred::{["cat", "dog"][predicted]}"' in logger.pages[0][1]
+    def test_the_cadence_is_counted_in_epochs(self, declaration: Mapping[str, Any]) -> None:
+        shown = fitted(declaration, epochs=3, callbacks=drawing(every_n_epochs=2, stages=["val"]))
 
+        assert [iteration for _, _, iteration in shown.pages] == [0, 2]
 
-def test_the_readable_cell_reaches_the_page_as_the_samples_source() -> None:
-    """The provenance path end to end: a table cell becomes the pill on a cell."""
-    logger = drawn(grid(), module(), PageLogger(), batch())
+    def test_the_test_stage_draws_whatever_the_cadence_says(self, declaration: Mapping[str, Any]) -> None:
+        """It runs once, and Lightning reports its epoch as the fit's final count — so a cadence would make
+        whether a test page exists at all depend on how many epochs the run happened to have."""
+        assert "samples/test" in titles(fitted(declaration, epochs=1, callbacks=drawing(every_n_epochs=5)))
 
-    assert 'data-copy="images/0.png"' in logger.pages[0][1]
+    def test_the_sanity_check_draws_nothing(self, declaration: Mapping[str, Any]) -> None:
+        """An untrained network has no answer to where the model is wrong, and the page would land under
+        the same title and iteration as the first real epoch's."""
+        built = prepared(
+            declaration,
+            tracker=SHOWING,
+            callbacks=drawing(stages=["val"]),
+            trainer={"accelerator": "cpu", "num_sanity_val_steps": 1, "enable_progress_bar": False},
+        )
+        built.trainer.fit(built.module, datamodule=built.data)
 
+        assert [iteration for _, _, iteration in _recorder(built).pages] == [0]
 
-def test_a_cell_with_no_picture_behind_it_is_drawn_as_text() -> None:
-    """A caption reaches the model as input_ids; the words survive only in the row."""
-    sample = batch(cells=[{"image": f"images/{i}.png", "caption": "a cat"} for i in range(4)])
-    sample.inputs["caption"] = torch.zeros(4, 6, dtype=torch.long)
 
-    logger = drawn(grid(), module(), PageLogger(), sample)
+class TestWhatThePageHolds:
+    def test_a_cell_per_sample_it_was_asked_for(self, declaration: Mapping[str, Any]) -> None:
+        shown = fitted(declaration, callbacks=drawing(stages=["test"], num_images=2))
 
-    assert "a cat" in logger.pages[0][1]
+        assert shown.pages[0][1].count('class="cell') == 2
 
+    def test_it_draws_what_the_run_learned_rather_than_only_reporting_a_number(
+        self, declaration: Mapping[str, Any]
+    ) -> None:
+        page = fitted(declaration, callbacks=drawing(stages=["test"])).pages[0][1]
 
-def test_an_undeclared_stage_is_not_drawn() -> None:
-    logger = drawn(grid(stages=("test",)), module(), PageLogger(), batch())
+        assert "cat" in page or "dog" in page
+        assert "data-verdicts=" in page
 
-    assert logger.pages == []
+    def test_a_batch_smaller_than_the_page_is_not_padded(self, declaration: Mapping[str, Any]) -> None:
+        page = fitted(declaration, callbacks=drawing(stages=["test"], num_images=99)).pages[0][1]
 
+        assert 0 < page.count('class="cell') <= 2
 
-def test_a_batch_that_is_not_the_chosen_one_is_not_drawn() -> None:
-    """A fixed batch index keeps the same samples on the page as epochs pass."""
-    trained = module()
-    sample = batch()
-    trainer = quiet_trainer(logger=(logger := PageLogger()))
-    callback = grid()
-    callback.setup(trainer, trained, stage="fit")
-    outputs = trained.validation_step(sample, 0)
 
-    callback.on_validation_batch_end(trainer, trained, outputs, sample, 3)
+class TestWhenThereIsNowhereToShowIt:
+    def test_a_backend_that_shows_no_pages_is_told_once_rather_than_once_a_stage(
+        self, declaration: Mapping[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Lightning runs setup once for the fit and again for the test, so the plain thing says it twice."""
+        built = prepared(declaration, epochs=2, tracker=NUMBERS, callbacks=drawing())
+        with caplog.at_level("WARNING"):
+            built.trainer.fit(built.module, datamodule=built.data)
+            built.trainer.test(built.module, datamodule=built.data)
 
-    assert logger.pages == []
-
-
-def fitted(callback: SampleGrid, root: Path, **trainer_kwargs: Any) -> PageLogger:
-    """A real fit, because the defects this pins only appear when Lightning drives."""
-    logger = PageLogger()
-    loader = DataLoader(Batches([batch(), batch()]), batch_size=None)
-    trainer = quiet_trainer(
-        logger=logger,
-        callbacks=[callback],
-        default_root_dir=root,
-        log_every_n_steps=1,
-        **trainer_kwargs,
-    )
-    trainer.fit(module(), train_dataloaders=loader, val_dataloaders=loader)
-    return logger
-
-
-def test_the_sanity_check_does_not_produce_a_page(tmp_path: Path) -> None:
-    """It runs a val batch before a single optimizer step, and lands on the same iteration.
-
-    Two artifacts under one title and one iteration: a tracker shows one of them
-    and nothing says which. The page's question has no answer at step zero anyway.
-    """
-    logger = fitted(grid(), tmp_path, num_sanity_val_steps=2)
-
-    assert [(title, iteration) for title, _, iteration in logger.pages] == [("samples/val", 0)]
-
-
-def test_a_page_is_drawn_from_the_batch_the_hook_was_handed(tmp_path: Path) -> None:
-    """End to end through Lightning: the preview a callback reads is its own batch's."""
-    logger = fitted(grid(), tmp_path, num_sanity_val_steps=0)
-
-    assert len(logger.pages) == 1
-    assert "label::pred::" in logger.pages[0][1]
-
-
-def test_a_test_pass_draws_whatever_the_fits_epoch_count_happened_to_be(tmp_path: Path) -> None:
-    """A test pass runs once and has no epochs, so an epoch cadence cannot gate it.
-
-    Lightning reports ``current_epoch`` during test as the fit's final count, and
-    ``run`` drives fit and test on one trainer — so ``epochs % every_n_epochs``
-    silently decided whether a test grid existed at all. Measured: ``max_epochs=3``
-    with the default cadence of 5 drew nothing and said nothing. Three is chosen
-    here for exactly that reason.
-    """
-    logger, trained = PageLogger(), module()
-    loader = DataLoader(Batches([batch(), batch()]), batch_size=None)
-    trainer = quiet_trainer(
-        logger=logger,
-        max_epochs=3,
-        callbacks=[grid(stages=("test",), every_n_epochs=5)],
-        default_root_dir=tmp_path,
-        log_every_n_steps=1,
-    )
-
-    trainer.fit(trained, train_dataloaders=loader, val_dataloaders=loader)
-    trainer.test(trained, dataloaders=loader, verbose=False)
-
-    assert [title for title, _, _ in logger.pages] == ["samples/test"]
-
-
-def test_the_drawn_pixels_are_the_source_image_back_again() -> None:
-    """Checking a normalisation or a colour-space mistake is the one job mean/std are here for.
-
-    ``.byte()`` truncates toward zero rather than rounding, which measured a grey
-    level off the source on 62 of 256 values — so a pixel diff against the original
-    never came back clean, and the check the page exists to enable did not work.
-    """
-    ramp = torch.arange(256, dtype=torch.float32).reshape(1, 1, 16, 16) / 255.0
-    mean, std = (0.485,), (0.229,)
-    callback = grid(mean=mean, std=std)
-
-    drawn_pixels = callback._to_uint8((ramp - mean[0]) / std[0], count=1)
-
-    assert np.array_equal(drawn_pixels[0, ..., 0], (ramp[0, 0] * 255).round().to(torch.uint8).numpy())
-
-
-def test_an_input_with_more_channels_than_mean_values_is_skipped_and_named(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A 4-band input against a 3-value mean is skipped and named, and the rest of the page still draws.
-
-    A bare shape mismatch from a batch-end hook would take the run with it, an hour in, over a picture.
-    """
-    sample = batch()
-    sample.inputs["multispectral"] = torch.rand(4, 5, 2, 2)
-
-    with caplog.at_level(logging.WARNING):
-        logger = drawn(grid(), module(), PageLogger(), sample)
-
-    assert logger.pages  # the run goes on, and the ordinary picture is still drawn
-    said = [record.message for record in caplog.records if "multispectral" in record.message]
-    assert len(said) == 1
-    assert "5 channels" in said[0] and "3 mean/std" in said[0]
-
-
-def test_a_task_with_nothing_to_show_is_named_once_with_its_reason(caplog: pytest.LogCaptureFixture) -> None:
-    """'Not drawn' and 'nothing to show' differ, and silence would hide which one it is."""
-    with caplog.at_level(logging.INFO):
-        grid().setup(quiet_trainer(), module([task_of(), a_task(name="emb", kind=MetricLearning())]), stage="fit")
-
-    said = [record.message for record in caplog.records if "'emb'" in record.message]
-    assert len(said) == 1
-    assert "metric learning" in said[0]
-
-
-def test_a_module_that_declares_no_tasks_is_named_once(caplog: pytest.LogCaptureFixture) -> None:
-    """A module of your own without ``tasks`` draws nothing, and the run says so rather than crashing."""
-    from types import SimpleNamespace
-    from typing import cast
-
-    callback = grid()
-    with caplog.at_level(logging.WARNING):
-        callback.setup(quiet_trainer(), cast("TrainingModule", SimpleNamespace()), stage="fit")
-        callback.setup(quiet_trainer(), cast("TrainingModule", SimpleNamespace()), stage="test")
-
-    said = [record.message for record in caplog.records if "tasks" in record.message]
-    assert len(said) == 1
-
-
-def test_the_pages_normalisation_is_the_runs_and_never_a_default_of_its_own() -> None:
-    """``mean``/``std`` reach the page as ``${mean}`` from the root; a default here would be a second
-    declaration of the same numbers, free to disagree with the one the transforms normalised by."""
-    with pytest.raises(TypeError, match="mean"):
-        SampleGrid(std=STD)  # type: ignore[call-arg]
+        assert sum("can carry a page" in record.message for record in caplog.records) == 1
+
+
+class TestDeclaration:
+    def test_a_stage_this_framework_does_not_have_is_refused_with_the_ones_it_does(self) -> None:
+        """The name a run reaches for first: every library spells this one differently, and here it is `val`."""
+        with pytest.raises(ValueError, match="validation"):
+            SampleGrid(stages=["validation"])
+
+    @pytest.mark.parametrize(("knob", "value"), [("num_images", 0), ("every_n_epochs", 0), ("batch_index", -1)])
+    def test_a_knob_that_could_only_draw_nothing_is_refused(self, knob: str, value: int) -> None:
+        with pytest.raises(ValueError, match=knob):
+            SampleGrid(**{knob: value})  # type: ignore[arg-type]
+
+
+class TestWhatItCannotDraw:
+    """Said once, and never at the cost of the run — the promise the class docstring makes."""
+
+    def test_a_pipeline_this_framework_did_not_prepare_is_named(
+        self, declaration: Mapping[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Nothing then knows how an image was normalised, so nothing can show it as the file held it."""
+        built = prepared(declaration)
+
+        with caplog.at_level("WARNING"):
+            SampleGrid().setup(L.Trainer(logger=False), built.module, "fit")
+
+        assert any("pipeline this framework prepares" in record.message for record in caplog.records)
+
+    def test_an_input_that_declares_no_statistics_is_named(
+        self, declaration: Mapping[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The silent version of this is a run that simply never draws, with nothing said about why."""
+        built = prepared(declaration)
+        trainer = L.Trainer(logger=False)
+        trainer.datamodule = TrainingData(_Blind())  # type: ignore[attr-defined]
+
+        with caplog.at_level("WARNING"):
+            SampleGrid().setup(trainer, built.module, "fit")
+
+        assert any("normalised" in record.message for record in caplog.records)
+
+    def test_a_task_nothing_draws_is_named(
+        self, declaration: Mapping[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A number at every pixel is a heat map, which the display vocabulary has no label for yet.
+
+        That the rest of the run still draws is held where the decision is made, in the gallery's own
+        tests; what is held here is that a run is told which task it lost and why.
+        """
+        built = prepared(declaration)
+        built.trainer.datamodule = built.data  # type: ignore[attr-defined]
+        depth = type("DepthMap", (DenseOutput, RegressionTask), {})("depth", TargetInfo())
+        built.module.learner.tasks = {**built.module.learner.tasks, "depth": depth}
+
+        with caplog.at_level("WARNING"):
+            SampleGrid().setup(built.trainer, built.module, "fit")
+
+        assert any("number at every pixel" in record.message for record in caplog.records)
+
+    def test_a_page_that_cannot_be_built_costs_the_page_and_not_the_run(
+        self, declaration: Mapping[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The loop calls the grid inside its own step, so anything escaping ends the fit at whatever
+        epoch first went wrong — a full disk, an unreachable service, a mask at the wrong resolution."""
+        built = prepared(declaration, tracker=SHOWING, callbacks=drawing(stages=["train"]))
+        recorder = _recorder(built)
+        recorder.fails = True
+
+        with caplog.at_level("WARNING"):
+            built.trainer.fit(built.module, datamodule=built.data)
+
+        assert built.trainer.state.finished
+        assert recorder.pages == []
+        assert sum("stopped drawing" in record.message for record in caplog.records) == 1
+
+    def test_it_stops_drawing_into_a_run_that_is_over(self, declaration: Mapping[str, Any]) -> None:
+        """The module keeps the watcher, so a grid still holding its first trainer would write a second
+        run's pages into the first run's tracker, under the first run's epoch number."""
+        built = prepared(declaration, tracker=SHOWING, callbacks=drawing(stages=["test"]))
+        built.trainer.fit(built.module, datamodule=built.data)
+        built.trainer.test(built.module, datamodule=built.data)
+        drawn = len(_recorder(built).pages)
+
+        second = prepared(declaration, tracker=SHOWING, callbacks=[])
+        second.trainer.test(built.module, datamodule=built.data)
+
+        assert len(_recorder(built).pages) == drawn
+        assert _recorder(second).pages == []
+
+
+class TestTheCadence:
+    def test_it_counts_the_epochs_this_stage_runs_rather_than_the_trainer_s(
+        self, declaration: Mapping[str, Any]
+    ) -> None:
+        """A run declaring `check_val_every_n_epoch: 2` validates only on odd epochs, so a cadence
+        tested for divisibility against the epoch number lands on none of them — measured, that pairing
+        drew no validation page at all for any even cadence."""
+        built = prepared(
+            declaration,
+            epochs=6,
+            tracker=SHOWING,
+            callbacks=drawing(every_n_epochs=2, stages=["val"]),
+            trainer={"accelerator": "cpu", "check_val_every_n_epoch": 2, "enable_progress_bar": False},
+        )
+        built.trainer.fit(built.module, datamodule=built.data)
+
+        assert [iteration for _, _, iteration in _recorder(built).pages] == [1, 5]
+
+
+class _Blind(DataModule):
+    """A prepared pipeline with one input, which says nothing about how it was normalised."""
+
+    @property
+    def preprocessor(self) -> Any:
+        raise NotImplementedError
+
+    @property
+    def info(self) -> DatasetInfo:
+        return DatasetInfo(inputs={"image": InputInfo(shape=None)}, targets={})
+
+    def setup(self, splits: Any) -> None:
+        raise NotImplementedError
+
+    def dataset(self, split: str) -> Any:
+        raise NotImplementedError

@@ -1,89 +1,135 @@
-"""``Splitter`` contract: deterministic, exhaustive, disjoint stage splits."""
+"""One table becomes named splits; every split keeps at least one row or the run refuses to start."""
 
 from __future__ import annotations
 
 import pandas as pd
 import pytest
 
-from src.config import SplitConfig
-from src.core import Stage
-from src.data import random_split
+from src.data.split import GroupedSplit, RandomSplit, Split, Splitter, StratifiedSplit, split_table
+
+FRACTIONS = {"train": 0.6, "val": 0.2, "test": 0.2}
 
 
-def make_table(rows: int) -> pd.DataFrame:
-    return pd.DataFrame({"path": [f"img_{index}.jpg" for index in range(rows)]})
+@pytest.fixture
+def table() -> pd.DataFrame:
+    rows = 100
+    return pd.DataFrame(
+        {
+            "species": ["cat" if i % 4 else "dog" for i in range(rows)],  # 75 / 25
+            "age": [float(i) for i in range(rows)],
+            "tags": ["a,b" if i % 3 == 0 else ("a" if i % 3 == 1 else "b") for i in range(rows)],
+            "patient": [i // 5 for i in range(rows)],
+        }
+    )
 
 
-def test_random_split_respects_fractions() -> None:
-    split = random_split({Stage.TRAIN: 0.5, Stage.VAL: 0.25, Stage.TEST: 0.25}, seed=42)
+def test_random_split_divides_by_fraction_and_is_seeded(table: pd.DataFrame) -> None:
+    parts = split_table(table, Split(FRACTIONS, seed=1))
+    again = split_table(table, Split(FRACTIONS, seed=1))
 
-    parts = split(make_table(8))
-
-    assert {stage: len(part) for stage, part in parts.items()} == {
-        Stage.TRAIN: 4,
-        Stage.VAL: 2,
-        Stage.TEST: 2,
-    }
+    assert {name: len(part) for name, part in parts.items()} == {"train": 60, "val": 20, "test": 20}
+    assert sum(len(part) for part in parts.values()) == len(table)
+    assert all(parts[name].equals(again[name]) for name in FRACTIONS)
+    assert not parts["train"].equals(split_table(table, Split(FRACTIONS, seed=2))["train"])
 
 
-def test_a_run_declaring_no_test_share_cuts_no_test_rows() -> None:
-    """The whole reason a zero share is dropped rather than passed on as zero.
+def test_stratified_split_keeps_class_shares_in_every_part(table: pd.DataFrame) -> None:
+    parts = split_table(table, Split(FRACTIONS, rule=StratifiedSplit(by="species")))
 
-    The last stage a splitter cuts takes whatever flooring left over, and test is
-    last. Measured on these very numbers: `{train: 0.7, val: 0.3, test: 0.0}` handed
-    over intact splits nine rows 6/2/**1** — so a run that declared no test set
-    would report a test metric computed on that one leftover row, and val would be
-    short of it. Dropped, the same nine rows split 6/3.
+    for part in parts.values():
+        assert (part["species"] == "dog").mean() == pytest.approx(0.25, abs=0.05)
+
+
+def test_stratified_split_bins_a_continuous_column(table: pd.DataFrame) -> None:
+    parts = split_table(table, Split(FRACTIONS, rule=StratifiedSplit(by="age", bins=5)))
+
+    assert parts["val"]["age"].mean() == pytest.approx(table["age"].mean(), abs=15)
+
+
+def test_stratified_split_balances_multilabel_cells_one_label_at_a_time(table: pd.DataFrame) -> None:
+    parts = split_table(table, Split(FRACTIONS, rule=StratifiedSplit(by="tags")))
+
+    assert all(part["tags"].str.contains("b").any() for part in parts.values())
+
+
+def test_group_split_keeps_a_group_in_one_part(table: pd.DataFrame) -> None:
+    parts = split_table(table, Split(FRACTIONS, rule=GroupedSplit(by="patient")))
+
+    seen = [set(part["patient"]) for part in parts.values()]
+    assert all(a.isdisjoint(b) for i, a in enumerate(seen) for b in seen[i + 1 :])
+    assert len(parts["train"]) == pytest.approx(60, abs=10)
+
+
+RULES = [
+    pytest.param(RandomSplit(), id="random"),
+    pytest.param(StratifiedSplit(by="species"), id="stratified"),
+    pytest.param(GroupedSplit(by="patient"), id="grouped"),
+]
+
+
+@pytest.mark.parametrize("rule", RULES)
+def test_every_rule_deals_each_row_exactly_once(rule: Splitter, table: pd.DataFrame) -> None:
+    """A division that loses rows is the one failure a split cannot report by being empty.
+
+    Written against the ages, which are unique per row: the parts together have to be the table, and
+    no row may sit in two of them.
     """
-    declared = SplitConfig.model_validate({"train": 0.7, "val": 0.3, "test": 0})
+    parts = split_table(table, Split(FRACTIONS, rule=rule))
+    dealt = [age for part in parts.values() for age in part["age"]]
 
-    parts = random_split(declared.fractions(), seed=declared.seed)(make_table(9))
-
-    assert {stage: len(part) for stage, part in parts.items()} == {Stage.TRAIN: 6, Stage.VAL: 3}
-
-
-def test_random_split_covers_every_row_exactly_once() -> None:
-    split = random_split({Stage.TRAIN: 0.5, Stage.VAL: 0.5}, seed=0)
-    table = make_table(10)
-
-    parts = split(table)
-
-    covered = sorted(path for part in parts.values() for path in part["path"])
-    assert covered == sorted(table["path"])
+    assert sorted(dealt) == sorted(table["age"]) and len(dealt) == len(set(dealt))
 
 
-def test_random_split_is_deterministic_for_a_seed() -> None:
-    fractions = {Stage.TRAIN: 0.75, Stage.VAL: 0.25}
+def test_a_row_with_no_group_of_its_own_is_named_rather_than_dropped(table: pd.DataFrame) -> None:
+    """Whose patient is unknown is a question for whoever wrote the table: keeping every such row
+    together is one experiment and dropping them is another, and pandas answers it silently."""
+    holed = table.copy()
+    holed.loc[3, "patient"] = None
 
-    first = random_split(fractions, seed=7)(make_table(12))
-    second = random_split(fractions, seed=7)(make_table(12))
-
-    assert first[Stage.TRAIN]["path"].tolist() == second[Stage.TRAIN]["path"].tolist()
-
-
-def test_random_split_gives_the_remainder_to_the_last_stage() -> None:
-    split = random_split({Stage.TRAIN: 1 / 3, Stage.VAL: 2 / 3}, seed=0)
-
-    parts = split(make_table(4))
-
-    assert len(parts[Stage.TRAIN]) == 1
-    assert len(parts[Stage.VAL]) == 3
+    with pytest.raises(ValueError, match="patient"):
+        split_table(holed, Split(FRACTIONS, rule=GroupedSplit(by="patient")))
 
 
-def test_random_split_rejects_fractions_not_summing_to_one() -> None:
-    with pytest.raises(ValueError, match="sum"):
-        random_split({Stage.TRAIN: 0.5, Stage.VAL: 0.2}, seed=0)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"fractions": {}}, id="no fractions"),
+        pytest.param({"fractions": {"train": 0.5, "val": 0.4}}, id="not summing to one"),
+        pytest.param({"fractions": {"train": 1.0, "a/b": 0.0}}, id="split name with a separator"),
+    ],
+)
+def test_refuses_a_declaration_it_cannot_serve(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        Split(**kwargs)  # type: ignore[arg-type]
 
 
-def test_random_split_rejects_an_empty_plan() -> None:
-    with pytest.raises(ValueError, match="empty"):
-        random_split({}, seed=0)
+def test_a_rule_that_could_never_divide_anything_is_refused_where_it_was_declared() -> None:
+    """A rule's own options are refused by the rule, which is the only thing that knows what they mean."""
+    with pytest.raises(ValueError, match="bins"):
+        StratifiedSplit(by="species", bins=1)
 
 
-def test_random_split_refuses_to_leave_a_stage_without_a_row() -> None:
-    """Three rows over 0.7/0.15/0.15 floor val to nothing (measured: 2/0/1). A stage that would report on
-    no rows is refused by name, as the stratified and grouped splitters already refuse it."""
-    split = random_split({Stage.TRAIN: 0.7, Stage.VAL: 0.15, Stage.TEST: 0.15}, seed=1)
+def test_a_missing_column_or_an_empty_part_is_named(table: pd.DataFrame) -> None:
+    with pytest.raises(KeyError, match="breed"):
+        split_table(table, Split(FRACTIONS, rule=StratifiedSplit(by="breed")))
+    with pytest.raises(ValueError, match="train"):
+        split_table(table.head(1), Split({"train": 0.5, "val": 0.5}))
 
-    with pytest.raises(ValueError, match=r"val.*without a single row"):
-        split(make_table(3))
+
+class TestDeclaration:
+    """How a run writes a split: shares by split name, beside the options that shape the division."""
+
+    def test_the_shares_and_the_options_arrive_in_one_flat_mapping(self) -> None:
+        rule = StratifiedSplit(by="species")
+
+        declared = Split.declared({"train": 0.7, "val": 0.3, "rule": rule, "seed": 1})
+
+        assert declared == Split({"train": 0.7, "val": 0.3}, seed=1, rule=rule)
+
+    def test_a_share_written_as_a_whole_number_is_still_a_share(self) -> None:
+        assert Split.declared({"train": 1}) == Split({"train": 1.0})
+
+    def test_an_option_misspelled_is_named_among_the_splits_it_was_taken_for(self) -> None:
+        """The one cost of a flat mapping: a typo becomes a split, so the refusal has to name them."""
+        with pytest.raises(ValueError, match="stratify_bin"):
+            Split.declared({"train": 0.7, "val": 0.3, "stratify_bin": 5})

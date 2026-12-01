@@ -1,60 +1,58 @@
-"""Lightning-facing data adapter: stage datasets in, DataLoaders out."""
+"""Lightning's side of the data: prepared splits in, one DataLoader per stage out.
+
+The pipeline is set up before this exists — sources read, encoders fitted, cache warmed — so the only
+decisions left here are the ones a loop makes: which split a stage reads, whether its order matters,
+and what the run declared about loading. Everything about *what* a sample is stays in ``data``.
+"""
 
 from __future__ import annotations
 
-import logging
-from typing import TYPE_CHECKING, Any, override
+from typing import Any, override
 
 import lightning as L
-from torch.utils.data import DataLoader
+from lightning.pytorch.overrides.distributed import UnrepeatedDistributedSampler
+from torch.utils.data import DataLoader, Dataset, IterableDataset, Sampler
 
-from src.core.taxonomy import Stage
-from src.data import collate_samples, single_threaded_cv2
-
-if TYPE_CHECKING:
-    from src.core.entities import Sample
-    from src.data.datamodules.base import DataModule
-
-log = logging.getLogger(__name__)
+from src.core import DatasetInfo, DatasetStatistics, Sample, Stage
+from src.data import DataModule, single_threaded_cv2
 
 
 class TrainingData(L.LightningDataModule):
-    """Serves per-stage DataLoaders from an already-set-up ``DataModule``.
+    """Serves per-stage loaders from an already prepared ``DataModule``.
 
-    ``shuffle`` and ``drop_last`` are stage conventions and not accepted among the options:
-    training shuffles and may drop its last batch, evaluation does neither.
-    ``DataModule.setup`` runs in the composition root, eagerly; this only turns stage datasets into loaders.
+    ``shuffle`` and ``drop_last`` are conventions of the stage rather than options of the run:
+    training shuffles and may drop an incomplete tail, evaluation does neither, because a report is
+    about every sample it was given. A stage reads the split of its own name.
+
+    Across several devices the same holds, which takes a sampler of our own: see :meth:`_share_of`.
 
     Parameters:
-        data (DataModule): Source of per-stage datasets; ``setup`` has run.
-        **loader_options (Any): Forwarded to every ``DataLoader``; ``worker_init_fn``
-            defaults to :func:`single_threaded_cv2`.
+        data: The prepared pipeline; ``setup`` has already run.
+        **loader_options: Forwarded to every ``DataLoader`` — batch size, workers, pinning.
+            ``worker_init_fn`` defaults to :func:`single_threaded_cv2`; a run that declares its own keeps it.
     """
 
-    def __init__(
-        self,
-        data: DataModule,
-        **loader_options: Any,
-    ) -> None:
+    def __init__(self, data: DataModule, **loader_options: Any) -> None:
         super().__init__()
         self._data = data
-        self._collate = collate_samples
         self._drop_last = bool(loader_options.pop("drop_last", False))
-        # A default, not a decree — a caller's own worker_init_fn wins. From config
-        # none can arrive (YAML holds no callables), so every run gets this one.
+        # A default rather than a decree, though from config none can arrive: YAML holds no callables.
         loader_options.setdefault("worker_init_fn", single_threaded_cv2)
         self._options = loader_options
 
     @property
-    def source(self) -> DataModule:
-        """The pipeline this adapter serves loaders from.
+    def info(self) -> DatasetInfo:
+        """What the prepared pipeline settled, for whatever the loop attaches that needs to know.
 
-        Public because consumers legitimately need the port rather than the
-        adapter: the dataset report asks it for ``statistics()``, and reaching
-        through a private attribute to get there would make an accessor out of an
-        implementation detail.
+        A page draws an image as the file held it, which means undoing the statistics the run applied
+        — and those are declared by the input itself, not by the display. This is how a callback
+        reaches them: through the object Lightning already hands it, rather than by being told twice.
         """
-        return self._data
+        return self._data.info
+
+    def statistics(self) -> DatasetStatistics:
+        """What the prepared splits hold, for the report a run can print before its first epoch."""
+        return self._data.statistics()
 
     @override
     def train_dataloader(self) -> DataLoader[Sample]:
@@ -66,32 +64,46 @@ class TrainingData(L.LightningDataModule):
 
     @override
     def test_dataloader(self) -> DataLoader[Sample]:
-        return self._loader(self._tested_stage(), shuffle=False, drop_last=False)
-
-    def _tested_stage(self) -> Stage:
-        """Test, or validation when the run declared no test data — and then it says so.
-
-        A pipeline may honestly have no test split, and falling back lets the run finish. What
-        it must not do is stay quiet: every ``test/*`` scalar would be computed on the rows the
-        checkpoint was selected on, under the one name that means held-out data. Resolved here
-        so every datamodule falls back the same way.
-        """
-        try:
-            self._data.dataset(Stage.TEST)
-        except LookupError:
-            log.warning(
-                "This run declares no test data, so the test stage runs on the validation set — "
-                "the same rows the checkpoint was selected on. Every test/* metric is optimistic "
-                "for that reason; declare test data to get an honest one."
-            )
-            return Stage.VAL
-        return Stage.TEST
+        return self._loader(Stage.TEST, shuffle=False, drop_last=False)
 
     def _loader(self, stage: Stage, *, shuffle: bool, drop_last: bool) -> DataLoader[Sample]:
+        dataset = self._data.dataset(stage)
+        if isinstance(dataset, IterableDataset):
+            raise TypeError(
+                f"Split {stage!r} arrived as {type(dataset).__name__}, which can only be read front to back. "
+                "Training shuffles its rows and an evaluation takes each device's share of them, and both "
+                "address a row by its index; a stream would need a policy for each, which this adapter has "
+                "none of yet. Serve the split as a map-style dataset."
+            )
         return DataLoader(
-            self._data.dataset(stage),
+            dataset,
             shuffle=shuffle,
             drop_last=drop_last,
-            collate_fn=self._collate,
+            # Shuffling and a sampler are alternatives to a DataLoader, and only training shuffles:
+            # how training spreads over devices stays Lightning's, for the reason `_share_of` gives.
+            sampler=None if shuffle else self._share_of(dataset),
+            # The pipeline that prepared the samples is what joins them: a modality whose samples are
+            # ragged collates its own way, and this adapter never learns which one it is serving.
+            collate_fn=self._data.preprocessor.collate,
             **self._options,
+        )
+
+    def _share_of(self, dataset: Dataset[Sample]) -> Sampler[int] | None:
+        """This device's part of an evaluation split, with no row landing on two of them.
+
+        Lightning inserts a distributed sampler of its own, and that one pads the last batch by
+        wrapping around to the start — right for training, where every device owes the same number of
+        gradient steps and a repeated sample is one shuffled draw among many, and wrong for a report,
+        where those rows are scored twice. Measured on lightning 2.6.5: a loader that already carries
+        a ``DistributedSampler`` is left alone, and this is one, which is how the swap is made.
+
+        The cost is that devices finish an evaluation a batch apart. That is safe while nothing in the
+        loop is collective per batch — metrics gather when they compute, and this framework logs
+        nothing with ``sync_dist`` on a step — and it is why Lightning uses this same sampler to predict.
+        """
+        trainer = self.trainer
+        if trainer is None or trainer.world_size == 1:
+            return None
+        return UnrepeatedDistributedSampler(
+            dataset, num_replicas=trainer.world_size, rank=trainer.global_rank, shuffle=False
         )

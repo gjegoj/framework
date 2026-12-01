@@ -1,242 +1,107 @@
-"""``EmaWeights``: when the average takes over from the live weights, and when it must not."""
+"""An average of the weights, used in their place once there is one — and not a moment before."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import lightning as L
 import pytest
 import torch
 from lightning.pytorch.callbacks import ModelCheckpoint
-from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch import Tensor, nn
 
-from src.callbacks import EmaModelCheckpoint, EmaWeights
-from src.callbacks.registry import callback_registry
-from tests.support.lightning import quiet_trainer
-
-STEPS_PER_EPOCH = 2
-INITIAL = 0.0
+from src.callbacks.ema import EmaWeights
+from src.experiment import Experiment
+from src.training.checkpoints import MODEL_PREFIX
+from tests.unit.callbacks.conftest import callback_of, prepared, weights_of
 
 
-class Recorder(L.LightningModule):
-    """One weight, driven away from zero, and a note of what validation saw.
-
-    Starting at zero is what makes the untrained copy recognisable: the averaged
-    model is a snapshot of these weights taken before training moved them.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.net = nn.Linear(1, 1, bias=False)
-        with torch.no_grad():
-            self.net.weight.fill_(INITIAL)
-        self.validated: list[float] = []
-
-    def training_step(self, batch: Any, batch_idx: int) -> torch.Tensor:
-        loss: torch.Tensor = ((self.net(batch[0]) - 1.0) ** 2).mean()
-        return loss
-
-    def validation_step(self, batch: Any, batch_idx: int) -> None:
-        self.validated.append(self.net.weight.item())
-
-    def configure_optimizers(self) -> torch.optim.Optimizer:
-        # Slow enough that the weight is still climbing when the run ends, so an
-        # average that lags behind it is visibly different from it.
-        return torch.optim.SGD(self.parameters(), lr=0.1)
+def fitted(declaration: Mapping[str, Any], **overrides: Any) -> torch.Tensor:
+    """The weights a run ends with — every run here is seeded alike, so what differs is the callback."""
+    built = prepared(declaration, **overrides)
+    built.trainer.fit(built.module, datamodule=built.data)
+    return weights_of(built.module.learner.model)
 
 
-def fit(
-    ema: EmaWeights,
-    epochs: int = 2,
-    extra: list[L.Callback] | None = None,
-    root: Path | None = None,
-) -> tuple[Recorder, L.Trainer]:
-    module = Recorder()
-    data = DataLoader(TensorDataset(torch.ones(STEPS_PER_EPOCH, 1)), batch_size=1)
-    # One validation batch per epoch, so an entry of ``validated`` is an epoch.
-    checking = DataLoader(TensorDataset(torch.ones(1, 1)), batch_size=1)
-    trainer = quiet_trainer(
-        max_epochs=epochs,
-        default_root_dir=root,
-        enable_checkpointing=extra is not None,
-        callbacks=[ema, *(extra or [])],
-    )
-    trainer.fit(module, data, checking)
-    return module, trainer
+def averaging(**declared: Any) -> list[dict[str, Any]]:
+    return [{"name": "ema", "decay": 0.5, **declared}]
 
 
-def test_the_warmup_share_becomes_an_absolute_step() -> None:
-    """A share survives a change of epoch count; an absolute step is what Lightning wants."""
-    ema = EmaWeights(decay=0.9, after=0.5)
-
-    fit(ema, epochs=2)
-
-    assert ema.update_starting_at_step == STEPS_PER_EPOCH  # half of two epochs of two steps
+def test_the_average_takes_the_place_of_the_weights_it_averaged(declaration: Mapping[str, Any]) -> None:
+    assert not torch.equal(fitted(declaration, callbacks=averaging()), fitted(declaration))
 
 
-def test_validation_during_warmup_sees_the_live_weights() -> None:
-    """Lightning swaps unconditionally, which would validate the untrained copy."""
-    ema = EmaWeights(decay=0.9, after=0.5)
-
-    module, _ = fit(ema, epochs=2)
-
-    assert module.validated[0] != pytest.approx(INITIAL)
+def test_a_run_whose_averaging_never_begins_keeps_the_weights_it_trained(declaration: Mapping[str, Any]) -> None:
+    """Lightning's copy holds the weights from *before* training until the first update, and three of
+    its hooks use that copy regardless — so a warmup longer than the run would ship an untrained model."""
+    assert torch.equal(fitted(declaration, callbacks=averaging(after=0.9)), fitted(declaration))
 
 
-def test_validation_after_warmup_sees_the_averaged_weights() -> None:
-    """Which is the whole point: the reported metric describes the model being kept."""
-    ema = EmaWeights(decay=0.9, after=0.5)
+def test_averaging_begins_where_the_run_says_it_does(declaration: Mapping[str, Any]) -> None:
+    built = prepared(declaration, epochs=2, callbacks=averaging(after=0.5))
+    built.trainer.fit(built.module, datamodule=built.data)
 
-    module, _ = fit(ema, epochs=2)
-
-    assert module.validated[1] != pytest.approx(module.validated[0])
+    assert callback_of(built.trainer, EmaWeights).update_starting_at_step == 2, "half of a four-step run"
 
 
-def test_a_checkpoint_saved_during_warmup_keeps_the_live_state() -> None:
-    """Otherwise a 'best' checkpoint holds untrained weights while its metric came from live ones."""
-    ema = EmaWeights(decay=0.9)
-    module = Recorder()
-    checkpoint: dict[str, Any] = {"state_dict": {"net.weight": torch.tensor([[3.0]])}}
-    ema.setup(quiet_trainer(), module, "fit")
-
-    ema.on_save_checkpoint(quiet_trainer(), module, checkpoint)
-
-    assert "current_model_state" not in checkpoint
-    assert checkpoint["state_dict"]["net.weight"].item() == 3.0
-
-
-def test_a_checkpoint_saved_after_averaging_holds_the_average() -> None:
-    ema = EmaWeights(decay=0.9)
-    module, trainer = fit(ema, epochs=1)
-    checkpoint: dict[str, Any] = {"state_dict": {"net.weight": torch.tensor([[3.0]])}}
-
-    ema.on_save_checkpoint(trainer, module, checkpoint)
-
-    assert "current_model_state" in checkpoint
-    assert checkpoint["state_dict"]["net.weight"].item() != 3.0
-
-
-def test_a_run_whose_warmup_never_ends_keeps_its_trained_weights() -> None:
-    """Lightning would copy the untrained snapshot over the trained model at the end."""
-    ema = EmaWeights(decay=0.9, after=0.99)
-
-    module, _ = fit(ema, epochs=2)
-
-    assert module.net.weight.item() != pytest.approx(INITIAL)
-
-
-def test_the_averaged_weights_replace_the_live_ones_at_the_end() -> None:
-    """The averaged model is what the run is for, so it is what training leaves behind."""
-    averaged, _ = fit(EmaWeights(decay=0.9), epochs=2)
-    plain, _ = fit(EmaWeights(decay=0.9, after=0.99), epochs=2)
-
-    assert averaged.net.weight.item() != pytest.approx(plain.net.weight.item())
-
-
-def test_a_weights_only_checkpoint_is_refused(tmp_path: Path) -> None:
-    """Lightning skips callback hooks on that path, so the file would hold the wrong weights."""
-    with pytest.raises(ValueError, match="save_weights_only"):
-        fit(EmaWeights(decay=0.9), extra=[ModelCheckpoint(save_weights_only=True)], root=tmp_path)
-
-
-def test_a_full_checkpoint_alongside_is_fine(tmp_path: Path) -> None:
-    fit(EmaWeights(decay=0.9), extra=[ModelCheckpoint(save_weights_only=False)], root=tmp_path)
-
-
-@pytest.mark.parametrize("decay", [0.0, 1.0, 1.5, -0.1])
-def test_a_decay_outside_the_unit_interval_is_refused(decay: float) -> None:
+@pytest.mark.parametrize("decay", [0.0, 1.0, -0.5, 2.0], ids=repr)
+def test_a_decay_that_is_not_a_share_of_the_average_is_refused(decay: float) -> None:
     with pytest.raises(ValueError, match="decay"):
         EmaWeights(decay=decay)
 
 
-@pytest.mark.parametrize("after", [1.0, 1.5, -0.1])
-def test_a_warmup_that_covers_the_whole_run_is_refused(after: float) -> None:
-    with pytest.raises(ValueError, match="after"):
-        EmaWeights(after=after)
+def weights_in(state: Mapping[str, Tensor], model: nn.Module) -> Tensor:
+    """The model's own weights out of a whole run's state, in the order the model keeps them."""
+    return torch.cat([state[f"{MODEL_PREFIX}{name}"].flatten() for name, _ in model.named_parameters()])
 
 
-def test_it_is_reachable_from_config_by_name() -> None:
-    assert isinstance(callback_registry.create("ema", decay=0.99), EmaWeights)
+def kept(declaration: Mapping[str, Any], directory: Path, **declared: Any) -> tuple[Experiment, dict[str, Any]]:
+    """A run that both averages and saves, and the one file it decided to keep."""
+    saving = {"name": "checkpoint", "monitor": "val/loss", "mode": "min", "dirpath": str(directory)}
+    built = prepared(declaration, callbacks=[*averaging(**declared), saving])
+    built.trainer.fit(built.module, datamodule=built.data)
+    written = callback_of(built.trainer, ModelCheckpoint).best_model_path
+    return built, torch.load(written, map_location="cpu", weights_only=False)
 
 
-def saved(root: Path) -> dict[str, Any]:
-    """The one checkpoint file the run wrote."""
-    written = sorted(root.rglob("*.ckpt"))
-    loaded: dict[str, Any] = torch.load(written[0], weights_only=False)
-    return loaded
+def test_the_file_a_run_keeps_holds_the_average_and_not_the_weights_it_averaged(
+    declaration: Mapping[str, Any], tmp_path: Path
+) -> None:
+    """Measured on lightning 2.6.5: the average is written into the file's own ``state_dict`` and the
+    live weights are moved aside to ``current_model_state``. So the file is about the weights its
+    metric described, and everything that reads one back — restoring the best, shipping it — gets
+    them without knowing an average was ever kept.
+    """
+    built, file = kept(declaration, tmp_path / "kept")
+    model = built.module.learner.model
+
+    assert torch.equal(weights_in(file["state_dict"], model), weights_of(model))
+    assert not torch.equal(weights_in(file["current_model_state"], model), weights_of(model))
 
 
-def test_a_weights_only_checkpoint_holds_the_averaged_weights(tmp_path: Path) -> None:
-    """Lightning skips the save hook on this path, so the swap is what gets them in."""
-    ema = EmaWeights(decay=0.9)
+def test_a_file_kept_before_averaging_begins_holds_the_weights_it_was_measured_by(
+    declaration: Mapping[str, Any], tmp_path: Path
+) -> None:
+    """Until the first update the copy holds the weights from before training, and Lightning writes it
+    into the file regardless: a 'best' checkpoint would hold an untrained model under a metric that
+    described a trained one."""
+    built, file = kept(declaration, tmp_path / "kept", after=0.9)
+    model = built.module.learner.model
 
-    module, _ = fit(ema, extra=[EmaModelCheckpoint(save_weights_only=True)], root=tmp_path)
-
-    kept = saved(tmp_path)["state_dict"]["net.weight"].item()
-    # The last thing validation saw was the average, and no step has moved it since. Without
-    # the lending this would be the live weight instead, which this run drives elsewhere.
-    assert kept == pytest.approx(module.validated[-1])
-    assert "current_model_state" not in saved(tmp_path)  # so the stock hook really did not run
-
-
-def test_the_live_weights_are_back_once_the_file_is_written() -> None:
-    """A lent copy that is never returned would train on the average from then on."""
-    ema = EmaWeights(decay=0.9)
-    module = Recorder()
-    fit(ema, epochs=1)
-    before = ema.state_dict()
-
-    with ema.averaged_weights(module):
-        pass
-
-    assert ema.state_dict() == before
-    assert module.net.weight.item() == pytest.approx(INITIAL)
+    assert "current_model_state" not in file
+    assert torch.equal(weights_in(file["state_dict"], model), weights_of(model))
 
 
-def test_a_full_checkpoint_takes_the_ordinary_path(tmp_path: Path) -> None:
-    """Lightning's own hook already handles it, and it also stores the live weights."""
-    fit(EmaWeights(decay=0.9), extra=[EmaModelCheckpoint(save_weights_only=False)], root=tmp_path)
-
-    assert "current_model_state" in saved(tmp_path)
-
-
-def test_a_run_without_averaging_saves_what_it_trained(tmp_path: Path) -> None:
-    """There is no average to lend during warmup, so the live weights are the right ones."""
-    module, _ = fit(
-        EmaWeights(decay=0.9, after=0.99), extra=[EmaModelCheckpoint(save_weights_only=True)], root=tmp_path
-    )
-
-    assert saved(tmp_path)["state_dict"]["net.weight"].item() == pytest.approx(module.net.weight.item())
+def measured(declaration: Mapping[str, Any], **overrides: Any) -> Tensor:
+    built = prepared(declaration, **overrides)
+    built.trainer.fit(built.module, datamodule=built.data)
+    return built.trainer.callback_metrics["val/loss"]
 
 
-def test_it_is_an_ordinary_checkpoint_without_ema(tmp_path: Path) -> None:
-    module = Recorder()
-    data = DataLoader(TensorDataset(torch.ones(STEPS_PER_EPOCH, 1)), batch_size=1)
-    trainer = quiet_trainer(
-        default_root_dir=tmp_path,
-        enable_checkpointing=True,
-        callbacks=[EmaModelCheckpoint(save_weights_only=True)],
-    )
-    trainer.fit(module, data, data)
-
-    assert saved(tmp_path)["state_dict"]["net.weight"].item() == pytest.approx(module.net.weight.item())
-
-
-def test_the_refusal_points_at_the_checkpoint_that_works(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="ema_checkpoint"):
-        fit(EmaWeights(decay=0.9), extra=[ModelCheckpoint(save_weights_only=True)], root=tmp_path)
-
-
-def test_both_are_reachable_from_config_by_name() -> None:
-    assert isinstance(callback_registry.create("ema_checkpoint", save_weights_only=True), EmaModelCheckpoint)
-
-
-def test_a_whole_number_after_is_the_epoch_the_averaging_starts_at() -> None:
-    """The same grammar as every other moment: ``after: 2`` is the first step of epoch 2."""
-    ema = EmaWeights(decay=0.9, after=2)
-
-    fit(ema, epochs=3)
-
-    assert ema.update_starting_at_step == 2 * STEPS_PER_EPOCH
+def test_validation_before_there_is_an_average_measures_the_live_weights(
+    declaration: Mapping[str, Any],
+) -> None:
+    """Lightning swaps its copy in unconditionally, so the number reported for the first epochs would
+    describe a model that has not been trained — and the saver would choose an epoch by it."""
+    assert measured(declaration, callbacks=averaging(after=0.9)) == measured(declaration)

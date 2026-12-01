@@ -1,297 +1,226 @@
-"""``CompositeModel``: the backbone × heads family behind the unified ``Model`` port."""
+"""One backbone, one head per task: the graph publishes both what heads produced and what they read."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 import pytest
 import torch
 from torch import Tensor, nn
 
-from src.core import Backbone, Batch, Criterion, Features, Loss, Model
-from src.models import CompositeModel, LinearHead, TaskComponents
-from src.models.composite import AdaptedTarget
-from tests.support.fakes import FlattenBackbone
-from tests.support.narrowing import tensor
+from src.core import ModelOutput, Representation, Stream, TensorTree, require_tensor
+from src.models import CompositeModel, HeadConnection, Model
+from src.models.heads import CosineHead, ExpandedHead, Mlp, StackedHeads
+from src.models.necks.projector import Projector
+from tests.unit.models.conftest import MAP_WIDTH, POOLED_WIDTH, SIDE, CompositeFactory, Encoder
+
+CLASSES = 2
 
 
-class ConstantCriterion(Criterion):
-    """Returns a fixed loss value — makes weighting arithmetic exactly checkable."""
-
-    def __init__(self, name: str, value: float) -> None:
-        super().__init__()
-        self._name = name
-        self._value = value
-
-    def forward(self, logits: Tensor, target: Tensor) -> Loss:
-        return Loss.part(self._name, torch.tensor(self._value))
+def grown() -> nn.Module:
+    """A class space that grew: the declared head over the rows a file carried, beside the fresh ones."""
+    return ExpandedHead(base=CosineHead(POOLED_WIDTH, 1), novel=CosineHead(POOLED_WIDTH, 1))
 
 
-class ScaledL1Criterion(Criterion):
-    """Carries a learnable parameter — proves criteria land in the checkpoint."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.scale = nn.Parameter(torch.ones(()))
-
-    def forward(self, logits: Tensor, target: Tensor) -> Loss:
-        return Loss.part("l1", (self.scale * (logits.squeeze(-1) - target)).abs().mean())
+def paired() -> nn.Module:
+    """A pairing: the declared head built once per stream of it."""
+    return StackedHeads({"first": CosineHead(POOLED_WIDTH, CLASSES), "second": CosineHead(POOLED_WIDTH, CLASSES)})
 
 
-def identity_adapter(target: Tensor) -> AdaptedTarget:
-    return AdaptedTarget(for_loss=target, for_metrics=target)
+@pytest.mark.parametrize("wrapped", [grown, paired], ids=["a class space that grew", "a pairing"])
+def test_a_head_this_framework_wrapped_still_answers_for_what_it_wraps(
+    make_composite: CompositeFactory, wrapped: Callable[[], nn.Module]
+) -> None:
+    """Both wrappers are one declaration built more than once, so what it answers with is what they do.
 
-
-def make_batch() -> Batch:
-    torch.manual_seed(0)
-    return Batch(
-        inputs={"image": torch.randn(4, 3, 2, 2)},
-        targets={"label": torch.tensor([0, 1, 2, 0]), "score": torch.rand(4)},
-    )
-
-
-def make_model() -> CompositeModel:
-    return CompositeModel(
-        backbone=FlattenBackbone(dim=12),
-        components={
-            "label": TaskComponents(
-                head=LinearHead(12, 3),
-                criterion=ConstantCriterion("ce", 1.0),
-                activation=lambda logits: logits.argmax(dim=1),
-                target_adapter=identity_adapter,
-            ),
-            "score": TaskComponents(
-                head=LinearHead(12, 1),
-                criterion=ScaledL1Criterion(),
-                activation=lambda logits: logits.squeeze(-1),
-                target_adapter=identity_adapter,
-                weight=0.5,
-            ),
-        },
-    )
-
-
-def test_composite_model_implements_the_model_port() -> None:
-    assert isinstance(make_model(), Model)
-
-
-def test_step_returns_scoped_loss_and_predictions_from_one_forward() -> None:
-    loss, prediction, targets = make_model().step(make_batch())
-
-    assert set(loss.parts) == {"label/ce", "score/l1"}
-    assert loss.total.requires_grad
-    assert set(prediction.outputs) == {"label", "score"}
-    assert tensor(prediction.outputs["label"]).shape == (4,)
-    assert prediction.features is not None
-    assert set(targets) == {"label", "score"}
-
-
-def test_step_targets_carry_the_metric_view() -> None:
-    batch = make_batch()
-
-    result = make_model().step(batch)
-
-    assert torch.equal(tensor(result.targets["label"]), tensor(batch.targets["label"]))
-
-
-def test_step_applies_task_weights_to_the_total() -> None:
-    model = CompositeModel(
-        backbone=FlattenBackbone(dim=12),
-        components={
-            "a": TaskComponents(
-                head=LinearHead(12, 3),
-                criterion=ConstantCriterion("const", 1.0),
-                activation=lambda logits: logits,
-                target_adapter=identity_adapter,
-            ),
-            "b": TaskComponents(
-                head=LinearHead(12, 3),
-                criterion=ConstantCriterion("const", 1.0),
-                activation=lambda logits: logits,
-                target_adapter=identity_adapter,
-                weight=0.5,
-            ),
-        },
-    )
-    batch = Batch(
-        inputs={"image": torch.randn(2, 3, 2, 2)},
-        targets={"a": torch.tensor([0, 1]), "b": torch.tensor([0, 1])},
-    )
-
-    loss, _, _ = model.step(batch)
-
-    assert loss.total.item() == pytest.approx(1.5)
-    assert loss.parts["b/const"].item() == pytest.approx(0.5)
-
-
-def test_predict_does_not_need_targets() -> None:
-    batch = Batch(inputs={"image": torch.randn(2, 3, 2, 2)}, targets={})
-
-    prediction = make_model().predict(batch)
-
-    assert set(prediction.outputs) == {"label", "score"}
-
-
-def test_step_names_the_task_when_a_target_is_missing() -> None:
-    batch = Batch(inputs={"image": torch.randn(2, 3, 2, 2)}, targets={})
-
-    with pytest.raises(LookupError, match="label"):
-        make_model().step(batch)
-
-
-def test_heads_and_criteria_are_registered_for_checkpointing() -> None:
-    state = make_model().state_dict()
-
-    assert "heads.label._projection.weight" in state
-    assert "criteria.score.scale" in state
-
-
-def test_composite_model_requires_components() -> None:
-    with pytest.raises(ValueError, match="component"):
-        CompositeModel(backbone=FlattenBackbone(dim=12), components={})
-
-
-def test_a_component_without_a_target_adapter_is_structure_supervised() -> None:
-    """No target adapter means no target lookup: the step runs on empty targets."""
-    model = CompositeModel(
-        backbone=FlattenBackbone(dim=12),
-        components={
-            "pair": TaskComponents(
-                head=LinearHead(12, 8),
-                criterion=ConstantCriterion("pairwise", 1.0),
-                activation=lambda logits: logits,
-                target_adapter=None,
-            )
-        },
-    )
-    batch = Batch(inputs={"image": torch.randn(2, 3, 2, 2)}, targets={})
-
-    loss, _, targets = model.step(batch)
-
-    assert loss.total.shape == ()
-    assert tensor(targets["pair"]).numel() == 0
-
-
-class RecordingCriterion(Criterion):
-    """Keeps the target it was handed, so a test can see what really arrived."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.received: Tensor | None = None
-
-    def forward(self, logits: Tensor, target: Tensor) -> Loss:
-        self.received = target
-        return Loss.part("recorded", logits.sum() * 0)
-
-
-def test_a_target_with_no_adapter_is_delivered_raw() -> None:
-    """No adapter means nothing to shape — a ranking pair's preference must still arrive."""
-    recorder = RecordingCriterion()
-    model = CompositeModel(
-        backbone=FlattenBackbone(dim=12),
-        components={
-            "prefers": TaskComponents(
-                head=LinearHead(12, 1),
-                criterion=recorder,
-                activation=lambda logits: logits,
-                target_adapter=None,
-            )
-        },
-    )
-    preference = torch.tensor([1.0, -1.0, 0.5, 1.0])
-
-    model.step(Batch(inputs={"image": torch.randn(4, 3, 2, 2)}, targets={"prefers": preference}))
-
-    assert recorder.received is not None and torch.equal(recorder.received, preference)
-
-
-def test_a_task_without_a_target_stays_structure_supervised() -> None:
-    """`absent` is only for a target that truly is — InfoNCE-style tasks lose nothing."""
-    recorder = RecordingCriterion()
-    model = CompositeModel(
-        backbone=FlattenBackbone(dim=12),
-        components={
-            "views": TaskComponents(
-                head=LinearHead(12, 2),
-                criterion=recorder,
-                activation=lambda logits: logits,
-                target_adapter=None,
-            )
-        },
-    )
-
-    model.step(Batch(inputs={"image": torch.randn(4, 3, 2, 2)}, targets={}))
-
-    assert recorder.received is not None and recorder.received.numel() == 0
-
-
-def test_the_model_hands_back_the_values_before_its_activation() -> None:
-    """Distillation and calibration compare pre-activation values, and an activation cannot be undone.
-
-    The 'label' task activates with argmax, which discards the scores outright:
-    what a temperature would scale is reachable only if the model offers it.
+    Read by the composition root, which refuses an objective that reads something else. Answering
+    `projected` about a tensor of cosines made that refusal tell a run to declare the head it had
+    already declared, and would have let cross-entropy softmax angles and publish them as confidence.
     """
-    prediction = make_model().predict(make_batch())
+    model = make_composite(heads={"label": HeadConnection(wrapped(), streams=(Stream.POOLED,))})
 
-    assert prediction.logits is not None
-    assert prediction.logits["label"].shape == (4, 3)
-    assert tensor(prediction.outputs["label"]).shape == (4,)
-    assert torch.equal(prediction.logits["label"].argmax(dim=1), tensor(prediction.outputs["label"]))
+    assert model.produces("label") is Representation.COSINES
 
 
-def test_a_step_reports_the_same_logits_it_scored() -> None:
-    """The soft loss of a distilled run is computed from the student's own logits, so a step has to expose them."""
-    result = make_model().step(make_batch())
+def test_a_composite_is_a_model_and_registers_its_parts_where_config_addresses_them(
+    make_composite: CompositeFactory,
+) -> None:
+    """`backbone` and `heads.<task>` are the paths a freeze callback and a checkpoint name."""
+    model = make_composite()
 
-    assert result.prediction.logits is not None
-    assert set(result.prediction.logits) == set(result.prediction.outputs)
-    assert result.prediction.logits["label"].shape == (4, 3)
+    assert isinstance(model, Model)
+    assert {name for name, _ in model.named_children()} == {"backbone", "heads"}
+    assert "label" in dict(model.heads.named_children())
 
 
-def test_a_multi_stream_component_is_handed_a_mapping_in_its_streams_order() -> None:
-    seen: list[list[str]] = []
-
-    class RecordingHead(nn.Module):
-        def forward(self, features: Tensor | Mapping[str, Tensor]) -> Tensor:
-            assert not isinstance(features, Tensor)
-            seen.append(list(features))
-            return torch.zeros(2, 3)
-
-    class TwoStreamBackbone(Backbone):
-        def forward(self, inputs: dict[str, Tensor]) -> Features:
-            return Features(streams={"b": inputs["image"], "a": inputs["image"]})
-
-        def feature_dims(self) -> Mapping[str, int]:
-            return {"a": 12, "b": 12}
-
+def test_encodes_once_and_serves_every_task_from_the_stream_it_declared(
+    backbone: Encoder, images: dict[str, Tensor]
+) -> None:
     model = CompositeModel(
-        backbone=TwoStreamBackbone(),
-        components={
-            "pair": TaskComponents(
-                head=RecordingHead(),
-                criterion=ConstantCriterion("ce", 1.0),
-                activation=lambda logits: logits,
-                target_adapter=identity_adapter,
-                streams=("a", "b"),
-            )
+        backbone,
+        {
+            "label": HeadConnection(nn.Linear(POOLED_WIDTH, 2), streams=(Stream.POOLED,)),
+            "mask": HeadConnection(nn.Conv2d(MAP_WIDTH, 3, 1), streams=(Stream.DECODER,)),
         },
     )
-    batch = Batch(inputs={"image": torch.zeros(2, 12)}, targets={"pair": torch.zeros(2)})
-    model.predict(batch)
 
-    assert seen == [["a", "b"]]
+    output = model(images)
 
-
-def test_absent_target_has_empty_views() -> None:
-    absent = AdaptedTarget.absent()
-
-    assert absent.for_loss.numel() == 0
-    assert absent.for_metrics.numel() == 0
+    assert isinstance(output, ModelOutput)
+    assert require_tensor(output.outputs["label"], name="label").shape == (2, 2)
+    assert require_tensor(output.outputs["mask"], name="mask").shape == (2, 3, SIDE, SIDE)
+    assert set(output.features) == {Stream.POOLED, Stream.DECODER}
 
 
-def test_adapted_target_separates_loss_and_metric_views() -> None:
-    soft = torch.tensor([[0.9, 0.1]])
-    adapted = AdaptedTarget(for_loss=soft, for_metrics=soft.argmax(dim=1))
+def test_the_gradient_of_every_head_reaches_the_shared_backbone(
+    make_composite: CompositeFactory, images: dict[str, Tensor], backbone: Encoder
+) -> None:
+    """One encoding shared by every task is the point of the family; a detached head would train nothing."""
+    model = make_composite()
 
-    assert adapted.for_loss.shape == (1, 2)
-    assert adapted.for_metrics.item() == 0
+    require_tensor(model(images).outputs["label"], name="label").sum().backward()
+
+    assert backbone.projection.weight.grad is not None and torch.any(backbone.projection.weight.grad != 0)
+
+
+def test_each_task_owns_its_head_and_shares_the_backbone(make_composite: CompositeFactory) -> None:
+    """What a run may give a task its own learning rate over: its head, and nothing of the encoder."""
+    model = make_composite()
+
+    owned = {id(parameter) for parameter in model.parameters_of("label")}
+
+    assert owned == {id(parameter) for parameter in model.heads["label"].parameters()}
+    assert owned.isdisjoint(id(parameter) for parameter in model.backbone.parameters())
+    assert list(model.parameters_of("absent")) == []
+
+
+def test_a_neck_stands_between_the_backbone_and_the_heads_that_read_it(
+    backbone: Encoder, images: dict[str, Tensor]
+) -> None:
+    """Both halves of what a neck being a position means: the head reads what the neck published, and
+    what the model publishes as its features is what the neck published too.
+
+    The second half is what a term of `learner.loss` naming a stream compares, so a neck whose output
+    reached the head and not the report would have two networks pulled towards features neither of
+    them answers through.
+    """
+    brought = Projector(backbone_shapes=backbone.feature_shapes, width=3, stream=Stream.POOLED)
+    model = CompositeModel(
+        backbone,
+        {"label": HeadConnection(nn.Linear(3, CLASSES), streams=(Stream.POOLED,))},
+        neck=brought,
+    )
+
+    output = model(images)
+
+    assert require_tensor(output.outputs["label"], name="label").shape == (2, CLASSES)
+    assert require_tensor(output.features[Stream.POOLED], name=Stream.POOLED).shape == (2, 3)
+    assert require_tensor(output.features[Stream.DECODER], name=Stream.DECODER).shape == (2, MAP_WIDTH, SIDE, SIDE)
+
+
+def test_what_a_neck_publishes_on_its_way_is_reported_under_the_position_it_occupies(
+    backbone: Encoder, images: dict[str, Tensor]
+) -> None:
+    """A neck has no task to be named after and no name of its own — it is a position, and this model is
+    what registers it there. Filed beside the heads' streams by the same rule, so a term of
+    `learner.loss` names one the way it names the other.
+
+    The level a distilled pair shares that neither backbone offers: two necks declared alike publish
+    the same width between what they read and what they answer, while two families' own middles are
+    not comparable at all.
+    """
+    brought = Projector(backbone_shapes=backbone.feature_shapes, width=3, stream=Stream.POOLED, hidden_features=[4])
+    model = CompositeModel(
+        backbone,
+        {"label": HeadConnection(Mlp(3, CLASSES, hidden_features=[5]), streams=(Stream.POOLED,))},
+        neck=brought,
+    )
+
+    output = model(images)
+
+    assert set(output.features) == {Stream.POOLED, Stream.DECODER, "neck_hidden_0", "label_hidden_0"}
+    assert require_tensor(output.features["neck_hidden_0"], name="neck_hidden_0").shape == (2, 4)
+    assert require_tensor(output.features[Stream.POOLED], name=Stream.POOLED).shape == (2, 3)
+
+
+def test_a_task_named_after_the_neck_position_is_refused_where_both_are_assembled(backbone: Encoder) -> None:
+    """Both would file what they publish under `neck_<stream>`, and a mapping lets one answer for the
+    other without a word. Refused by whoever can see both at once, which is neither of them."""
+    brought = Projector(backbone_shapes=backbone.feature_shapes, width=3, stream=Stream.POOLED, hidden_features=[4])
+
+    with pytest.raises(ValueError, match="Rename the task"):
+        CompositeModel(
+            backbone,
+            {"neck": HeadConnection(Mlp(3, CLASSES, hidden_features=[5]), streams=(Stream.POOLED,))},
+            neck=brought,
+        )
+
+
+def test_what_a_head_publishes_on_its_way_to_an_answer_is_reported_under_the_task_it_answers(
+    backbone: Encoder, images: dict[str, Tensor]
+) -> None:
+    """A term of `learner.loss` names a stream, and two tasks may declare the same head — so a head's
+    stream is filed under the task, by the composite, which alone knows what the head was registered as.
+
+    The answer is untouched: what the run is judged by does not change because more of the network has
+    become visible to a term.
+    """
+    model = CompositeModel(
+        backbone,
+        {"label": HeadConnection(Mlp(POOLED_WIDTH, CLASSES, hidden_features=[5, 4]), streams=(Stream.POOLED,))},
+    )
+
+    output = model(images)
+
+    head = model.heads["label"]
+    assert isinstance(head, Mlp)
+    assert set(output.features) == {Stream.POOLED, Stream.DECODER, "label_hidden_0", "label_hidden_1"}
+    assert require_tensor(output.features["label_hidden_0"], name="label_hidden_0").shape == (2, 5)
+    assert torch.equal(
+        require_tensor(output.features["label_hidden_0"], name="label_hidden_0"),
+        head.layers[0](require_tensor(output.features[Stream.POOLED], name=Stream.POOLED)),
+    )
+    assert require_tensor(output.outputs["label"], name="label").shape == (2, CLASSES)
+
+
+def test_a_head_with_nothing_to_publish_leaves_the_features_exactly_what_the_encoding_half_published(
+    make_composite: CompositeFactory, images: dict[str, Tensor]
+) -> None:
+    """Every ordinary run: a `linear` head declares no capability, and what the report and a term see is
+    the backbone's streams and not one key more — the position costs a run that does not use it nothing.
+    """
+    output = make_composite()(images)
+
+    assert set(output.features) == {Stream.POOLED, Stream.DECODER}
+
+
+class Handing(Encoder):
+    """An encoder that keeps a reference to the mapping it handed over, which is the only way a caller
+    growing that very mapping rather than a copy of it is observable from outside."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.handed: Mapping[str, Tensor] = {}
+
+    def forward(self, inputs: Mapping[str, TensorTree]) -> Mapping[str, Tensor]:
+        self.handed = super().forward(inputs)
+        return self.handed
+
+
+def test_what_a_head_publishes_does_not_grow_the_features_the_heads_were_handed(
+    images: dict[str, Tensor],
+) -> None:
+    """Two mappings for two things, and this is the half that makes the other one structural: a head's
+    stream reaches the report without reaching what the heads read, so no head can read another head's
+    stream however the tasks are ordered — and nothing the backbone kept is written into behind its back.
+    """
+    backbone = Handing()
+    model = CompositeModel(
+        backbone,
+        {"label": HeadConnection(Mlp(POOLED_WIDTH, CLASSES, hidden_features=[5]), streams=(Stream.POOLED,))},
+    )
+
+    output = model(images)
+
+    assert set(backbone.handed) == {Stream.POOLED, Stream.DECODER}
+    assert "label_hidden_0" in output.features

@@ -1,93 +1,120 @@
-"""Running a batch transform on training batches, for as long as it is wanted."""
+"""Running a batch transform over training batches, for as long as the run wants it."""
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, override
 
 import lightning as L
 
-from src.callbacks.moment import at_epoch, declared_moment, epoch_at
-from src.core.entities import Batch
+from src.callbacks.moment import Boundary, Moment
+from src.callbacks.registry import callback_registry
+from src.training import FitProfile, Learner, TrainingModule
+from src.transforms import BatchTransform
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from src.transforms import BatchTransform
+    from src.core import Batch
 
 log = logging.getLogger(__name__)
 
 
+@callback_registry.register("batch_transform")
 class ApplyBatchTransform(L.Callback):
-    """Apply a batch transform to training batches until a point in the run.
+    """Rewrite training batches with a declared transform, until a point in the run.
 
-    Validation and test are excluded by construction: the hook fires in training only.
-    Lightning discards a callback's return value, so the result is assigned into the batch
-    that was handed over, replacing its fields wholesale.
+    Installed into the module rather than applied here: a ``Batch`` is frozen and Lightning discards
+    whatever a callback's hook returns, so a callback can never replace a batch — it can only say what
+    should. What it *does* own is everything else: which transform, bound to which tasks, for how long.
 
-    Bound to the run's tasks in ``setup``, read off the module (ADR-0004); a task the
-    transform cannot serve is refused there, before the first batch.
+    Bound to the run's tasks at setup, because mixing rewrites every one of their targets — so a task
+    the transform cannot serve is refused there, before the first batch rather than an hour into one.
 
     Parameters:
-        transform (BatchTransform): What to apply, still unbound.
-        until (float): Share of the run it stays active for; ``0.8`` stops for the last
-            fifth, so a model finishes on the kind of data it is evaluated on.
+        transform: What to run, declared by import path — ``{_target_: src.transforms.MixUp,
+            alpha: 0.4}`` — the same grammar the pixel pipeline is written in.
+        until: How long to keep running it. Left out, it runs for the whole fit; stopping earlier
+            lets a run finish on the data it will be judged on.
     """
 
-    def __init__(self, transform: BatchTransform, until: float = 1.0) -> None:
+    def __init__(self, transform: BatchTransform, until: float | None = None) -> None:
         super().__init__()
+        if not isinstance(transform, BatchTransform):
+            raise TypeError(
+                f"{type(transform).__name__} is not a batch transform: one is bound to the run's tasks "
+                "with for_tasks(tasks) before it rewrites anything, and this answers no such question."
+            )
         self._declared = transform
-        self._transform: Callable[[Batch], Batch] | None = None
-        self._until = declared_moment(until, owner="ApplyBatchTransform", knob="until", role="end")
-        self._reported = False
+        self._until = Moment(until, knob="until")
+        self._bound: Callable[[Batch], Batch] | None = None
+        self._stop: Boundary | None = None
+        self._stopped = False
 
     @override
     def setup(self, trainer: L.Trainer, pl_module: L.LightningModule, stage: str) -> None:
-        tasks = getattr(pl_module, "tasks", None)
-        if tasks is None:
+        # Lightning's connector fills `callbacks` rather than the Trainer annotating it, so it is
+        # asked for the way `checkpoint_callback` is elsewhere.
+        installed: list[L.Callback] = getattr(trainer, "callbacks", [])
+        sharing = [one for one in installed if isinstance(one, ApplyBatchTransform)]
+        if len(sharing) > 1:
+            named = ", ".join(type(one._declared).__name__ for one in sharing)
             raise ValueError(
-                f"{type(self._declared).__name__} rewrites tasks' targets, but {type(pl_module).__name__} "
-                f"declares no 'tasks'. TrainingModule publishes its tasks; a module of your own must too."
+                f"A run rewrites its batches with one transform, and {len(sharing)} are declared: {named}. "
+                "The module keeps a single seam, so these would not compose but overwrite each other, and "
+                "the first to reach its 'until' would clear the survivor. Declare one, composing inside it."
             )
-        self._transform = self._declared.for_tasks(tasks)
+        if not isinstance(pl_module, TrainingModule):
+            raise TypeError(
+                f"{type(self._declared).__name__} rewrites the targets of a run's tasks, and "
+                f"{type(pl_module).__name__} holds none to rewrite."
+            )
+        self._refuse_an_objective_that_cannot_read_a_blended_target(pl_module.learner)
+        self._bound = self._declared.for_tasks(list(pl_module.learner.tasks.values()))
+
+    def _refuse_an_objective_that_cannot_read_a_blended_target(self, learner: Learner) -> None:
+        """A batch transform leaves a share of two targets where there was one, and some cannot read that.
+
+        Here because this is what holds both the transform and the run's objectives; which of them can
+        read a share is ``Loss.reads_soft_targets``. A learner answering ``None`` for a task keeps its
+        objective inside itself and has none to ask — no family does yet, so this passes over what it
+        cannot see rather than refusing it.
+        """
+        refusing = {
+            name: loss
+            for name in learner.tasks
+            if (loss := learner.loss_of(name)) is not None and not loss.reads_soft_targets
+        }
+        if refusing:
+            named = ", ".join(f"{name}, learned by {loss.log_name}" for name, loss in refusing.items())
+            raise ValueError(
+                f"{type(self._declared).__name__} blends two samples and weighs their targets together, "
+                f"and these objectives compare against the one thing a sample is rather than a share of "
+                f"two: {named}. Drop the transform, or the objective."
+            )
 
     @override
     def on_fit_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
-        """Say when it will stop before it starts, rather than only once it has."""
-        log.info(
-            "%s applied until %s.",
-            type(self._declared).__name__,
-            at_epoch(trainer, self._stops_at(trainer)),
-        )
+        """Install it, and say when it will stop before it starts rather than once it has."""
+        self._stop = self._until.in_epochs(FitProfile.of(trainer))
+        self._stopped = False
+        self._install(pl_module, self._bound)
+        log.info("%s applied until %s.", type(self._declared).__name__, self._stop)
 
     @override
-    def on_train_batch_start(
-        self, trainer: L.Trainer, pl_module: L.LightningModule, batch: Any, batch_idx: int
-    ) -> None:
-        if not isinstance(batch, Batch):
+    def on_train_epoch_start(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        if self._stopped or self._stop is None or trainer.current_epoch < self._stop.epoch:
             return
-        if self._transform is None:
-            raise RuntimeError(
-                f"{type(self._declared).__name__} received a batch before setup bound it to the "
-                f"run's tasks; Lightning runs setup first, so this callback was driven by hand."
-            )
-        if not self._is_active(trainer):
-            if not self._reported:
-                self._reported = True
-                log.info(
-                    "%s stopped at %s.",
-                    type(self._declared).__name__,
-                    at_epoch(trainer, trainer.current_epoch),
-                )
-            return
-        mixed = self._transform(batch)
-        batch.inputs, batch.targets = mixed.inputs, mixed.targets
+        self._stopped = True
+        self._install(pl_module, None)
+        log.info("%s stopped at epoch %s.", type(self._declared).__name__, trainer.current_epoch)
 
-    def _is_active(self, trainer: L.Trainer) -> bool:
-        max_epochs = int(trainer.max_epochs or 0)
-        return max_epochs <= 0 or trainer.current_epoch < self._stops_at(trainer)
+    @staticmethod
+    def _install(pl_module: L.LightningModule, transform: Callable[[Batch], Batch] | None) -> None:
+        """Hand the rewriting to whoever owns the batch.
 
-    def _stops_at(self, trainer: L.Trainer) -> int:
-        """The first epoch it no longer applies to — the same boundary ``_is_active`` reads."""
-        max_epochs = int(trainer.max_epochs or 0)
-        return epoch_at(self._until, max_epochs) if max_epochs > 0 else 0
+        No second refusal here: ``setup`` already established that this is the module that owns one,
+        and a check that cannot fail reads as a guard while guarding nothing.
+        """
+        assert isinstance(pl_module, TrainingModule)
+        pl_module.transform_batches(transform)

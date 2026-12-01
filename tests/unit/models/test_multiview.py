@@ -1,62 +1,52 @@
-"""``MultiViewBackbone``: N views through one shared encoder, stacked ``[B, N, D]``."""
+"""Views are folded into the batch to be encoded: one set of weights sees every draw, in a known order."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-
 import pytest
 import torch
-from torch import Tensor
+from torch import nn
 
-from src.core import Backbone, Features, Stream
-from src.models import MultiViewBackbone
-from src.models.registry import backbone_registry
+from src.core import Stream
+from src.models.backbones.multiview import MultiViewBackbone
+from tests.unit.models.conftest import POOLED_WIDTH, SIDE, Encoder
 
-
-class MeanEncoder(Backbone):
-    """Collapses an image to per-channel means — a deterministic stand-in encoder."""
-
-    def forward(self, inputs: dict[str, Tensor]) -> Features:
-        return Features(streams={Stream.FEATURES: inputs["image"].mean(dim=(2, 3))})
-
-    def feature_dims(self) -> Mapping[str, int]:
-        return {Stream.FEATURES: 3}
+VIEWS, BATCH = 2, 2
 
 
-def test_encodes_every_view_with_the_shared_inner_encoder() -> None:
-    backbone = MultiViewBackbone(inner=MeanEncoder())
-    views = torch.randn(4, 2, 3, 8, 8)
-
-    features = backbone({"image": views})
-
-    assert features[Stream.EMBEDDINGS].shape == (4, 2, 3)
-    expected_first_view = views[:, 0].mean(dim=(2, 3))
-    assert torch.allclose(features[Stream.EMBEDDINGS][:, 0], expected_first_view)
+def drawn() -> dict[str, torch.Tensor]:
+    """Two samples of two draws each, where the draws of one sample are alike and the samples are not."""
+    pictures = torch.stack([torch.full((VIEWS, 3, SIDE, SIDE), float(sample)) for sample in range(BATCH)])
+    return {"image": pictures}
 
 
-def test_optional_projection_maps_views_to_the_embedding_dim() -> None:
-    backbone = MultiViewBackbone(inner=MeanEncoder(), embedding_dim=6)
+def test_every_draw_is_encoded_and_the_draws_of_one_sample_stay_next_to_each_other() -> None:
+    """The objective reading them recovers the pairs from this order alone, so the order is the contract."""
+    encoded = MultiViewBackbone(Encoder())(drawn())[Stream.POOLED]
 
-    features = backbone({"image": torch.randn(2, 3, 3, 4, 4)})
-
-    assert features[Stream.EMBEDDINGS].shape == (2, 3, 6)
-    assert backbone.feature_dim(Stream.EMBEDDINGS) == 6
-
-
-def test_feature_dim_defaults_to_the_inner_encoder_width() -> None:
-    assert MultiViewBackbone(inner=MeanEncoder()).feature_dim(Stream.EMBEDDINGS) == 3
+    assert tuple(encoded.shape) == (BATCH * VIEWS, POOLED_WIDTH)
+    assert torch.equal(encoded[0], encoded[1]) and torch.equal(encoded[2], encoded[3])
+    assert not torch.equal(encoded[0], encoded[2])
 
 
-def test_unknown_stream_is_rejected_by_name() -> None:
-    with pytest.raises(LookupError, match=Stream.EMBEDDINGS):
-        MultiViewBackbone(inner=MeanEncoder()).feature_dim(Stream.FEATURES)
+def test_what_a_head_is_sized_from_is_what_one_draw_encodes_to() -> None:
+    """Views ride with the batch: no declared shape carries them, so a head is built as it always was."""
+    assert MultiViewBackbone(Encoder()).feature_shapes == Encoder().feature_shapes
 
 
-def test_the_inner_encoder_is_a_registered_submodule() -> None:
-    backbone = MultiViewBackbone(inner=MeanEncoder())
+def test_a_network_that_publishes_no_streams_is_refused_where_it_is_declared() -> None:
+    """This one answers with whatever it wraps, so what it wraps has to be something a head can read."""
+    with pytest.raises(TypeError, match="Backbone"):
+        MultiViewBackbone(nn.Linear(2, 2))  # type: ignore[arg-type]
 
-    assert any(name == "inner" for name, _ in backbone.named_modules())
 
+def test_what_the_wrapped_network_started_from_is_still_what_this_one_carries() -> None:
+    """Drawing views changes nothing a head reads, so a warm start's classifier still has a place to land.
 
-def test_registered_under_the_multiview_key() -> None:
-    assert "multiview" in backbone_registry
+    Measured before this held: a `checkpoint_path` on the wrapped backbone loaded its encoder and then
+    lost the rows the file's classifier held, so a run asking to grow a class space got a fresh head and
+    read `2 were held back` — the line an ordinary run prints when nothing was meant to use them.
+    """
+    carrying = Encoder()
+    carrying.carried_head = {"fc.weight": torch.zeros(2, POOLED_WIDTH)}
+
+    assert MultiViewBackbone(carrying).carried_head == carrying.carried_head

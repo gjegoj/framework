@@ -1,149 +1,111 @@
-"""Holding decoded files in RAM, so an epoch does not decode what the last one did."""
+"""Decoded files held in shared memory: filled once in the parent, read by every data worker.
+
+The arena itself is never duplicated per worker; a read copies out only the one array it asked for.
+"""
 
 from __future__ import annotations
 
-import logging
+import os
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Hashable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING, Any, override
+from typing import override
 
 import numpy as np
+import torch
+from torch import Tensor
 
+from src.core import BYTES_PER_GIB
 from src.data.registry import cache_registry
-from src.progress import track
 
-if TYPE_CHECKING:
-    from src.data.loaders import InputLoader
+SEGMENT_BYTES = 256 * 1024**2
+"""Arenas grow one shared segment at a time, never past the budget: no upfront reservation, few handles."""
 
-log = logging.getLogger(__name__)
-
-BYTES_PER_GIB = 1024**3
+type Key = tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class CacheUsage:
-    """How full a cache is, in the terms its budget was declared in.
-
-    ``declined`` counts only what the budget turned away; values never cached by kind (a
-    scalar, a string) are not in it. ``full`` is the budget's own verdict — a file did not fit
-    and warming stopped reading — and is what the summary line keys on.
-    """
-
     files: int
     used_bytes: int
+    allocated_bytes: int
     capacity_bytes: int
     declined: int
     full: bool
 
 
-class LoaderCache(ABC):
-    """Keeps what a loader returned, so the next epoch does not read it again.
+class Cache(ABC):
+    """Writes happen only inside ``filling()``, in the parent process, before data workers exist.
 
-    Keys are cell values as the annotation table stores them, never resolved paths —
-    the loader keeps sole ownership of how a relative path becomes absolute.
+    Afterwards the cache is read-only everywhere — a worker that misses reads the file itself — and a
+    copy that reached another process refuses to be filled at all.
     """
 
-    @abstractmethod
-    def get(self, key: Hashable) -> Any | None:
-        """The cached value for ``key``, or ``None`` when it is not held."""
+    workers: int
 
     @abstractmethod
-    def put(self, key: Hashable, value: Any) -> None:
-        """Offer a value for caching.
-
-        A hint, not an instruction: an implementation may decline anything — a
-        value of the wrong kind, one that does not fit, or any value at all once
-        it has stopped accepting writes.
-        """
+    def __contains__(self, key: Key) -> bool:
+        raise NotImplementedError
 
     @abstractmethod
-    def warm(self, keys: Iterable[str], load: Callable[[Any], Any], label: str = "files") -> None:
-        """Fill the cache by calling ``load`` once per distinct key.
+    def get(self, key: Key) -> np.ndarray | None:
+        raise NotImplementedError
 
-        Drives a loader wrapped with :func:`cached` — the one writer to the store — and serves a
-        held value without loading, so warming twice is cheap. Run in the parent process, before
-        any worker forks. ``label`` (``train: input/image``) titles the progress bar and keys the
-        per-label accounting ``summarize`` reports.
-        """
+    @abstractmethod
+    def put(self, key: Key, value: object) -> bool:
+        """Store an array while filling; anything else, or outside the window, is declined quietly."""
+        raise NotImplementedError
 
+    @abstractmethod
+    def filling(self) -> AbstractContextManager[None]:
+        raise NotImplementedError
+
+    @property
     @abstractmethod
     def usage(self) -> CacheUsage:
-        """What the cache holds right now, against the budget it was given."""
+        raise NotImplementedError
 
-    @abstractmethod
-    def summarize(self) -> None:
-        """Log the warm-up's closing lines: what is held, who took it, what did not fit.
+    def status(self) -> str:
+        usage = self.usage
+        return f"{usage.used_bytes / BYTES_PER_GIB:.2f}/{usage.capacity_bytes / BYTES_PER_GIB:.2f} GiB"
 
-        The trigger is the caller's — only it knows when the last ``warm`` of a pass
-        has run — but the content is the cache's own accounting, which is why this is
-        a method here and not a log line in the caller: the numbers, their per-label
-        breakdown and their formatting never leave the module that produces them.
-        """
-
-    def scoped(self, *namespace: str) -> LoaderCache:
-        """A view of this cache whose keys are private to ``namespace`` — a role and a column name.
-
-        One cache serves every column so they share one budget, but a cell value alone does not
-        say which column it came from — an image and a mask column holding the same filename
-        would serve each other's arrays. The view carries the store and the identity together;
-        the key is the tuple ``(*namespace, cell)``, so no separator has to be a byte a filename
-        cannot hold.
-        """
-        return _ScopedCache(self, namespace)
+    def summary(self) -> str:
+        usage = self.usage
+        allocated = usage.allocated_bytes / BYTES_PER_GIB
+        line = f"Cache holds {usage.files} file(s), {self.status()} ({allocated:.2f} GiB allocated)."
+        if usage.full:
+            line += f" Budget full: {usage.declined} file(s) declined; they and the rest read from disk each epoch."
+        return line
 
 
-class _ScopedCache(LoaderCache):
-    """The keys of one namespace, held in the cache every namespace shares."""
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    segment: int
+    offset: int
+    shape: tuple[int, ...]
+    dtype: str
 
-    def __init__(self, inner: LoaderCache, namespace: tuple[str, ...]) -> None:
-        self._inner = inner
-        self._namespace = namespace
 
-    @override
-    def get(self, key: Hashable) -> Any | None:
-        return self._inner.get(self._scoped(key))
+def ranks_on_this_machine() -> int:
+    """How many processes of this run share the machine's memory, as the launcher set it.
 
-    @override
-    def put(self, key: Hashable, value: Any) -> None:
-        self._inner.put(self._scoped(key), value)
-
-    @override
-    def warm(self, keys: Iterable[str], load: Callable[[Any], Any], label: str = "files") -> None:
-        # Keys pass through untranslated: ``load`` is a loader wrapped with
-        # :func:`cached`, and that wrapper already serves a held value without
-        # loading — warming never needs to know what a store key looks like.
-        self._inner.warm(keys, load, label)
-
-    @override
-    def usage(self) -> CacheUsage:
-        # The whole store's usage, not the namespace's slice: the budget is shared,
-        # and a view that reported only its own keys would understate how full it is.
-        return self._inner.usage()
-
-    @override
-    def summarize(self) -> None:
-        self._inner.summarize()
-
-    def _scoped(self, key: Hashable) -> tuple[Hashable, ...]:
-        return (*self._namespace, key)
+    Read from the environment rather than from the trainer, because the arena is sized before a
+    trainer exists — and it is the launcher, not Lightning, that decides how many copies of the script
+    there are. One outside a distributed run, which is the shipped case.
+    """
+    return max(int(os.environ.get("LOCAL_WORLD_SIZE", "1")), 1)
 
 
 @cache_registry.register("ram")
-class RamCache(LoaderCache):
-    """Decoded arrays held in memory, up to a byte budget.
+class RamCache(Cache):
+    """Arrays laid end to end in shared-memory segments; the index travels to workers as plain data.
 
-    Only arrays are kept. Filled once in the parent process and read-only afterwards: writes
-    are accepted only while ``warm`` runs, so ``DataLoader`` workers share one store instead
-    of each filling their own. Copy-on-write shares the pixel buffers; the dict and the array
-    headers are reference-counted and get copied per worker (tens of MB at 100k entries).
-
-    Parameters:
-        max_gib (float): Memory budget. The first file that does not fit ends the warm-up's
-            reading, not just its storing; what did not make it in is read from disk each epoch.
-        workers (int): Threads that warm it; image decoding releases the GIL.
+    ``max_gib`` is the machine's budget, not each process's. Several devices means several copies of
+    this script, each with an arena of its own that the others cannot read — shared memory is shared
+    with a process's *workers*, not with its siblings — so the budget is divided between them. Declared
+    the other way round it would be a number that quietly means eight times itself on an eight-GPU node.
     """
 
     def __init__(self, max_gib: float = 4.0, workers: int = 8) -> None:
@@ -151,130 +113,104 @@ class RamCache(LoaderCache):
             raise ValueError(f"A ram cache needs a positive max_gib, got {max_gib}; omit the section to disable it.")
         if workers < 1:
             raise ValueError(f"A ram cache needs at least one worker, got {workers}.")
-        self._max_bytes = int(max_gib * BYTES_PER_GIB)
-        self._workers = workers
-        self._store: dict[Hashable, np.ndarray] = {}
-        self._bytes = 0
+        self.workers = workers
+        self.shared_with = ranks_on_this_machine()
+        self.capacity = int(max_gib * BYTES_PER_GIB / self.shared_with)
+        self.segments: list[Tensor] = []
+        self._index: dict[Key, _Entry] = {}
+        self._used = 0
+        self._allocated = 0
+        self._cursor = 0
         self._declined = 0
         self._full = False
         self._filling = False
-        self._taken: dict[Hashable, int] = {}
+        self._may_fill = True
         self._lock = Lock()
 
     @override
-    def get(self, key: Hashable) -> Any | None:
-        return self._store.get(key)
+    def summary(self) -> str:
+        line = super().summary()
+        if self.shared_with > 1:
+            line += f" One of {self.shared_with} arenas on this machine, each holding a share of the budget."
+        return line
 
-    @override
-    def put(self, key: Hashable, value: Any) -> None:
-        if not self._filling or not isinstance(value, np.ndarray):
-            return
+    def __contains__(self, key: Key) -> bool:
+        return key in self._index
+
+    def get(self, key: Key) -> np.ndarray | None:
+        entry = self._index.get(key)
+        if entry is None:
+            return None
+        flat = self.segments[entry.segment][entry.offset : entry.offset + _nbytes(entry)].numpy()
+        return flat.view(np.dtype(entry.dtype)).reshape(entry.shape).copy()
+
+    def put(self, key: Key, value: object) -> bool:
+        if not self._filling or not isinstance(value, np.ndarray) or value.dtype == object:
+            return False
+        array = np.ascontiguousarray(value)
         with self._lock:
-            if key in self._store:
-                return
-            if self._bytes + int(value.nbytes) > self._max_bytes:
-                # Counted apart from the kind-based refusals above: only these mean
-                # "the budget ran out", which is the one fact worth a closing log line.
-                # The flag is the stop order: a smaller file behind this one might
-                # still have fit, but hunting for it means decoding everything and
-                # discarding most of it — the exact cost warming exists to remove.
+            if key in self._index:
+                return True
+            if self._full or not self._room_for(array.nbytes):
                 self._declined += 1
                 self._full = True
-                return
-            self._store[key] = value
-            self._bytes += int(value.nbytes)
+                return False
+            segment, offset = len(self.segments) - 1, self._cursor
+            self.segments[segment][offset : offset + array.nbytes] = torch.from_numpy(array.view(np.uint8).reshape(-1))
+            self._index[key] = _Entry(segment, offset, array.shape, array.dtype.str)
+            self._cursor += array.nbytes
+            self._used += array.nbytes
+            return True
 
-    @override
-    def warm(self, keys: Iterable[str], load: Callable[[Any], Any], label: str = "files") -> None:
-        # A full cache reads nothing more: whole later columns are skipped here, and
-        # deliberately *not* added to ``declined`` — without decoding, whether those
-        # cells are files or scalars is unknowable, and the count must not guess.
-        if self._full:
-            return
-        # Skips what this store already holds *under the keys it is given*. That is the
-        # whole of what it can do, and it is worth saying which case it does not reach:
-        # a loader wrapped with :func:`cached` over a `scoped` view writes namespaced
-        # keys, so a raw cell value never matches one and every key is walked again.
-        # Nothing is re-read — the wrapper serves the held value — so the second pass
-        # costs a dict lookup per key rather than a decode.
-        pending = [key for key in dict.fromkeys(keys) if key not in self._store]
-        if not pending:
-            return
+    def _room_for(self, nbytes: int) -> bool:
+        """Grow by a segment sized to the remaining budget (allocations count, not just payload)."""
+        if self.segments and self._cursor + nbytes <= self.segments[-1].numel():
+            return True
+        size = min(max(SEGMENT_BYTES, nbytes), self.capacity - self._allocated)
+        if nbytes > size:
+            return False
+        self.segments.append(torch.empty(size, dtype=torch.uint8).share_memory_())
+        self._allocated += size
+        self._cursor = 0
+        return True
 
-        def read(key: str) -> None:
-            # Filling ended mid-column, so this key *is* a file that will not fit —
-            # counted, unlike the wholesale skip above. Which keys land here rather
-            # than in a decoded-then-refused ``put`` depends on thread timing, but
-            # the column's total — pending minus stored — does not.
-            if self._full:
-                with self._lock:
-                    self._declined += 1
-                return
-            try:
-                load(key)
-            except Exception as error:  # noqa: BLE001 — one unreadable file must not abort a run
-                log.warning("Cache skipped '%s': %s", key, error)
+    def filling(self) -> AbstractContextManager[None]:
+        return self._filling_window()
 
+    @contextmanager
+    def _filling_window(self) -> Iterator[None]:
+        if not self._may_fill:
+            raise RuntimeError(
+                "This cache reached another process, where its arena is already filled and shared. Fill it "
+                "in the parent, before the workers start; a second filler would write over the first's bytes."
+            )
         self._filling = True
-        before = self._bytes
         try:
-            with ThreadPoolExecutor(max_workers=self._workers) as pool:
-                for _ in track(pool.map(read, pending), f"Caching {label}", len(pending), status=self._quota_line):
-                    pass
+            yield
         finally:
             self._filling = False
-            # Own accounting, measured where the bytes live — a caller reconstructing
-            # this by sampling ``usage`` around calls was the leak this line closes.
-            self._taken[label] = self._taken.get(label, 0) + self._bytes - before
 
-    @override
+    @property
     def usage(self) -> CacheUsage:
-        return CacheUsage(
-            files=len(self._store),
-            used_bytes=self._bytes,
-            capacity_bytes=self._max_bytes,
-            declined=self._declined,
-            full=self._full,
-        )
+        return CacheUsage(len(self._index), self._used, self._allocated, self.capacity, self._declined, self._full)
 
-    @override
-    def summarize(self) -> None:
-        breakdown = ", ".join(
-            f"{label} {spent / BYTES_PER_GIB:.2f} GiB" for label, spent in self._taken.items() if spent > 0
-        )
-        log.info(
-            "Cache holds %d file(s) — %.2f of %.2f GiB%s.",
-            len(self._store),
-            self._bytes / BYTES_PER_GIB,
-            self._max_bytes / BYTES_PER_GIB,
-            f" ({breakdown})" if breakdown else "",
-        )
-        if self._full:
-            log.info(
-                "Cache budget full: %d file(s) were turned away while warming, and everything "
-                "after them was skipped without reading; all of it comes from disk each epoch.",
-                self._declined,
-            )
+    def __getstate__(self) -> dict[str, object]:
+        """A copy that crosses a process boundary is a reader: the arena it points at is already filled.
 
-    def _quota_line(self) -> str:
-        """The bar's running answer to "how much of my quota is spent"."""
-        return f"{self._bytes / BYTES_PER_GIB:.1f}/{self._max_bytes / BYTES_PER_GIB:.1f} GiB"
+        Two processes filling one arena would each advance their own cursor over the other's bytes —
+        decoded pixels quietly wrong rather than a crash. Reachable: under ``ddp_spawn`` Lightning runs
+        ``setup()`` in every rank, so the copy refuses rather than trusting that nobody asks.
+        """
+        state = self.__dict__.copy()
+        state["_lock"] = None
+        state["_filling"] = False
+        state["_may_fill"] = False
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._lock = Lock()
 
 
-def cached(load: InputLoader, cache: LoaderCache) -> InputLoader:
-    """Wrap a loader so its result is served from ``cache`` when it is held there.
-
-    The only code in the framework that writes to a cache, so a value can never be
-    stored under a key that means something else.
-    """
-
-    def read(value: Any) -> Any:
-        key = str(value)
-        hit = cache.get(key)
-        if hit is not None:
-            return hit
-        result = load(value)
-        cache.put(key, result)
-        return result
-
-    return read
+def _nbytes(entry: _Entry) -> int:
+    return int(np.prod(entry.shape)) * np.dtype(entry.dtype).itemsize

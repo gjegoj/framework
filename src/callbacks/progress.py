@@ -1,260 +1,226 @@
-"""Rich progress bar with a live per-metric summary table."""
+"""Lightning's progress bar, with the run's own numbers in the same live region.
+
+Three things kept apart on purpose: what has been seen (:class:`MetricHistory`), how it is drawn
+(:func:`table`) and where it is drawn (:class:`MetricsProgressBar`). The first two are plain Python
+and need neither a trainer nor a terminal, which is why the rules a reader depends on — which way a
+measurement is better, what counts as a move — are testable without rendering anything at all.
+"""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, override
 
-from lightning.pytorch.callbacks.progress.rich_progress import (
-    _IS_INTERACTIVE,
-    CustomProgress,
-    RichProgressBar,
-)
+from lightning.pytorch.callbacks import RichProgressBar
 from rich.console import Group
-from rich.live import Live
 from rich.table import Table
 from rich.text import Text
 
+from src.callbacks.registry import callback_registry
 from src.console import HEADER_STYLE
-from src.core import log_keys
-from src.core.taxonomy import Stage
-from src.training.ports import DeclaresMetricDirections
+from src.core import Stage
+from src.tracking import MetricKey
+from src.training import DeclaresMetricDirections
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    import lightning as L
 
-type _MetricMode = Literal["min", "max"]
+COLUMNS: tuple[tuple[Stage, bool], ...] = (
+    (Stage.TRAIN, False),
+    (Stage.TRAIN, True),
+    (Stage.VAL, False),
+    (Stage.VAL, True),
+    (Stage.TEST, False),
+)
+"""Each column as the stage it reads and whether it holds that stage's best so far.
 
-# Test is a single post-fit pass: it gets a value column but no running "best" —
-# that only means something for stages repeated across epochs.
-_BEST_STAGES: frozenset[str] = frozenset({Stage.TRAIN, Stage.VAL})
+Test carries no best because it is one pass after the fit: the best of a single reading is that
+reading, printed twice. Saying it here rather than as a rule elsewhere means the table's shape and
+the claim about it are the same line.
+"""
 
-_REFRESH_RATE = 4  # Hz — how often the Live display redraws
-
-
-def row_key(logged: str) -> str | None:
-    """Normalize a logged key to its table row, or ``None`` for keys the table skips.
-
-    Scalars pass as they are; a vector metric's ``mean`` collapses to the
-    plain key (the row shows the aggregate); per-class leaves and stage-less
-    keys (``epoch``) are noise at table altitude.
-    """
-    parsed = log_keys.parse(logged)
-    if parsed.stage is None:
-        return None
-    if not parsed.per_class:
-        return logged
-    if len(parsed.path) == log_keys.PER_CLASS_SEGMENTS and parsed.is_mean:
-        return parsed.family
-    return None
+CELL_DECIMALS = 4
+"""Digits a reading is shown with: enough to see an epoch move, few enough to read a column."""
 
 
 class MetricHistory:
-    """Current values, per-step deltas, and direction-aware bests of logged scalars.
+    """What each measurement last said, how far it moved, and the best of it so far.
 
-    Plain Python, testable without Lightning or rich. Directions are declared by the
-    module, never guessed from a name; what it does not declare is a loss. A metric declared
-    *directionless* tracks no best.
+    Directions are declared by whoever computes the measurements and never guessed from a name —
+    in this framework a name says nothing about a direction, and guessing it shows the wrong best.
     """
 
     def __init__(self, directions: Mapping[str, bool | None] | None = None) -> None:
         self._directions = dict(directions or {})
-        self.current: dict[str, float] = {}
-        self.step_deltas: dict[str, float] = {}
-        self.best: dict[str, float] = {}
-        self.best_deltas: dict[str, float] = {}
+        self.current: dict[MetricKey, float] = {}
+        self.moves: dict[MetricKey, float] = {}
+        self.best: dict[MetricKey, float] = {}
+        self.best_moves: dict[MetricKey, float] = {}
 
     def declare(self, directions: Mapping[str, bool | None]) -> None:
-        """Adopt declared directions without forgetting what has already been observed."""
+        """Take directions in without forgetting what has already been seen.
+
+        Told rather than replaced: a module declares again when the test stage is set up, and
+        starting over there would blank the very columns the test column is read against.
+        """
         self._directions.update(directions)
 
-    def direction(self, key: str) -> _MetricMode | None:
-        """The declared optimization mode, or ``min`` for the losses nobody declares.
+    def better_higher(self, key: MetricKey) -> bool | None:
+        """Whether a larger reading is the better one, or ``None`` where there is no better at all.
 
-        Undeclared means a loss, minimized by construction.
-        ``test_nothing_but_a_loss_arrives_undeclared`` names the keys that rely on it.
+        What nobody declares is a loss: the objective and its terms are logged by the loop itself and
+        are measured by no metric, so there is nothing else an undeclared number here could be.
         """
-        if key not in self._directions:
-            return "min"
-        flag = self._directions[key]
-        return None if flag is None else ("max" if flag else "min")
+        return self._directions.get(key.series, False)
 
-    def observe(self, key: str, value: float) -> None:
-        """Record one observation: step delta, then direction-aware best tracking."""
+    def observe(self, key: MetricKey, value: float) -> None:
+        """Record one reading: where it moved, and then the best of it where a best means something."""
         previous = self.current.get(key)
         if previous is not None and value != previous:
-            self.step_deltas[key] = value - previous
+            self.moves[key] = value - previous
         self.current[key] = value
 
-        direction = self.direction(key)
-        if direction is None:
+        better_higher = self.better_higher(key)
+        if better_higher is None:
             return
         best = self.best.get(key)
         if best is None:
             self.best[key] = value
-            return
-        improved = (value < best) if direction == "min" else (value > best)
-        if improved:
-            self.best_deltas[key] = value - best
+        elif (value > best) if better_higher else (value < best):
+            self.best_moves[key] = value - best
             self.best[key] = value
 
 
-class MetricsProgressBar(RichProgressBar):
-    """``RichProgressBar`` with a live metrics table rendered below the bar.
+def table(history: MetricHistory) -> Table:
+    """Everything seen so far as one row per measurement, read across the stages that produced it.
 
-    Each row is one series (``label/f1``, ``loss``) with its current Train/Val/Test values,
-    the best Train/Val values, and colour-coded deltas. Improvement direction is the metric's
-    declared ``higher_is_better`` (``DeclaresMetricDirections``); undeclared is a loss.
+    Built from the history rather than from the latest reading of each key: Lightning empties its
+    metrics between the fit and the test, so a table assembled from what is currently logged would
+    blank the train and val columns at the exact moment the test column arrives to be compared.
+    """
+    built = Table(show_header=True, header_style=HEADER_STYLE)
+    built.add_column("Metric")
+    for stage, best in COLUMNS:
+        built.add_column(f"Best ({stage})" if best else stage.capitalize(), justify="right")
+
+    rows: dict[str, dict[tuple[Stage, bool], Text]] = {}
+    for key, value in history.current.items():
+        rows.setdefault(key.series, {})[key.stage, False] = _cell(value, history.moves.get(key), history, key)
+    for key, value in history.best.items():
+        rows.setdefault(key.series, {})[key.stage, True] = _cell(value, history.best_moves.get(key), history, key)
+
+    for series in sorted(rows):
+        built.add_row(Text(series), *(rows[series].get(column, _MISSING) for column in COLUMNS))
+    return built
+
+
+_MISSING = Text("—")
+"""A stage that has not measured this yet — which is most of them, most of the time."""
+
+
+def _cell(value: float, moved: float | None, history: MetricHistory, key: MetricKey) -> Text:
+    """One reading, and where it moved when it moved; coloured by whether the move was an improvement."""
+    cell = Text(f"{value:.{CELL_DECIMALS}f}")
+    better_higher = history.better_higher(key)
+    if moved is None or moved == 0.0 or better_higher is None:
+        return cell
+    improved = moved > 0 if better_higher else moved < 0
+    arrow = "▲" if moved > 0 else "▼"
+    cell.append(f" {arrow}{abs(moved):.{CELL_DECIMALS}f}", style="green" if improved else "red")
+    return cell
+
+
+@callback_registry.register("progress")
+class MetricsProgressBar(RichProgressBar):
+    """The bar Lightning draws, with :func:`table` drawn under it and refreshed with it.
 
     Parameters:
-        metric_filters (list[str] | None): Substrings narrowing the table; ``None`` shows
-            every table-shaped key.
-        **kwargs: Forwarded verbatim to ``RichProgressBar``.
+        metric_filters: Show only rows whose name contains one of these; ``None`` shows every one.
+            A run measuring three tasks writes a long table, and a reader usually watches two rows.
+        **options: Forwarded verbatim to ``RichProgressBar``, so every knob of it stays reachable.
     """
 
-    def __init__(self, metric_filters: list[str] | None = None, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self._metric_filters = metric_filters
-        self._live: Live | None = None  # the progress + table group; created in _init_progress
+    def __init__(self, metric_filters: Sequence[str] | None = None, **options: Any) -> None:
+        super().__init__(**options)
+        self._filters = None if metric_filters is None else tuple(metric_filters)
         self._history = MetricHistory()
 
-    def setup(self, trainer: Any, pl_module: Any, stage: str) -> None:
-        """Learn which metrics the module declares, keeping what earlier stages recorded.
+    @property
+    def history(self) -> MetricHistory:
+        """The numbers this has accumulated, for whoever wants them without a terminal to read them off."""
+        return self._history
 
-        Told, never replaced: ``setup`` runs again for ``test``, and starting over
-        there would empty the Train and Val columns exactly when the Test column
-        arrives — and those columns exist to be read against it.
-        """
+    @override
+    def setup(self, trainer: L.Trainer, pl_module: L.LightningModule, stage: str) -> None:
         super().setup(trainer, pl_module, stage)
         if isinstance(pl_module, DeclaresMetricDirections):
             self._history.declare(pl_module.metric_directions())
 
-    def _init_progress(self, trainer: Any) -> None:
-        """Wrap the progress bar and the metrics table in one shared Live group."""
-        if not self.is_enabled or (self.progress is not None and not self._progress_stopped):
-            return
-        self._reset_progress_bar_ids()
-        self.progress = CustomProgress(
-            *self.configure_columns(trainer),
-            auto_refresh=False,
-            disable=self.is_disabled,
-            console=self._console,
-        )
-        self._live = Live(
-            Group(self.progress, self.table()),
-            refresh_per_second=_REFRESH_RATE,
-            console=self._console,
-        )
-        self._live.start()
-        self._progress_stopped = False
+    @override
+    def get_metrics(self, trainer: L.Trainer, pl_module: L.LightningModule) -> dict[str, Any]:
+        """Nothing beside the bar: everything a run measures is already under it, and said better.
 
+        Lightning's own answer here is the logger's version plus whatever was logged with
+        ``prog_bar=True`` — beside this bar that is a second, shorter rendering of one row of the
+        table below it, without the stage it belongs to, without its best and without which way it
+        moved. ``v_num`` names the logger's version, which the run directory is already named after.
+
+        The module's ``prog_bar`` request is not withdrawn by this and is not dead: a run declaring no
+        progress callback gets Lightning's own bar, which honours it and draws no table.
+        """
+        return {}
+
+    @override
+    def _init_progress(self, trainer: L.Trainer) -> None:
+        """Let Lightning build its bar, then give the live display a renderable that has the table too.
+
+        *How* the bar is built stays entirely Lightning's — its columns, its refresh thread, the
+        compatibility shims it carries for rich — because a copy of that here is a copy that goes
+        stale: the version of this in the framework it grew out of still built the bar the way an
+        older Lightning did, and quietly lost the metrics column that Lightning has added since.
+        What is added is the one line below, on rich's own terms: a live display takes its renderable
+        from a callable, and this hands it one that draws the bar with the table underneath.
+        """
+        super()._init_progress(trainer)
+        if self.progress is not None:
+            progress = self.progress
+            progress.live._get_renderable = lambda: Group(progress.get_renderable(), table(self._history))
+
+    @override
     def refresh(self, hard: bool = False) -> None:
-        """Refresh the bar and re-render the table from the latest logged values.
+        """Take in whatever has been logged since the last redraw, then let the base class redraw.
 
-        Mirrors ``RichProgressBar.refresh``. The table reads ``callback_metrics``, not the bar's
-        ``get_metrics`` — measured, ``progress_bar_metrics`` is empty at the end of a validation
-        epoch and after ``test`` while ``callback_metrics`` holds every key the run logged.
+        Read here rather than in an epoch hook because a callback's hooks run *before* the module's:
+        at the end of an epoch the numbers about to be shown are not in ``callback_metrics`` yet, and
+        a refresh is the one moment that is always after them.
         """
-        if not self.progress:
-            return
-        if hard or _IS_INTERACTIVE:
-            self.progress.refresh()
-        else:
-            self.progress.soft_refresh()
-        if self._live is None:
-            return
+        if self.progress is not None:
+            self._observe()
+        super().refresh(hard)
 
-        for name, raw in self.trainer.callback_metrics.items():
-            key = row_key(name)
-            if key is None:
-                continue
-            if self._metric_filters is not None and not any(token in name for token in self._metric_filters):
-                continue
-            try:
-                value = float(raw)
-            except (TypeError, ValueError):
-                continue
-            self._history.observe(key, value)
-        self._live.update(Group(self.progress, self.table()))
+    @override
+    def teardown(self, trainer: L.Trainer, pl_module: L.LightningModule, stage: str) -> None:
+        """Take the numbers in once more, before the display stops.
 
-    @property
-    def history(self) -> MetricHistory:
-        """What the bar has seen so far — for whoever wants the numbers without a terminal to read them off."""
-        return self._history
-
-    def table(self) -> Table:
-        """Assemble the Metric x Train/Best/Val/Best/Test table from everything seen so far.
-
-        Read from the history rather than from the values of this one refresh:
-        Lightning empties ``callback_metrics`` between ``fit`` and ``test``, so a
-        table built from the latest batch of keys alone would blank the Train and
-        Val columns at the moment the Test column arrives.
-        """
-        table = Table(show_header=True, header_style=HEADER_STYLE)
-        table.add_column("Metric")
-        table.add_column("Train", justify="right")
-        table.add_column("Best (train)", justify="right")
-        table.add_column("Val", justify="right")
-        table.add_column("Best (val)", justify="right")
-        table.add_column("Test", justify="right")
-
-        rows: dict[str, dict[str, Text]] = {}
-        for key, value in self._history.current.items():
-            parsed = log_keys.parse(key)
-            if parsed.stage is None:
-                continue  # no stage, no series: `epoch` and its like are not rows
-            rows.setdefault(parsed.rest, {})[parsed.stage] = self._cell(key, value, self._history.step_deltas)
-        for key, best in self._history.best.items():
-            parsed = log_keys.parse(key)
-            if parsed.stage not in _BEST_STAGES:
-                continue
-            column = f"{parsed.stage}_best"
-            rows.setdefault(parsed.rest, {})[column] = self._cell(key, best, self._history.best_deltas)
-
-        for series in sorted(rows):
-            row = rows[series]
-            table.add_row(
-                Text(series),
-                row.get(Stage.TRAIN),
-                row.get(f"{Stage.TRAIN}_best"),
-                row.get(Stage.VAL),
-                row.get(f"{Stage.VAL}_best"),
-                row.get(Stage.TEST),
-            )
-        return table
-
-    def _cell(self, key: str, value: float | None, deltas: Mapping[str, float]) -> Text:
-        """One table cell: the value, then a colour-coded delta arrow when it moved."""
-        if value is None:
-            return Text("-")
-        cell = Text(f"{value:.4f}")
-        direction = self._history.direction(key)
-        delta = deltas.get(key)
-        if direction is None or delta is None or delta == 0.0:
-            return cell
-        improved = (delta < 0) if direction == "min" else (delta > 0)
-        arrow = "▼" if delta < 0 else "▲"
-        cell.append(f" {arrow}{abs(delta):.4f}", style="green" if improved else "red")
-        return cell
-
-    def on_test_end(self, trainer: Any, pl_module: Any) -> None:
-        """Render once more after test metrics finalize.
-
-        ``RichProgressBar`` refreshes on train/val epoch ends but never after
-        test, so the just-computed test column would stay empty without this.
+        A module reports its epoch *after* every callback has seen the end of one, so what a stage
+        finished with is not logged yet when the last hook of that stage runs — and a fit ends on such
+        an epoch, as does a test. This is the last hook of all, and without it the table a reader is
+        left looking at is missing the very column that was just filled.
         """
         self.refresh(hard=True)
-        super().on_test_end(trainer, pl_module)
-
-    def teardown(self, trainer: Any, pl_module: Any, stage: str) -> None:
-        """Stop the Live group cleanly and leave a trailing blank line.
-
-        The base class stops only its own ``progress``; our group would be
-        torn down at interpreter exit, leaving the cursor glued to the table's
-        bottom border so the next output starts on the same line.
-        """
-        if self._live is not None:
-            self._live.stop()
-            if self._console is not None:
-                self._console.print()
-            self._live = None
         super().teardown(trainer, pl_module, stage)
+
+    def _observe(self) -> None:
+        """Every logged key that is a measurement, at the reading a table shows it by.
+
+        Read as a float without a guard, because a value that is not one never reaches here —
+        measured: ``self.log`` refuses anything but a single-element tensor.
+        """
+        for logged, value in self.trainer.callback_metrics.items():
+            key = MetricKey.headline(logged)
+            if key is None or not self._shows(key):
+                continue
+            self._history.observe(key, float(value))
+
+    def _shows(self, key: MetricKey) -> bool:
+        return self._filters is None or any(token in key.series for token in self._filters)

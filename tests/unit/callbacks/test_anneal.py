@@ -1,251 +1,166 @@
-"""``AnnealCriterion``: a criterion's number follows the schedule, wherever it lives."""
+"""Moving one number of an objective over the run — a focal gamma, a label smoothing."""
 
 from __future__ import annotations
 
-import logging
-from typing import Any, cast
+from collections.abc import Mapping
+from typing import Any
 
 import lightning as L
 import pytest
 import torch
-import torch.nn.functional as F
-from torch import nn
+from torch import Tensor, nn
 
-from src.callbacks import AnnealCriterion
-from src.callbacks.anneal import SCHEDULES, scheduled_value
-from src.callbacks.registry import callback_registry
-from src.core import Batch, Criterion, Loss, Model, Prediction, StepResult
-from src.losses import CrossEntropyCriterion, KLDivergenceCriterion, WeightedSumCriterion
-from src.models import CompositeModel, DistilledModel, without_teachers
-from tests.support.fakes import a_composite
-from tests.support.lightning import quiet_trainer
+from src.callbacks.anneal import RAMPS, scheduled
+from src.core import LossOutput
+from src.losses import Loss
+from tests.unit.callbacks.conftest import prepared
+
+HERE = "tests.unit.callbacks.test_anneal"
 
 
-def composed(criterion: Criterion) -> CompositeModel:
-    """One classification task on one backbone — what ``build_model`` composes."""
-    return a_composite(4, classes=3, criterion=criterion)
+class Trail(L.Callback):
+    """Every epoch's value of the annealed number, so a ramp can be read rather than only its end."""
+
+    seen: list[float] = []  # noqa: RUF012 -- declared by `_target_`, so the run cannot hand it a list
+
+    def on_train_epoch_end(self, trainer: L.Trainer, pl_module: L.LightningModule) -> None:
+        module: Any = pl_module
+        type(self).seen.append(float(module.learner.loss_of("species").module.label_smoothing))
 
 
-class _WholeModel(Model):
-    """A family that arrives whole: its loss is internal, so it composes no task's brick.
-
-    The port's default ``criterion_of`` answers ``None`` for exactly this shape.
-    """
+class Learned(Loss):
+    """A loss whose number is a parameter the optimizer owns, which is the one kind that must not move."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.trunk = nn.Linear(4, 3)
+        self.margin = nn.Parameter(torch.tensor(0.5))
 
-    def forward(self, images: torch.Tensor) -> torch.Tensor:
-        return cast("torch.Tensor", self.trunk(images.flatten(1)))
-
-    def step(self, batch: Batch) -> StepResult:
-        raise NotImplementedError("This test drives the module's own training_step.")
-
-    def predict(self, batch: Batch) -> Prediction:
-        raise NotImplementedError("This test drives the module's own training_step.")
+    def forward(self, outputs: Tensor, targets: Tensor) -> LossOutput:
+        return self.reported((outputs.mean() - self.margin).abs())
 
 
-class AnnealedRun(L.LightningModule):
-    """The little a schedule needs: a model carrying the task's criterion, and steps.
+def annealing(**declared: Any) -> list[dict[str, Any]]:
+    return [{"name": "anneal", "task": "species", "parameter": "label_smoothing", "start": 0.0, "end": 0.2, **declared}]
 
-    ``distilled`` wraps the student exactly as the ``distillation:`` section does, so
-    the callback meets the module tree a real distilled run hands it rather than a
-    shape only this test has.
+
+def loss_of(declaration: Mapping[str, Any], **overrides: Any) -> Any:
+    built = prepared(declaration, **overrides)
+    built.trainer.fit(built.module, datamodule=built.data)
+    return built.module.learner.loss_of("species")
+
+
+@pytest.mark.parametrize(
+    ("epoch", "value"),
+    [
+        pytest.param(0, 0.0, id="the first epoch is exactly the start"),
+        pytest.param(2, 0.5, id="halfway is halfway, on a linear ramp"),
+        pytest.param(4, 1.0, id="the window's end is exactly the end"),
+        pytest.param(9, 1.0, id="and it holds there afterwards"),
+    ],
+)
+def test_the_ramp_is_a_pure_function_of_the_epoch(epoch: int, value: float) -> None:
+    """Pure in the epoch, which is what lets a resumed run pick the ramp up rather than start it over."""
+    assert scheduled(epoch, window=5, start=0.0, end=1.0, shape=RAMPS["linear"]) == pytest.approx(value)
+
+
+def test_a_window_of_one_epoch_is_a_step_rather_than_a_ramp() -> None:
+    """The first epoch keeps the number it was constructed with; from the next one on, it is the end."""
+    assert scheduled(0, window=1, start=0.0, end=1.0, shape=RAMPS["linear"]) == pytest.approx(0.0)
+    assert scheduled(1, window=1, start=0.0, end=1.0, shape=RAMPS["linear"]) == pytest.approx(1.0)
+
+
+def trail(declaration: Mapping[str, Any], **declared: Any) -> list[float]:
+    """The annealed number as each epoch left it, over a four-epoch run."""
+    Trail.seen = []
+    built = prepared(declaration, epochs=4, callbacks=[*annealing(**declared), {"_target_": f"{HERE}.Trail"}])
+    built.trainer.fit(built.module, datamodule=built.data)
+    return Trail.seen
+
+
+def test_the_ramp_is_spread_over_the_window_the_run_declared(declaration: Mapping[str, Any]) -> None:
+    """`over` is what makes a run end on the objective it will be judged by rather than still moving it.
+
+    Read across the epochs rather than at the end, because every window ends at `end`: what `over`
+    changes is when it gets there.
     """
+    whole = trail(declaration)
+    half = trail(declaration, over=0.5)
 
-    def __init__(self, criterion: Criterion, distilled: bool = False) -> None:
-        super().__init__()
-        student = composed(criterion)
-        self.model: Model = (
-            DistilledModel(
-                student=student,
-                teachers=[composed(CrossEntropyCriterion())],
-                criterion=KLDivergenceCriterion(),
-            )
-            if distilled
-            else student
-        )
-
-    def training_step(self, batch: Any, index: int) -> torch.Tensor:
-        student = cast("CompositeModel", without_teachers(self.model))
-        logits = student.heads["label"](batch[0].flatten(1))
-        total: torch.Tensor = student.criteria["label"](logits, batch[1]).total
-        return total
-
-    def configure_optimizers(self) -> torch.optim.Optimizer:
-        return torch.optim.SGD(self.parameters(), lr=0.1)
+    assert half[1] == pytest.approx(0.2), "half a four-epoch run is two, so the second one is already there"
+    assert whole[1] < 0.2, "spread over all four, it is still on the way"
 
 
-def fit(callback: AnnealCriterion, criterion: Criterion, epochs: int = 4, distilled: bool = False) -> None:
-    data = torch.utils.data.DataLoader(
-        torch.utils.data.TensorDataset(torch.randn(2, 4, 1, 1), torch.tensor([0, 1])), batch_size=2
-    )
-    quiet_trainer(max_epochs=epochs, callbacks=[callback]).fit(AnnealedRun(criterion, distilled), data)
+def test_the_number_reaches_the_term_that_holds_it(declaration: Mapping[str, Any]) -> None:
+    """It sits on the library's own module, a level below the term that reports it, and is found there."""
+    annealed = loss_of(declaration, epochs=2, callbacks=annealing())
+
+    assert annealed.module.label_smoothing == pytest.approx(0.2)
 
 
-LOGITS = torch.tensor([[2.0, 0.5], [0.1, 1.0]])
-TARGET = torch.tensor([0, 1])
+def test_the_number_is_reported_under_a_family_of_its_own(declaration: Mapping[str, Any]) -> None:
+    """A run that ends with a different objective than it started with must say so somewhere."""
+    built = prepared(declaration, epochs=2, callbacks=annealing())
+
+    built.trainer.fit(built.module, datamodule=built.data)
+
+    assert "schedule/species/label_smoothing" in built.trainer.callback_metrics
 
 
-def smoothed_by(criterion: Criterion, smoothing: float) -> bool:
-    """Whether the criterion now computes cross-entropy at this smoothing — read off the number, not the knob."""
-    reference = F.cross_entropy(LOGITS, TARGET, label_smoothing=smoothing).item()
-    return criterion(LOGITS, TARGET).total.item() == pytest.approx(reference, abs=1e-6)
+def test_a_number_held_by_more_than_one_term_asks_which(declaration: Mapping[str, Any]) -> None:
+    tasks = {
+        "species": {
+            **declaration["tasks"]["species"],
+            "loss": [
+                {"loss": "cross_entropy", "log_name": "soft", "weight": 0.5},
+                {"loss": "cross_entropy", "log_name": "hard", "weight": 0.5},
+            ],
+        }
+    }
+    built = prepared(declaration, tasks=tasks, callbacks=annealing())
+
+    with pytest.raises(ValueError, match=r"soft\.label_smoothing"):
+        built.trainer.fit(built.module, datamodule=built.data)
 
 
-def test_the_number_moves_from_start_to_end_over_the_run() -> None:
-    criterion = CrossEntropyCriterion(label_smoothing=0.5)  # neither the start nor the end: the run has to write
+def test_naming_the_term_resolves_it(declaration: Mapping[str, Any]) -> None:
+    tasks = {
+        "species": {
+            **declaration["tasks"]["species"],
+            "loss": [
+                {"loss": "cross_entropy", "log_name": "soft", "weight": 0.5},
+                {"loss": "cross_entropy", "log_name": "hard", "weight": 0.5},
+            ],
+        }
+    }
 
-    fit(AnnealCriterion(task="label", parameter="label_smoothing", start=0.2, end=0.0), criterion)
+    annealed = loss_of(declaration, tasks=tasks, epochs=2, callbacks=annealing(parameter="soft.label_smoothing"))
 
-    assert smoothed_by(criterion, 0.0)
-
-
-def test_start_overrides_the_constructed_value_at_epoch_zero() -> None:
-    assert scheduled_value(0, 4, 0.2, 0.0, SCHEDULES["linear"]) == pytest.approx(0.2)
-
-
-def test_the_end_holds_once_the_window_is_over() -> None:
-    """``over: 0.5`` finishes the ramp halfway through and stays there."""
-    assert scheduled_value(9, 5, 0.0, 2.0, SCHEDULES["cosine"]) == pytest.approx(2.0)
-
-
-def test_a_part_prefix_picks_one_criterion_of_a_composite() -> None:
-    ce = CrossEntropyCriterion(label_smoothing=0.0)
-    composite = WeightedSumCriterion([(ce, 1.0)])
-
-    fit(AnnealCriterion(task="label", parameter="ce.label_smoothing", start=0.3, end=0.3), composite)
-
-    assert smoothed_by(ce, 0.3)
+    soft, hard = annealed.parts
+    assert soft.module.label_smoothing == pytest.approx(0.2)
+    assert hard.module.label_smoothing == pytest.approx(0.0), "the term nobody named is left alone"
 
 
-def test_a_distilled_run_still_reaches_the_criterion_of_its_task() -> None:
-    """``distillation:`` nests the student, and a schedule has to follow it there.
+def test_a_number_the_optimizer_owns_is_refused(declaration: Mapping[str, Any]) -> None:
+    """Writing over a parameter fights the optimizer: the ramp would undo every step it takes."""
+    tasks = {
+        "species": {
+            **declaration["tasks"]["species"],
+            "loss": {"_target_": "tests.unit.callbacks.test_anneal.Learned"},
+        }
+    }
+    built = prepared(declaration, tasks=tasks, callbacks=annealing(parameter="margin"))
 
-    Both sections are supported and documented, and neither says the other is excluded.
-    But the callback read ``model.criteria``, which only the composite family has, so a
-    run declaring both died at ``on_fit_start`` — before a single batch, with a message
-    about a model that "exposes none" rather than about the two features not composing.
-
-    ``without_teachers`` already answers for exactly this nesting, so the knowledge
-    existed in the codebase; this reader simply did not have it.
-    """
-    criterion = CrossEntropyCriterion(label_smoothing=0.9)
-
-    fit(
-        AnnealCriterion(task="label", parameter="label_smoothing", start=0.2, end=0.0),
-        criterion,
-        distilled=True,
-    )
-
-    assert smoothed_by(criterion, 0.0)
+    with pytest.raises(ValueError, match="Parameter"):
+        built.trainer.fit(built.module, datamodule=built.data)
 
 
-def test_an_ambiguous_name_lists_the_parts_that_carry_it() -> None:
-    class OtherSmoothed(CrossEntropyCriterion):
-        part_name = "other"
+def test_a_number_that_is_nowhere_names_what_is_there(declaration: Mapping[str, Any]) -> None:
+    built = prepared(declaration, callbacks=annealing(parameter="temperature"))
 
-    composite = WeightedSumCriterion(
-        [(CrossEntropyCriterion(label_smoothing=0.1), 1.0), (OtherSmoothed(label_smoothing=0.2), 1.0)]
-    )
-
-    with pytest.raises(ValueError, match="ce.label_smoothing"):
-        fit(AnnealCriterion(task="label", parameter="label_smoothing", start=0.0, end=0.0), composite)
+    with pytest.raises(ValueError, match="label_smoothing"):
+        built.trainer.fit(built.module, datamodule=built.data)
 
 
-def test_a_learnable_parameter_is_refused() -> None:
-    """Writing over an nn.Parameter every epoch silently fights the optimizer."""
-
-    class Learnable(Criterion):
-        def __init__(self) -> None:
-            super().__init__()
-            self.scale = nn.Parameter(torch.ones(()))
-
-        def forward(self, logits: torch.Tensor, target: torch.Tensor) -> Loss:
-            return Loss.part("learnable", self.scale * logits.sum())
-
-    with pytest.raises(ValueError, match="optimizer"):
-        fit(AnnealCriterion(task="label", parameter="scale", start=0.0, end=1.0), Learnable())
-
-
-def test_a_missing_attribute_lists_the_numeric_ones() -> None:
-    """The message must let a user discover what is schedulable without reading torch sources."""
-    with pytest.raises(ValueError, match="ignore_index"):
-        fit(AnnealCriterion(task="label", parameter="gamma", start=0.0, end=1.0), CrossEntropyCriterion())
-
-
-def test_an_unknown_task_lists_the_configured_ones() -> None:
-    """The refusal now comes from the model, which is the thing that knows its tasks.
-
-    ``LookupError`` rather than ``ValueError``: an unknown key naming the known ones is
-    what ``Registry.get``, ``Features[...]`` and ``DataModule.dataset`` already raise.
-    """
-    with pytest.raises(LookupError, match="label"):
-        fit(AnnealCriterion(task="mask", parameter="gamma", start=0.0, end=1.0), CrossEntropyCriterion())
-
-
-def test_a_family_that_composes_no_criterion_is_told_so_by_name() -> None:
-    """A model that arrives whole owns its loss internally, so there is no per-task brick to move.
-
-    The port's default answer is ``None``, and the schedule turns that into a sentence
-    naming the family — rather than the ``AttributeError`` a tree walk would have raised.
-    """
-
-    class VendorRun(L.LightningModule):
-        def __init__(self) -> None:
-            super().__init__()
-            self.model = _WholeModel()
-
-        def training_step(self, batch: Any, index: int) -> torch.Tensor:
-            # nn.Module.__call__ erases the return type to Any; pin it back.
-            return cast("torch.Tensor", self.model(batch[0])).sum()
-
-        def configure_optimizers(self) -> torch.optim.Optimizer:
-            return torch.optim.SGD(self.parameters(), lr=0.1)
-
-    data = torch.utils.data.DataLoader(
-        torch.utils.data.TensorDataset(torch.randn(2, 4, 1, 1), torch.tensor([0, 1])), batch_size=2
-    )
-    callback = AnnealCriterion(task="label", parameter="gamma", start=0.0, end=1.0)
-
-    with pytest.raises(ValueError, match="composes none"):
-        quiet_trainer(callbacks=[callback]).fit(VendorRun(), data)
-
-
-@pytest.mark.parametrize("over", [0.0, 1.5])
-def test_a_window_outside_the_run_is_refused(over: float) -> None:
-    with pytest.raises(ValueError, match="over"):
-        AnnealCriterion(task="label", parameter="gamma", start=0.0, end=1.0, over=over)
-
-
-def test_an_unknown_easing_lists_the_known_ones() -> None:
+def test_a_ramp_shape_it_does_not_know_is_refused_where_it_was_declared(declaration: Mapping[str, Any]) -> None:
     with pytest.raises(ValueError, match="cosine"):
-        AnnealCriterion(task="label", parameter="gamma", start=0.0, end=1.0, schedule="quadratic")
-
-
-def test_it_is_reachable_from_config_by_name() -> None:
-    built = callback_registry.create("anneal", task="label", parameter="gamma", start=0.0, end=2.0)
-
-    assert isinstance(built, AnnealCriterion)
-
-
-def test_the_schedule_announces_itself_the_way_every_other_boundary_does(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The ramp is a pure function of the epoch and leaves no trace of its own.
-
-    A run whose loss ends up configured differently from how it started would
-    otherwise say nothing about why — and this is the one callback with a schedule
-    that printed nothing at all. The moment is given in both currencies, as every
-    other boundary in `callbacks/` gives it.
-    """
-    criterion = CrossEntropyCriterion(label_smoothing=0.9)
-    callback = AnnealCriterion(task="label", parameter="label_smoothing", start=0.2, end=0.0, over=0.5)
-
-    with caplog.at_level(logging.INFO):
-        fit(callback, criterion, epochs=4)
-
-    (said,) = [record.getMessage() for record in caplog.records if "Annealing" in record.getMessage()]
-    assert "label_smoothing of task 'label' from 0.2 to 0.0" in said
-    assert "reaching it at epoch 1 (step 1)" in said  # window of 2 epochs, one step each
+        prepared(declaration, callbacks=annealing(schedule="exponential"))

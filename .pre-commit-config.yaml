@@ -1,4 +1,5 @@
 fail_fast: true
+exclude: ^\.claude/
 
 default_install_hook_types:
 -   pre-commit
@@ -23,23 +24,12 @@ repos:
         args: ["--maxkb=1024"]
 
 -   repo: https://github.com/crate-ci/typos
-    rev: v1.50.1
+    rev: v1.50.3
     hooks:
     -   id: typos
 
--   repo: https://github.com/pycqa/isort
-    rev: 9.0.1
-    hooks:
-    -   id: isort
-        name: isort (python)
-
--   repo: https://github.com/psf/black
-    rev: 26.5.1
-    hooks:
-    -   id: black
-
 -   repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.6
+    rev: v0.16.10
     hooks:
     -   id: ruff-check
         args: [--fix]

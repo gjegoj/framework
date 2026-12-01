@@ -1,47 +1,38 @@
-"""timm backbone adapter: any timm model as a pooled-feature encoder."""
+"""timm as a backbone: any of its models as a pooled-feature encoder, with its own classifier on offer."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast, override
+from collections.abc import Mapping
+from typing import Any, cast
 
 import timm
-from torch import nn
+from torch import Tensor, nn
 
-from src.core.entities import Features
-from src.core.ports import Backbone
-from src.core.taxonomy import Modality, Stream
-from src.models.backbones.checkpoints import (
-    classifier_prefixes,
-    load_checkpoint_weights,
-    transplanted_classifier,
-)
+from src.core import Axis, Modality, Stream, TensorShape, TensorTree, require_tensor
+from src.models.base import Backbone, required_input
 from src.models.registry import backbone_registry
+from src.models.weights import start_from
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from pathlib import Path
+INSIDE = "model."
+"""Where this adapter keeps timm's own graph, which is the one namespace a weight file writes.
 
-    from torch import Tensor
+Measured on timm 1.0: a resnet18 file and this backbone share none of their 120 names, and all 120
+once this prefix is accounted for. A declaration naming a file says nothing about it.
+"""
 
 
 @backbone_registry.register("timm")
 class TimmBackbone(Backbone):
-    """Wraps any timm model as a backbone with one pooled feature stream.
+    """Built with ``num_classes=0``, so the model ends at its pooling and publishes one ``[B, C]`` stream.
 
-    Created with ``num_classes=0``, so the forward returns the pooled ``[B, num_features]``
-    vector under ``Stream.FEATURES``.
-
-    Parameters:
-        model_name (str): timm model id, e.g. ``"resnet18"``.
-        pretrained (bool): Load pretrained weights; moot when ``checkpoint_path`` is given.
-        input_name (str): Which batch input to encode.
-        checkpoint_path (str | Path | None): A full timm model's checkpoint; the backbone
-            tensors load, the classifier is stashed for ``native_head``.
-        use_ema (bool): Prefer the checkpoint's EMA branch when present.
-        strict (bool): Refuse a checkpoint that does not match exactly; ``False`` allows
-            partial loads, reported and refused entirely when nothing matched.
-        weights_only (bool): ``torch.load`` safety knob, forwarded.
-        **kwargs: Forwarded verbatim to ``timm.create_model`` (``in_chans``, ``drop_rate``, ...).
+    Args:
+        model_name: timm's id, e.g. ``"resnet18"``.
+        pretrained: Load the pretrained weights timm hosts.
+        input_name: Which of the batch's inputs to encode.
+        checkpoint_path: Weights of this architecture from elsewhere — another run, a pretraining
+            script, a hub file — put in after timm has built the graph. The classifier such a file
+            carries is held back rather than loaded, because this graph is built without one.
+        **options: Forwarded to ``timm.create_model`` (``in_chans``, ``drop_rate``, ...).
     """
 
     def __init__(
@@ -49,57 +40,59 @@ class TimmBackbone(Backbone):
         model_name: str,
         pretrained: bool = True,
         input_name: str = Modality.IMAGE,
-        checkpoint_path: str | Path | None = None,
-        use_ema: bool = True,
-        strict: bool = True,
-        weights_only: bool = True,
-        **kwargs: Any,
+        *,
+        checkpoint_path: str | None = None,
+        **options: Any,
     ) -> None:
         super().__init__()
-        self.model = timm.create_model(
-            model_name, pretrained=pretrained and checkpoint_path is None, num_classes=0, **kwargs
-        )
-        self._feature_dim = cast(int, self.model.num_features)
-        self._input_name = input_name
-        self._carried_classifier: dict[str, Tensor] | None = None
+        # Named in the signature rather than left to `**options`: timm's own `create_model` takes a
+        # `checkpoint_path` too, and measured, it refuses a trained file against `num_classes=0` with
+        # torch's bare word about `fc.weight` — naming neither the declaration nor the way out.
+        self.model = timm.create_model(model_name, pretrained=pretrained, num_classes=0, **options)
+        self.input_name = input_name
+        # `num_features` is where the graph ends, `head_hidden_size` where its head ends, and a model
+        # built headless returns the second. Measured over 32 families on timm 1.0.28, ten make those
+        # two different numbers — every mobilenet, ghostnet, lcnet, repghostnet, hardcorenas and vgg,
+        # vgg11 ending at 4096 against a stated 512 — and a head sized by the first was handed the
+        # second, dying on its first matmul. `metaformer` alone of timm's 90 families publishes no
+        # head width, and ends where its graph does: there the fallback is that number under its
+        # older name.
+        self.width = int(cast(int, getattr(self.model, "head_hidden_size", self.model.num_features)))
         if checkpoint_path is not None:
-            self._carried_classifier = load_checkpoint_weights(
-                self.model,
-                model_name,
-                checkpoint_path,
-                use_ema=use_ema,
-                strict=strict,
-                weights_only=weights_only,
-                stash_prefixes=classifier_prefixes(self.model),
-            )
-
-    def forward(self, inputs: dict[str, Tensor]) -> Features:
-        return Features(streams={Stream.FEATURES: self.model(inputs[self._input_name])})
+            self.carried_head = start_from(self, checkpoint_path, inside=INSIDE, aside=_classifier_prefixes(self.model))
 
     @property
-    @override
-    def architecture(self) -> str:
-        """timm's own name for what it built: measured, it drops a weights tag (`resnet18.a1_in1k`).
+    def feature_shapes(self) -> Mapping[str, TensorShape]:
+        return {Stream.POOLED: TensorShape(axes=(Axis.CHANNELS,), sizes=(self.width,))}
 
-        Falls back to the port's default rather than raising: this names a run in a
-        tracker, and a model whose config is shaped unusually should not stop one.
-        """
-        declared = cast("dict[str, Any]", getattr(self.model, "default_cfg", {}))
-        return str(declared.get("architecture") or type(self).__name__)
+    def forward(self, inputs: Mapping[str, TensorTree]) -> Mapping[str, Tensor]:
+        image = required_input(inputs, self.input_name, type(self).__name__)
+        pooled = cast(Tensor, self.model(require_tensor(image, name=self.input_name)))
+        if pooled.ndim != 2:
+            raise ValueError(
+                f"{self.input_name!r} encoded to {pooled.ndim} axes; this adapter publishes a pooled [batch, "
+                "channels] stream. A model whose features stay spatial belongs behind an encoder-decoder adapter."
+            )
+        return {Stream.POOLED: pooled}
 
-    def feature_dims(self) -> Mapping[str, int]:
-        return {Stream.FEATURES: self._feature_dim}
-
-    @override
-    def native_head(
-        self, streams: tuple[str, ...], in_features: int | tuple[int, ...], out_features: int
-    ) -> nn.Module | None:
-        if streams != (Stream.FEATURES,):
+    def native_head(self, stream: str, out_features: int) -> nn.Module | None:
+        """timm's own classifier for this family, at the number of classes the task needs."""
+        if stream != Stream.POOLED:
             return None
-        assert isinstance(in_features, int)  # one stream matched, so one width
-        if self._carried_classifier is not None:
-            return transplanted_classifier(self._carried_classifier, in_features, out_features)
         from timm.layers import create_classifier
 
-        _, classifier = create_classifier(in_features, out_features)
-        return cast("nn.Module", classifier)
+        _, classifier = create_classifier(self.width, out_features)
+        return cast(nn.Module, classifier)
+
+
+def _classifier_prefixes(model: nn.Module) -> tuple[str, ...]:
+    """The keys this architecture calls its classifier, asked of the architecture rather than listed here.
+
+    Every timm model publishes the attribute its own classifier sits at, and it survives being built
+    headless (measured: ``num_classes=0`` keeps ``pretrained_cfg['classifier'] == 'fc'`` on a resnet).
+    A table of families here would be a second statement of something timm already says, and it would
+    fall behind the first the week timm adds a family.
+    """
+    named = cast("dict[str, Any]", getattr(model, "pretrained_cfg", {})).get("classifier", "fc")
+    names = named if isinstance(named, tuple | list) else (named,)
+    return tuple(f"{name}." for name in names)

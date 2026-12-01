@@ -7,15 +7,16 @@
 defaults:
   - examples/pet
   - override /model: resnet18
+  - override /tracker: clearml
+  - override /callbacks: samples
 
 tasks:
   label:
     kind: classification
-    target: species
-    # Optional: omitted, the encoder learns the vocabulary from the train split.
-    # Declared, it becomes the source of truth — the data is validated against it at
-    # fit, the index space survives resampling, and these names label the per-class
-    # metrics, the confusion matrix and the samples grid.
+    target_column: species
+    # Declared, never inferred: the data is validated against this vocabulary at fit,
+    # the index space survives resampling, and these names label the per-class metrics,
+    # the confusion matrix and the samples grid.
     classes: {0: cat, 1: dog}
     # The preset already brings f1, precision, recall and a confusion matrix. Naming
     # `metrics` replaces that set whole rather than adding to it.

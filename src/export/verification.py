@@ -1,140 +1,137 @@
-"""Proving a written artifact is still the model it came from."""
+"""An artifact is proven by running it beside the model it was written from."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from math import ceil
+from pathlib import Path
 
 import torch
-from rich.table import Table
+from torch import Tensor
 
-from src.console import console
-from src.export.deployable import as_outputs
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from pathlib import Path
-
-    from torch import Tensor
-
-    from src.export.deployable import DeployableModel
-    from src.export.exporters import Exporter
-
-_RELATIVE_FLOOR = 1e-8
-"""Keeps the relative error finite where the reference value is zero."""
+from src.export.base import BATCH_AXIS, Exporter
+from src.export.deployable import DeployableModel, as_outputs
 
 
 @dataclass(frozen=True, slots=True)
 class Parity:
-    """How far a written artifact drifted from the model it was written from.
+    """How far a written artifact stands from the model, and the batch sizes it was asked at.
 
-    ``per_output`` holds ``(absolute, relative)`` per output name — the worst
-    seen across every example the artifact was run on. The two maxima are
-    derived rather than stored, so a report cannot disagree with its own rows.
+    ``allowance_used`` is the share of the allowance the worst value consumed, so one quantity answers
+    both of a reader's questions — how close, and close enough — and a report cannot show one number while judging
+    by another. The reference implementation showed ``|d| / (|ref| + 1e-8)`` and judged by
+    ``|d| <= atol + rtol*|ref|``, which let a line read 3e+04 under a passing verdict.
+
+    ``difference`` is that same disagreement in the values' own units, because that is what a person
+    reads. It is the gap *at that element* rather than the largest gap anywhere, and the two are not the
+    same wherever the allowance varies with the value: a relative tolerance is wide where the value is
+    large, so the biggest gap can be well inside its allowance while a tiny one elsewhere is far outside.
+    Reported as two separate maxima, the refusal reads "disagrees by X, which is Y times what is
+    allowed" about no element that exists.
     """
 
-    per_output: dict[str, tuple[float, float]]
-    within_tolerance: bool
+    allowance_used: float
+    difference: float
+    batches: tuple[int, ...]
 
     @property
-    def max_abs(self) -> float:
-        return max((absolute for absolute, _ in self.per_output.values()), default=0.0)
-
-    @property
-    def max_rel(self) -> float:
-        return max((relative for _, relative in self.per_output.values()), default=0.0)
+    def within_tolerance(self) -> bool:
+        return self.allowance_used <= 1.0
 
 
-@dataclass(frozen=True, slots=True)
-class ExportedArtifact:
-    """One written file and the proof it still is the model.
+def verify(exporter: Exporter, path: Path, graph: DeployableModel, example: tuple[Tensor, ...]) -> Parity:
+    """Run the artifact beside the model on every batch size this format has to serve.
 
-    No format field: the file name already says which format wrote it.
-    """
+    The oracle is the model itself under ``no_grad``: what an artifact has to be is not some idea of
+    correctness but this run's own answers, to the tolerance its format declares.
 
-    path: Path
-    parity: Parity
+    The sizes come from the format rather than from constants here — an engine built for a batch profile
+    answers inside it and nowhere else — and there is always more than one, because a settled batch axis
+    answers the size it was written from perfectly and fails at the single row a deployment sends.
 
-
-def verify(
-    exporter: Exporter,
-    path: Path,
-    model: DeployableModel,
-    examples: Sequence[tuple[Tensor, ...]],
-    *,
-    atol: float,
-    rtol: float,
-) -> Parity:
-    """Run the written artifact beside the model and report how far apart they are.
-
-    Every example carries its own eager reference — outputs of different batch
-    sizes have nothing to compare against each other — which is what lets a
-    second example measure whether the graph baked the shape it was traced at.
-
-    Parameters:
-        exporter (Exporter): The backend that wrote ``path``; it also reads it back.
-        path (Path): The written artifact.
-        model (DeployableModel): The graph the artifact was written from.
-        examples (Sequence[tuple[Tensor, ...]]): Inputs to run through both.
-        atol (float): Absolute tolerance of the verdict.
-        rtol (float): Relative tolerance of the verdict.
+    Raises:
+        RuntimeError: If the artifact answers with another shape, another number of outputs, values
+            that are not numbers, or values outside the allowance — naming the file and how far out it
+            was.
     """
     runnable = exporter.load(path)
-    per_output: dict[str, tuple[float, float]] = {}
-    within = True
-    for example in examples:
+    batches = exporter.answers_at(written_at=int(example[0].shape[BATCH_AXIS]))
+    used = difference = 0.0
+    for batch in batches:
+        given = _at_batch(example, batch)
         with torch.no_grad():
-            reference = as_outputs(model(*example))
-        written = runnable(example)
-        if len(written) != len(reference):
-            raise ValueError(
-                f"{path.name} returns {len(written)} output(s) where the model returns "
-                f"{len(reference)} ({', '.join(model.output_names)})."
+            expected = as_outputs(graph(*given))
+        written = runnable(given)
+        _refuse_an_answer_of_another_shape(path, graph.output_names, written, expected)
+        _refuse_an_answer_that_is_not_a_number(path, graph.output_names, written, expected)
+        for one, other in zip(written, expected, strict=True):
+            gap = (one - other).abs().flatten()
+            allowance = exporter.atol + exporter.rtol * other.abs().flatten()
+            # Where there is nothing to allow, no allowance was used — said here rather than left to
+            # 0/0, whose NaN would then be picked as the worst value and compare false against it.
+            share = torch.where(gap > 0, gap / allowance, torch.zeros_like(gap))
+            worst = int(share.argmax())
+            if float(share[worst]) > used:
+                used, difference = float(share[worst]), float(gap[worst])
+    parity = Parity(allowance_used=used, difference=difference, batches=batches)
+    if not parity.within_tolerance:
+        raise RuntimeError(
+            f"{path.name} is not the model it was written from: at its worst it disagrees by "
+            f"{parity.difference:.3e}, which is {parity.allowance_used:.1f} times what this format allows. The "
+            "artifact is written; it is the run that cannot claim it serves this model."
+        )
+    return parity
+
+
+def _refuse_an_answer_that_is_not_a_number(
+    path: Path, names: tuple[str, ...], written: tuple[Tensor, ...], expected: tuple[Tensor, ...]
+) -> None:
+    """A value that is not a number is below every bound, because it is below nothing.
+
+    Every comparison that would catch it is therefore false: the share it used stays at its starting
+    0.0 and the artifact is reported as standing exactly on the model. It also takes its whole output
+    down with it — being the largest share, it is the element the reading is taken from, so a real
+    disagreement beside it is recorded as none. Both sides are read, because a model that went unstable
+    answers this way too and an artifact faithfully copying it would otherwise agree with it perfectly.
+    """
+    for name, one, other in zip(names, written, expected, strict=True):
+        for source, values in ((path.name, one), ("the model it was written from", other)):
+            unusable = int((~torch.isfinite(values)).sum())
+            if unusable:
+                raise RuntimeError(
+                    f"{source} answers {name!r} with {unusable} of {values.numel()} values that are not "
+                    "a number, so there is nothing to compare by. A comparison against one is false "
+                    "however it is written, which would report this artifact as exactly the model."
+                )
+
+
+def _refuse_an_answer_of_another_shape(
+    path: Path, names: tuple[str, ...], written: tuple[Tensor, ...], expected: tuple[Tensor, ...]
+) -> None:
+    """A disagreement about shape is not a small disagreement, and subtraction would make it look like one.
+
+    ``[batch, 1]`` against ``[batch, 2]`` broadcasts into a difference of ordinary size and a verdict
+    that the artifact is the model — which is exactly the reading a settled batch axis produces.
+    """
+    if len(written) != len(expected):
+        raise RuntimeError(
+            f"The model answers with {len(expected)} outputs ({', '.join(names)}) and {path.name} with "
+            f"{len(written)}, so there is nothing to compare them by."
+        )
+    for name, one, other in zip(names, written, expected, strict=True):
+        if one.shape != other.shape:
+            raise RuntimeError(
+                f"{path.name} answers {name!r} with shape {tuple(one.shape)} where the model answers "
+                f"{tuple(other.shape)}. These do not compare: subtracting them would broadcast into a "
+                "difference of ordinary size and a verdict that the artifact is the model."
             )
-        for name, expected, actual in zip(model.output_names, reference, written, strict=True):
-            absolute, relative, agrees = _error(expected, actual, atol=atol, rtol=rtol)
-            worst_absolute, worst_relative = per_output.get(name, (0.0, 0.0))
-            per_output[name] = (max(worst_absolute, absolute), max(worst_relative, relative))
-            within = within and agrees
-    return Parity(per_output=per_output, within_tolerance=within)
 
 
-def _error(expected: Tensor, actual: Tensor, *, atol: float, rtol: float) -> tuple[float, float, bool]:
-    """One output's absolute and relative drift, and whether it is tolerated.
+def _at_batch(example: tuple[Tensor, ...], batch: int) -> tuple[Tensor, ...]:
+    """The same example at another batch size, by repeating its rows.
 
-    A shape mismatch is infinite drift rather than a comparison: broadcasting two
-    differently shaped outputs would invent a number for a graph that is simply
-    wrong.
+    Repeating rather than drawing fresh values, because drawing would have to know what each input holds
+    and repeating knows nothing; either way what is compared is the artifact against the model on the
+    very same tensors.
     """
-    if expected.shape != actual.shape:
-        return float("inf"), float("inf"), False
-    reference = expected.detach().cpu().float()
-    written = actual.detach().cpu().float()
-    difference = (reference - written).abs()
-    if not difference.numel():
-        return 0.0, 0.0, True
-    relative = difference / (reference.abs() + _RELATIVE_FLOOR)
-    # The allclose form: the absolute term dominates near zero, where a pure
-    # relative error explodes on a difference nobody would call a drift.
-    agrees = bool((difference <= atol + rtol * reference.abs()).all())
-    return float(difference.max()), float(relative.max()), agrees
-
-
-def render_report(artifacts: Sequence[ExportedArtifact]) -> None:
-    """Draw what verification found: one row per output, one verdict per artifact.
-
-    Separate from ``verify`` on purpose: a verdict that exists only as printed text
-    cannot be asserted, and a report that can only be printed cannot be sent anywhere
-    else.
-    """
-    table = Table(title="Export verification")
-    table.add_column("Artifact")
-    table.add_column("Output")
-    table.add_column("Absolute")
-    table.add_column("Relative")
-    for artifact in artifacts:
-        for name, (absolute, relative) in artifact.parity.per_output.items():
-            table.add_row(artifact.path.name, name, f"{absolute:.2e}", f"{relative:.2e}")
-        verdict = "[green]within tolerance[/]" if artifact.parity.within_tolerance else "[red]EXCEEDS tolerance[/]"
-        table.add_row(artifact.path.name, "verdict", verdict, "")
-    console().print(table)
+    return tuple(one.repeat(ceil(batch / one.shape[BATCH_AXIS]), *(1,) * (one.ndim - 1))[:batch] for one in example)

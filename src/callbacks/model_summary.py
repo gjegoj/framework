@@ -1,4 +1,4 @@
-"""The model summary's Name column as a module tree."""
+"""The model summary's Name column as a module tree, so the hierarchy reads at a glance."""
 
 from __future__ import annotations
 
@@ -7,68 +7,54 @@ from typing import Any, override
 
 from lightning.pytorch.callbacks import RichModelSummary
 
+from src.callbacks.registry import callback_registry
+from src.console import HEADER_STYLE
 
-def tree_names(names: list[str]) -> list[str]:
-    """Ordered dotted module paths as tree-connector-prefixed leaf labels.
+BRANCH, LAST, THROUGH, PAST = "├─ ", "└─ ", "│  ", "   "
+"""The four pieces a tree is drawn from: a child, the last child, a line passing under one, and none."""
 
-    ``["model", "model.backbone", "model.backbone.encoder", "model.heads"]``
-    becomes ``["model", "├─ backbone", "│  └─ encoder", "└─ heads"]``, input
-    order preserved. A pure function, so the tree logic tests without
-    Lightning.
+
+def tree_names(paths: list[str]) -> list[str]:
+    """Ordered dotted module paths as tree-connected leaf names, in the order they arrived.
+
+    ``["model", "model.backbone", "model.backbone.encoder", "model.heads"]`` becomes
+    ``["model", "├─ backbone", "│  └─ encoder", "└─ heads"]``. The order is kept because every other
+    column of the summary is a list parallel to this one: a row moved here takes another's numbers.
+
+    A pure function, so the tree is testable without a model to summarise.
     """
     children: dict[str | None, list[str]] = defaultdict(list)
-    for name in names:
-        parent = name.rsplit(".", 1)[0] if "." in name else None
-        children[parent].append(name)
+    for path in paths:
+        children[path.rsplit(".", 1)[0] if "." in path else None].append(path)
 
-    label: dict[str, str] = {}
+    drawn: dict[str, str] = {}
 
-    def render(parent: str | None, prefix: str) -> None:
+    def descend(parent: str | None, prefix: str) -> None:
         siblings = children.get(parent, [])
-        for index, name in enumerate(siblings):
-            is_last = index == len(siblings) - 1
-            leaf = name.rsplit(".", 1)[-1]
-            if parent is None:
-                label[name] = leaf
-                render(name, "")
-            else:
-                label[name] = f"{prefix}{'└─ ' if is_last else '├─ '}{leaf}"
-                render(name, prefix + ("   " if is_last else "│  "))
+        for index, path in enumerate(siblings):
+            last, leaf = index == len(siblings) - 1, path.rsplit(".", 1)[-1]
+            drawn[path] = leaf if parent is None else f"{prefix}{LAST if last else BRANCH}{leaf}"
+            descend(path, prefix if parent is None else prefix + (PAST if last else THROUGH))
 
-    render(None, "")
-    return [label[name] for name in names]
+    descend(None, "")
+    return [drawn[path] for path in paths]
 
 
+@callback_registry.register("model_summary")
 class TreeModelSummary(RichModelSummary):
-    """``RichModelSummary`` with the ``Name`` column rendered as a module tree.
+    """Lightning's rich summary with its Name column drawn as the tree those names describe.
 
-    Lightning prints flat dotted paths; a tree of leaf names (``├─ backbone``) reads the
-    hierarchy at a glance — including the freeze-path modules (``heads.<task>.base``)
-    exactly as a config names them.
-
-    Only the Name column changes. The transformed rows delegate to Lightning's own
-    renderer, so columns, footer, totals and rank-zero gating stay upstream's, and an
-    upstream layout change arrives for free.
+    Lightning prints flat dotted paths; the same rows as a tree say where a module sits without being
+    read character by character — and the paths a config freezes or loads by (``model.heads.<task>``)
+    are the very ones shown. Only that column is touched: everything else is passed on as it came, so
+    a column Lightning adds later needs no edit here.
     """
 
     @staticmethod
     @override
-    def summarize(
-        summary_data: list[tuple[str, list[str]]],
-        total_parameters: int,
-        trainable_parameters: int,
-        model_size: float,
-        total_training_modes: dict[str, int],
-        total_flops: int,
-        **summarize_kwargs: Any,
-    ) -> None:
+    def summarize(summary_data: list[tuple[str, list[str]]], *rest: Any, **options: Any) -> None:
         treed = [(header, tree_names(values) if header == "Name" else values) for header, values in summary_data]
-        RichModelSummary.summarize(
-            treed,
-            total_parameters,
-            trainable_parameters,
-            model_size,
-            total_training_modes,
-            total_flops,
-            **summarize_kwargs,
-        )
+        # The same header the tables under this one wear. Set rather than left to the library's own
+        # default, which is this value today: that is what makes the three one statement instead of two.
+        options.setdefault("header_style", HEADER_STYLE)
+        RichModelSummary.summarize(treed, *rest, **options)

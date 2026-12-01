@@ -1,495 +1,511 @@
-"""The composition root: a validated experiment declaration becomes a running experiment.
+"""The composition root: a validated declaration becomes a run that can be started.
 
-Only wiring lives here — the one place that reads a whole ``ExperimentConfig`` and hands
-each package the section it builds from (``docs/adr/0001-one-composition-root.md``). How a
-thing is *made* — a dataset read, a criterion composed, a metric set sized, an optimizer's
-parameter groups, weights put into a model, an artifact written and verified — belongs to that
-package. What stays here is the wiring: the order things are made in, the facts that travel
-between them, and the declarations only a whole config can answer — which checkpoint prefix to
-strip, what shape an export example takes.
+Only wiring lives here — the one place that reads a whole ``ExperimentConfig`` and hands each package
+the section it builds from. How a thing is *made* belongs to that package; what stays here is the order
+things are made in, the facts that travel between them, and the handful of rules that no single section
+can check because they are about two of them at once.
+
+It reads top to bottom, and the order is itself a contract: the data is prepared before the model
+exists, because that is what lets a head be sized by what the data settled rather than by what a file
+repeats.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from functools import partial
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import lightning as L
-import torch
+import numpy as np
 from lightning import seed_everything
+from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 
-from src.callbacks.registry import callback_registry
-from src.config.components import MetricConfig
-from src.config.instantiate import instantiate, refuse_a_declared_fact, resolve_params, resolve_target
-from src.core.entities import TaskFacts
-from src.core.ports import Backbone, Model
-from src.core.taxonomy import Geometry
-from src.data.build import build_pipeline, input_geometries
-from src.export import DeployableModel
+from src.callbacks import EmaWeights, Freeze
+from src.callbacks.build import build_callbacks
+from src.config import ExperimentConfig, HeadConfig, TaskConfig
+from src.core import Axis, Geometry, Sample, Stage, TensorShape, naming, require_tensor
+from src.data.build import build_data_module, build_preprocessor
+from src.experiment import Experiment
+from src.export import WRITTEN_FROM, example_inputs
 from src.export.build import build_exporters
-from src.export.ship import ExampleRejected, ship
-from src.loggers import logger_registry
-from src.loggers.ports import TagsRuns
-from src.losses.build import build_criterion
-from src.metrics.build import build_metric_sets
-from src.models import CompositeModel, DistilledModel, load_weights, merge_adapters, without_teachers
-from src.models.registry import adapter_registry, backbone_registry, head_registry
-from src.tasks import Overrides, Task
-from src.tasks.entities import NATIVE_HEAD
-from src.tasks.registry import task_kind_registry
-from src.training import TrainingData, TrainingModule
-from src.training.build import build_optimizer_factory, build_scheduler_factory
-from src.training.registry import profiler_registry
+from src.losses.build import build_loss, refuse_an_objective_the_head_does_not_answer
+from src.metrics.build import build_metrics
+from src.models.build import build_adapter, build_model
+from src.tasks.build import build_task_kinds, build_tasks, default_target_encoder, head_for
+from src.tracking import MetricKey
+from src.tracking.build import build_tracker
+from src.training import LOSS, TrainingData, TrainingModule
+from src.training.build import (
+    build_learner,
+    build_optimizer_factory,
+    build_profiler,
+    build_scheduler_factory,
+    build_teacher,
+    refuse_a_learner_and_its_child_positions_that_disagree,
+    teacher_heads,
+)
+from src.transforms.build import build_transforms
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
     from lightning.pytorch.callbacks import Callback
-    from torch import Tensor, nn
+    from lightning.pytorch.loggers import Logger
 
-    from src.config import ExperimentConfig
-    from src.config.distillation import TeacherConfig
-    from src.config.tasks import HeadConfig, TaskConfig
-    from src.core.entities import DatasetFacts
-    from src.core.taxonomy import Stage
-    from src.data.datamodules.base import DataModule
-    from src.export import ExportedArtifact, Exporter
-    from src.metrics.ports import MetricSet
-    from src.models import TaskComponents
-    from src.models.adapters import Adapters
-    from src.tasks import TaskKind
-    from src.tasks.entities import NativeHead
+    from src.core import DatasetInfo, Normalization
+    from src.data import DataModule
+    from src.export import Exporter
+    from src.losses import Loss
+    from src.metrics import MetricCollection
+    from src.models import Model
+    from src.tasks import Task
+    from src.transforms import SampleTransform
 
 log = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True, slots=True)
-class Experiment:
-    """Everything a run needs, built and ready."""
-
-    module: TrainingModule
-    data: TrainingData
-    trainer: L.Trainer
-    exporters: list[Exporter]
-
-
 def build(config: ExperimentConfig) -> Experiment:
-    """Build an experiment from config, in the one order the contract allows.
+    """Assemble a run from its declaration, in the one order the contracts allow.
 
-    ``DataModule.setup`` runs before the model is built: that ordering is what lets output
-    sizes come from data instead of config, and it holds for a composed model and for one
-    that arrives whole alike, which is why it stays visible here.
+    What needs no facts is built first, so a declaration that cannot hold is answered before the data is
+    read; everything after that is ordered by what it needs, the data ahead of the model because a head
+    is sized by what the data settled.
     """
     seed_everything(config.seed, workers=True)
-    kinds = build_kinds(config)
-    data_module = build_data_module(config, kinds)
-    facts = data_module.setup()
-    model, tasks = build_model(config, facts, kinds)
-    _refuse_what_cannot_train_yet(model, tasks)
-    module = TrainingModule(
+    kinds = build_task_kinds(config.tasks)
+    # Before the data, though it is used last: what a run ships is settled by its declaration alone, and
+    # preparing the data is a source read, an encoder fit and a cache warm — the whole cost of a run that
+    # is going to answer a misspelled format at the end of it.
+    exporters = build_exporters(config.export)
+    # Built here, before the data, for what they answer rather than for what they do: three sections
+    # mean nothing without another, and which class a declaration names is the only honest way to ask.
+    # Nothing is started by building them — a tracker opens its run on the first thing reported to it.
+    tracker = build_tracker(config.tracker)
+    callbacks = build_callbacks(config.callbacks)
+    _refuse_a_rate_watched_with_nothing_recording(tracker, callbacks)
+    _refuse_an_average_no_checkpoint_would_keep(callbacks)
+    _refuse_freezing_what_this_run_adapts(config, callbacks)
+    refuse_a_learner_and_its_child_positions_that_disagree(config.learner)
+    data = prepare_data(config, kinds)
+    _refuse_a_run_that_could_never_write_what_it_declares(exporters, data.info)
+    tasks = build_tasks(config.tasks, data.info)
+    # Named here rather than inline, because a second network is built from the very same two: a teacher
+    # answers the questions this run asks, so its heads are sized by what the tasks settled, not by a file.
+    heads = {name: head_for(config.tasks[name], task) for name, task in tasks.items()}
+    outputs = {name: task.output_shape() for name, task in tasks.items()}
+    model = build_model(config.model, heads=heads, outputs=outputs)
+    # Between building the network and training it, because that is the whole of what an adapter is: the
+    # weights come from wherever the model section says, and what this run learns is added beside them.
+    adapter = build_adapter(config.adapter, model)
+    losses = {name: loss_for(config.tasks[name], task) for name, task in tasks.items()}
+    measured = {name: metrics_for(config.tasks[name], task) for name, task in tasks.items()}
+    _refuse_a_head_and_an_objective_that_disagree(model, losses)
+    _refuse_a_head_of_several_streams_under_an_objective_that_reads_one(heads, losses)
+    _refuse_watching_an_objective_this_run_never_scores(config, tasks, losses, measured)
+    learner = build_learner(
+        config.learner,
         model=model,
         tasks=tasks,
-        metrics=build_metrics(config, facts, kinds),
-        optimizer_factory=build_optimizer_factory(config.optimizer),
-        scheduler_factory=build_scheduler_factory(config.scheduler),
+        losses=losses,
+        teacher=build_teacher(
+            config.learner.teacher, heads=teacher_heads(config.learner.teacher, heads), outputs=outputs
+        ),
     )
     return Experiment(
-        module=module,
-        data=build_training_data(config, data_module),
-        trainer=build_trainer(config, architecture=model.architecture),
-        exporters=build_exporters(config.export),
+        module=TrainingModule(
+            learner,
+            optimizer_factory=build_optimizer_factory(config.optimizer, config.lr),
+            scheduler_factory=build_scheduler_factory(config.scheduler),
+            metrics=measured,
+        ),
+        data=TrainingData(data, batch_size=config.batch_size, **config.loader.model_dump()),
+        trainer=build_trainer(config, tracker, callbacks),
+        declaration=config,
+        exporters=exporters,
+        adapter=adapter,
     )
 
 
-def run(experiment: Experiment, config: ExperimentConfig) -> None:
-    """Fit, evaluate and ship, as the run section asks.
+def _refuse_a_rate_watched_with_nothing_recording(tracker: Logger | None, callbacks: Sequence[Callback]) -> None:
+    """A callback that only reports needs somewhere to report to, and the two are separate sections.
 
-    Only ``fit`` is ever handed a checkpoint, and only to continue an interrupted run;
-    everything after it reads the module, so the weights evaluated and shipped are the ones
-    the run stopped on (measured: handing the same file to ``test`` reloads it). ``shipped``
-    excludes a distilled run's frozen teachers.
+    Left alone, Lightning refuses this itself — but at ``on_train_start``, after the sources have been
+    read, the encoders fitted and the cache warmed, and in words naming ``LearningRateMonitor``, the
+    ``Trainer`` and its ``logger``: three things that appear nowhere in what the run declared.
     """
-    # Before anything can fail: what a tracker shows about a run should not depend on
-    # the run finishing. Lightning never calls this itself — nothing here saves
-    # hyperparameters onto the module, because a module holds built objects, not config.
-    if experiment.trainer.logger is not None:
-        experiment.trainer.logger.log_hyperparams(config.model_dump(mode="json"))
-    shipped = without_teachers(experiment.module.model)
-    if config.run.checkpoint_path is not None:
-        load_checkpoint(shipped, config.run.checkpoint_path)
-    if config.run.train:
-        experiment.trainer.fit(experiment.module, datamodule=experiment.data, ckpt_path=config.run.resume_path)
-        restore_best_weights(experiment.trainer, shipped)
-    # After the run's weights are settled and before anything reads them: a checkpoint is
-    # keyed for the adapted model, and the artifact must carry none of the adapters' overhead.
-    merge_adapters(shipped)
-    if config.run.test:
-        experiment.trainer.test(experiment.module, datamodule=experiment.data, verbose=False)
-    if experiment.exporters:
-        export_model(shipped, config, experiment.exporters)
-
-
-def restore_best_weights(trainer: L.Trainer, model: nn.Module) -> None:
-    """Put the checkpoint the run kept back into the model.
-
-    Lightning does not: measured, ``_CheckpointConnector._parse_ckpt_path``
-    returns ``None`` whenever the module is passed explicitly, so a run with a
-    monitor would report the last epoch's numbers while keeping a different
-    epoch on disk — and then ship that last epoch. A run that kept nothing has
-    an empty ``best_model_path`` and this is a no-op.
-    """
-    checkpoint = trainer.checkpoint_callback
-    path = str(getattr(checkpoint, "best_model_path", "") or "")
-    if not path:
-        return
-    load_checkpoint(model, path)
-
-
-def _refuse_what_cannot_train_yet(model: Model, tasks: Sequence[Task]) -> None:
-    """A composed model over a kind that has no criterion yet builds, and must not train.
-
-    Stage scaffolding for detection: the composed model builds — stage 2's promise, which
-    its tests hold — and nothing trains it until its criterion lands (roadmap stages 3–4). Asked of the
-    built model rather than of the config, because a model that arrives whole serves the
-    same kind with a criterion of its own. Goes with that criterion.
-    """
-    if not isinstance(without_teachers(model), CompositeModel):
-        return
-    for task in tasks:
-        if task.kind.unavailable is not None:
-            raise ValueError(f"Task '{task.name}' is '{type(task.kind).__name__}': {task.kind.unavailable}")
-
-
-def build_kinds(config: ExperimentConfig) -> dict[str, TaskKind]:
-    """Every task's kind, built once here and handed to each package that asks.
-
-    The data pipeline chooses encoders by it, the tasks carry it, the metrics read its
-    defaults: three readers, one object per task, so a kind with a side effect in its
-    constructor sees the run once and nothing holds a kind another reader did not get.
-    """
-    return {name: kind_of(declared) for name, declared in config.tasks.items()}
-
-
-def build_data_module(config: ExperimentConfig, kinds: Mapping[str, TaskKind]) -> DataModule:
-    """The table pipeline, over the kinds its target encoders and transforms are chosen by."""
-    return build_pipeline(config.data, config.tasks, kinds, config.transforms)
-
-
-def kind_of(declared: TaskConfig) -> TaskKind:
-    """The kind a task declares — a registered name or an import path, argument-free by contract."""
-    built: TaskKind = instantiate(declared.kind, task_kind_registry)
-    return built
-
-
-def build_task_entities(config: ExperimentConfig, facts: DatasetFacts, kinds: Mapping[str, TaskKind]) -> list[Task]:
-    """The declared tasks as entities, each with the facts the data revealed about it.
-
-    Split from ``build_tasks`` because a model that arrives whole needs exactly this half: it binds its
-    own head and criterion. Runs after ``DataModule.setup`` — the facts come from it.
-    """
-    return [
-        Task(
-            name=name,
-            kind=kinds[name],
-            facts=facts.get(name, TaskFacts()),
-            weight=declared.weight,
-            lr=declared.lr,
+    if tracker is None and any(isinstance(one, LearningRateMonitor) for one in callbacks):
+        raise ValueError(
+            "callbacks holds a LearningRateMonitor and tracker is none, so there is nowhere to write a "
+            "learning rate. Either declare a tracker — `tracker=csv` keeps the numbers in the run's own "
+            "directory — or run without the callbacks that report: `callbacks=none`. A list cannot be "
+            "edited from the command line, because Hydra will not force-add to a group."
         )
-        for name, declared in config.tasks.items()
-    ]
 
 
-def build_tasks(
-    config: ExperimentConfig, facts: DatasetFacts, backbone: Backbone, kinds: Mapping[str, TaskKind]
-) -> tuple[list[Task], dict[str, TaskComponents]]:
-    """Build the declared tasks and the composite components serving each.
+def _refuse_an_average_no_checkpoint_would_keep(callbacks: Sequence[Callback]) -> None:
+    """An average of the weights and the file meant to hold it are two sections, and one can miss the other.
 
-    Runs after ``DataModule.setup``: head widths come from the facts it returned, never from
-    config. What the declaration overrides — head, streams, loss — reaches the kind as
-    ``Overrides``; everything else is the kind's own answer.
+    Measured on lightning 2.6.5: a callback's ``on_save_checkpoint`` runs only for full checkpoints, so
+    on the weights-only path the average is never substituted into the file. Nothing refuses the pair,
+    because each section is right on its own — and the run keeps a file of live weights chosen by a
+    metric read off the averaged ones, with every number it printed about them ordinary.
+
+    Here rather than where the averaging begins, which is the earliest moment *that* callback can see
+    the trainer's checkpoints — and by then the sources are read, the encoders fitted and the cache
+    warmed. This list is the whole of what can refuse: what Lightning adds to it itself is one default
+    ``ModelCheckpoint``, only where a run declared none, and its ``save_weights_only`` is false.
     """
-    tasks = build_task_entities(config, facts, kinds)
-    components = {
-        task.name: task.kind.components(task, backbone, _overrides_of(config.tasks[task.name])) for task in tasks
+    if any(isinstance(one, EmaWeights) for one in callbacks) and any(
+        isinstance(one, ModelCheckpoint) and one.save_weights_only for one in callbacks
+    ):
+        raise ValueError(
+            "An average of the weights cannot be kept by a checkpoint declaring save_weights_only: "
+            "the file would hold the live weights while the metric it was chosen by came from the "
+            "averaged ones. Declare save_weights_only: false — a full checkpoint is what "
+            "`run.resume_path` continues from anyway."
+        )
+
+
+def _refuse_freezing_what_this_run_adapts(config: ExperimentConfig, callbacks: Sequence[Callback]) -> None:
+    """Held still, a delta never moves, and the run trains its heads alone while the declaration says otherwise.
+
+    Measured on a resnet adapted at its convolutions: with ``freeze`` over the same module, none of the
+    thirty-four tensors of the delta are left learning, and nothing anywhere says so — the run trains,
+    logs, keeps an epoch and ships it. The pair is redundant at best, because attaching a delta already
+    holds the weights beneath it still; what it costs at worst is the whole run.
+
+    The freeze is the built callback and the adapted module is the declaration's own: ``module`` is a
+    parameter of ``Adapter`` itself, so the declaration is where it is typed and owned, while what a
+    callback *is* cannot be read off a declaration at all.
+    """
+    adapted = str(config.adapter.params.get("module", "")) if config.adapter is not None else ""
+    if not adapted:
+        return
+    for one in callbacks:
+        if not isinstance(one, Freeze):
+            continue
+        if held := [path for path in one.modules if _reaches(path, adapted)]:
+            raise ValueError(
+                f"`adapter` adds parameters under {adapted!r} and `callbacks` freezes "
+                f"{', '.join(repr(path) for path in held)}: the delta would be held still along with the "
+                f"weights it was added to, and nothing under {adapted!r} would learn at all. Attaching a "
+                f"delta already holds those weights still — drop the freeze, or freeze parts the adapter "
+                f"does not reach."
+            )
+
+
+def _reaches(frozen: str, adapted: str) -> bool:
+    """Whether holding one dot-path still holds the other: the same module, or either one inside the other."""
+    return frozen == adapted or frozen.startswith(f"{adapted}.") or adapted.startswith(f"{frozen}.")
+
+
+def _refuse_a_run_that_could_never_write_what_it_declares(exporters: Sequence[Exporter], info: DatasetInfo) -> None:
+    """An export is written from an example of the declared inputs; a run that cannot have one is told here.
+
+    The check *is* the operation — the very call shipping makes, on the very facts it makes it from —
+    so there is no second statement of what an example needs, free to fall behind the first. What it
+    costs is one batch of noise; what it saves is hearing after the last epoch that nothing can be
+    written from it, which is where this was answered before.
+    """
+    if exporters:
+        example_inputs(info, list(info.inputs), WRITTEN_FROM)
+
+
+FULL = 255.0
+"""What an 8-bit pixel reads at its brightest, which is the range a chain is asked to scale from."""
+
+SHADES = (32.0, 224.0)
+"""The darkest and brightest level the probe uses; inside the range so that no clipping hides an error."""
+
+TOLERANCE = 1e-3
+"""How far a resize's own interpolation may move a flat image before the scaling is called wrong."""
+
+
+def prepare_data(config: ExperimentConfig, kinds: Mapping[str, type[Task]]) -> DataModule:
+    """Read the sources, fit the encoders on the training split, and warm whatever cache there is.
+
+    Eager on purpose, and here rather than inside a Lightning hook: every size the model is built from
+    comes out of this, so it has to have happened before the model exists.
+    """
+    preprocessor = build_preprocessor(
+        config.preprocessing,
+        config.tasks,
+        {name: default_target_encoder(kind) for name, kind in kinds.items()},
+    )
+    transforms = build_transforms(config.transforms, preprocessor.geometries)
+    splits = needed_splits(config)
+    _refuse_a_split_this_run_reads_with_nothing_declared_to_prepare_it(preprocessor.geometries, transforms, splits)
+    data = build_data_module(
+        config.data,
+        preprocessor=preprocessor,
+        targets={name: declared.target_column for name, declared in config.tasks.items() if declared.target_column},
+        transforms=transforms,
+    )
+    data.setup(splits)
+    if Stage.TRAIN in splits:
+        data.fit_preprocessing(Stage.TRAIN)
+    # After the fit and before the warm: an encoder that learns its layout has nothing to publish until
+    # the first of those, and the second is the expensive one — a run whose pixels do not become what it
+    # declared should hear so before it reads a dataset, not after.
+    _refuse_a_chain_that_does_not_scale_as_the_declaration_promises(data.info, transforms)
+    data.warm(splits)
+    return data
+
+
+def _refuse_a_split_this_run_reads_with_nothing_declared_to_prepare_it(
+    geometries: Mapping[str, Mapping[str, Geometry]],
+    transforms: Mapping[str, SampleTransform],
+    splits: Sequence[Stage],
+) -> None:
+    """A stage whose rows this run will read, and nothing declared to turn their pixels into tensors.
+
+    A missing key in ``transforms`` is simply no chain, which is the right reading for a run over values
+    that do not move: a text run declares ``transforms: {}`` and means it. It is the wrong reading for
+    anything with a picture in it, and nothing said so — such a row reaches the encoders as the array its
+    file decoded to, and is refused one sample at a time inside a loader worker, at the first batch of
+    that stage. For ``test`` that is after the whole fit, and the refusal names the input rather than the
+    stage, which is the one thing the reader would have to go and edit.
+    """
+    moved = sorted(
+        {name for cells in geometries.values() for name, geometry in cells.items() if geometry is not Geometry.NONE}
+    )
+    missing = [stage for stage in splits if stage not in transforms]
+    if not moved or not missing:
+        return
+    named = ", ".join(f"`transforms.{stage}`" for stage in missing)
+    raise ValueError(
+        f"Nothing prepares the pixels of a split this run reads: {named} "
+        f"{'declares' if len(missing) == 1 else 'declare'} no chain, and {', '.join(moved)} "
+        f"{'moves' if len(moved) == 1 else 'move'} with the picture. Declare the chain — one ends with "
+        "Resize, Normalize and ToTensorV2 (configs/transforms) — or leave the split out of the run."
+    )
+
+
+def _refuse_a_chain_that_does_not_scale_as_the_declaration_promises(
+    info: DatasetInfo, transforms: Mapping[str, SampleTransform]
+) -> None:
+    """What an image becomes is declared in one section and done by another, and nothing compared them.
+
+    `preprocessing.inputs.<name>` is what the record beside an exported artifact promises whoever serves
+    it, and what a sample page un-scales pixels by; the arithmetic is the chain a stage declares, which
+    is free to do something else entirely. Measured: mean and std of 0.5 beside a `Normalize` told the
+    pixels already run 0..1 leaves a white pixel at 509 where the declaration puts it at 1 — and both
+    halves are self-consistent, so no number of the run looks wrong.
+
+    The chain is *asked* rather than read: searching it for a `Normalize` to compare parameters against
+    would be a second reading of somebody else's operation, defeated by any other spelling of the same
+    arithmetic. Only the stages that are not training, because an augmentation draws — what one does to
+    a pixel is not a fact about the run — and because what the promise is about is inference, which the
+    evaluation chains are the shape of.
+    """
+    for name, declared in info.inputs.items():
+        shape = declared.shape
+        if declared.normalization is None or not isinstance(shape, TensorShape):
+            continue
+        height, width = shape.size(Axis.HEIGHT), shape.size(Axis.WIDTH)
+        if height is None or width is None:
+            continue
+        for stage, chain in transforms.items():
+            if stage != Stage.TRAIN:
+                _refuse_one_chain(name, stage, chain, declared.normalization, (height, width))
+
+
+def _refuse_one_chain(
+    name: str, stage: str, chain: SampleTransform, declared: Normalization, size: tuple[int, int]
+) -> None:
+    """One known image through one chain, against where the declaration says each channel should land.
+
+    A different level per channel rather than one flat grey, so that a chain putting the channels in
+    another order than the statistics were written for is caught by the same probe as a wrong scale.
+
+    Read from the trailing axes, because what a chain answers with is not always one image: a stage
+    drawing views answers with a stack of them, and every draw is scaled the same way, so every draw is
+    checked.
+    """
+    levels = np.linspace(SHADES[0], SHADES[1], len(declared.mean)).round()
+    probe = np.broadcast_to(levels.astype(np.uint8), (*size, len(levels)))
+    answered = require_tensor(chain(Sample(inputs={name: np.squeeze(probe)})).inputs[name], name=name)
+    wanted = [
+        round((float(level) / FULL - mean) / deviation, 4)
+        for level, mean, deviation in zip(levels, declared.mean, declared.std, strict=True)
+    ]
+    for drawn in answered[..., 0, 0].reshape(-1, len(levels)).tolist():
+        landed = [round(one, 4) for one in drawn]
+        if any(abs(one - other) > TOLERANCE for one, other in zip(landed, wanted, strict=True)):
+            raise ValueError(
+                f"The chain `transforms.{stage}` does not scale {name!r} as `preprocessing.inputs` "
+                f"declares: a pixel reading {levels.tolist()} out of {FULL} arrives as {landed}, where "
+                f"mean {list(declared.mean)} and std {list(declared.std)} put it at {wanted}. That "
+                f"declaration is what the record beside an exported artifact promises whoever serves "
+                f"the model, so the two have to be one preprocessing. A `Normalize` told the pixels "
+                f"already run 0..1 is the usual cause; channels in another order than the statistics "
+                f"were written for is the other."
+            )
+
+
+def needed_splits(config: ExperimentConfig) -> tuple[Stage, ...]:
+    """The splits this run will actually read: preparing one costs a read and a warm pass.
+
+    Stages, because a stage and a split share a name — the convention ``Stage`` itself declares.
+
+    A run that does not train reads neither the training split nor the validation one: it is evaluating
+    or shipping weights it was handed, and reading a split to prepare it for nobody is the whole cost of
+    the thing it is not doing. What such a run gives up is an encoder that learns its layout from the
+    training data — it refuses by name instead, saying what to declare so it need not learn anything.
+    """
+    fitting = (Stage.TRAIN, Stage.VAL) if config.run.train else ()
+    return (*fitting, *((Stage.TEST,) if config.run.test else ()))
+
+
+def loss_for(declared: TaskConfig, task: Task) -> Loss:
+    """What a task is learned by: what the run declared, or what its kind implies from the facts.
+
+    Here rather than in either package: ``losses`` knows nothing of tasks and ``tasks`` knows nothing of
+    losses, so the root is the only place holding both a declaration and the facts to size it from.
+    """
+    with naming(f"tasks.{task.name}.loss"):
+        return build_loss(declared.loss if declared.loss is not None else task.default_loss, task.facts())
+
+
+def _refuse_a_head_and_an_objective_that_disagree(model: Model, losses: Mapping[str, Loss]) -> None:
+    """Every task's own objective against the head serving it; what the pair has to satisfy is stated once.
+
+    Here because only the root holds both — the network and the objectives are built from separate
+    sections — while the sentence those two have to satisfy lives beside the losses, where the learner's
+    own term asks it as well.
+    """
+    for name, loss in losses.items():
+        refuse_an_objective_the_head_does_not_answer(name, model.produces(name), loss, f"tasks.{name}.loss")
+
+
+def _refuse_a_head_of_several_streams_under_an_objective_that_reads_one(
+    heads: Mapping[str, HeadConfig], losses: Mapping[str, Loss]
+) -> None:
+    """A head reading several streams answers once per stream for every sample; most objectives read one.
+
+    Here because only the root holds both: how many streams a head was declared over belongs to the
+    model section, and how many answers an objective compares belongs to the objective. Left to meet on
+    the first batch, the pair died inside torch with `Expected input batch_size (4) to match target
+    batch_size (2)`, naming neither declaration nor which of the two to change.
+
+    One stream under an objective reading two is deliberately not refused: a stage drawing views supplies
+    the second answer, and how many it drew is known to the batch alone. Only the direction that can
+    never work is refused here.
+    """
+    for name, head in heads.items():
+        streams, reads = len(head.streams), losses[name].reads_per_sample
+        if streams > 1 and streams != reads:
+            raise ValueError(
+                f"Task {name!r}: `head.stream` names {streams} features, so this head answers {streams} "
+                f"times for every sample, and objective {losses[name].log_name!r} reads {reads}. Name one "
+                f"stream, or declare an objective that learns from several answers of a sample — "
+                f"`info_nce` reads a pair."
+            )
+
+
+def _refuse_watching_an_objective_this_run_never_scores(
+    config: ExperimentConfig,
+    tasks: Mapping[str, Task],
+    losses: Mapping[str, Loss],
+    measured: Mapping[str, MetricCollection],
+) -> None:
+    """A run is kept by the number it is watched by, and some of them it will never write.
+
+    Here because only the root holds both sides: which objectives stop outside training — a task judged
+    on a vocabulary the training split settled has one, and ``build_learner`` reads the same fact — and
+    what the declaration asked to be watched. Both watchers are held to it, the saver that keeps an
+    epoch and the schedule that reacts to one, because it is one question asked twice.
+
+    Read off the declared key rather than off the built saver, and that is not the compromise the three
+    pairings above make: ``monitor`` is an argument, so every spelling of the class writes it the same
+    way, while *which class* a declaration named is the thing a declaration cannot be asked.
+
+    Lightning refuses this itself, and not badly: measured, ``MisconfigurationException`` at the end of
+    the first validation, listing the keys that do exist. What this buys is when and what — while the run
+    is still being assembled rather than an epoch into it, and naming the readings to watch instead,
+    which a library that knows nothing of retrieval cannot.
+
+    Not earlier than that, and the reason is the order above: which objectives stop is read off what the
+    encoders settled, so this cannot come before the data is prepared. Measured on the shipped example
+    over 256 rows, the refusal lands at 5.9 s against a training epoch spent before Lightning's — and
+    what stands between the two on a real dataset is every minute of that epoch.
+
+    Only keys that certainly will not exist. The full set a run logs is not knowable here: a per-class
+    metric's leaves appear when it computes, and a composite objective's terms come out of its own
+    breakdown. This answers the narrower question — a stage in which nothing is scored writes no
+    objective at all — and says nothing about a misspelled metric, which Lightning still catches late.
+    """
+    if not all(task.info.open_set for task in tasks.values()):
+        return
+    unwritten = {str(MetricKey(stage, LOSS)) for stage in (Stage.VAL, Stage.TEST)} | {
+        str(MetricKey(stage, loss.log_name, task=name))
+        for stage in (Stage.VAL, Stage.TEST)
+        for name, loss in losses.items()
     }
-    return tasks, components
-
-
-def _overrides_of(declared: TaskConfig) -> Overrides:
-    """The declaration's overrides as factories: the kind resolves the sizes they need."""
-    return Overrides(
-        head=_head_override(declared.head) if declared.head is not None else None,
-        streams=declared.streams,
-        loss=partial(build_criterion, declared.loss) if declared.loss is not None else None,
-    )
-
-
-def _head_override(declared: HeadConfig) -> NativeHead | Callable[[int | tuple[int, ...], int], nn.Module]:
-    """The declared head as the kind resolves it: the backbone's own by its reserved name, or a factory to size."""
-    if declared.name != NATIVE_HEAD:
-        return partial(_build_head, declared)
-    if declared.params:
-        raise ValueError(
-            f"'native' takes no arguments: it names the head the backbone brings, built by the backbone. "
-            f"Drop {', '.join(declared.params)} from the head."
-        )
-    return NATIVE_HEAD
-
-
-def _build_head(declared: HeadConfig, in_features: int | tuple[int, ...], out_features: int) -> nn.Module:
-    """The declared kind of head, at the sizes the kind resolved.
-
-    Every head takes ``in_features`` and ``out_features`` — the one contract a head has — so
-    ``{name: cosine}`` is a complete declaration and config never repeats what the
-    backbone and the data already said; a size written there anyway is refused by name.
-    """
-    refuse_a_declared_fact(declared, "in_features", "out_features")
-    factory = resolve_target(declared, head_registry)
-    built: nn.Module = factory(in_features=in_features, out_features=out_features, **resolve_params(declared))
-    return built
-
-
-def build_model(
-    config: ExperimentConfig, facts: DatasetFacts, kinds: Mapping[str, TaskKind]
-) -> tuple[Model, list[Task]]:
-    """Build the model and its tasks.
-
-    The model section builds one of two things. A ``Model`` — reached by ``_target_``, owning
-    its head, loss and decoding — is taken as it is; the sections that reparameterize or
-    compare a composed model refuse it by name. A ``Backbone`` is the composite family:
-    backbone → adapters → tasks → components → ``CompositeModel`` → teachers. Adapters go on
-    before the tasks and before any weights are read: a checkpoint from an adapted run is
-    keyed for a model that already has them.
-    """
-    built = instantiate(config.model, backbone_registry)
-    if isinstance(built, Model):
-        _refuse_what_a_whole_model_cannot_serve(config, built)
-        return built, build_task_entities(config, facts, kinds)
-    if not isinstance(built, Backbone):
-        raise TypeError(
-            f"The 'model' section built {type(built).__name__}, which is neither a Backbone this framework "
-            f"composes heads onto nor a Model that arrives whole."
-        )
-    backbone: Backbone = built
-    if config.adapters is not None:
-        _refuse_a_second_owner_of_the_backbone(config)
-        adapters: Adapters = instantiate(config.adapters, adapter_registry)
-        adapters(backbone)
-    tasks, components = build_tasks(config, facts, backbone, kinds)
-    model: Model = CompositeModel(backbone=backbone, components=components)
-    if config.distillation is not None:
-        model = DistilledModel(
-            student=model,
-            teachers=[_teacher(one, config, facts, kinds) for one in config.distillation.teachers],
-            # No derived facts: the comparison spans every task, so there is no one task's
-            # sizing to offer it — and comparing two logit tensors needs none.
-            criterion=build_criterion(config.distillation.loss),
-        )
-    return model, tasks
-
-
-def _refuse_what_a_whole_model_cannot_serve(config: ExperimentConfig, model: Model) -> None:
-    """Adapters reparameterize a composed backbone; distillation compares composed logits.
-
-    A model that arrives whole offers neither, and a section silently ignored is worse than
-    a run that dies: it would report numbers for a recipe nobody ran.
-    """
-    declared = [section for section in ("adapters", "distillation") if getattr(config, section) is not None]
-    if declared:
-        raise ValueError(
-            f"'{declared[0]}' needs a model this framework composed, and {type(model).__name__} arrives whole. "
-            f"Drop the section, or declare a backbone to compose."
-        )
-
-
-def _teacher(
-    declared: TeacherConfig, config: ExperimentConfig, facts: DatasetFacts, kinds: Mapping[str, TaskKind]
-) -> Model:
-    """This run's tasks on another backbone — so the two models' logits match by construction.
-
-    Deliberately not ``build_model`` on an altered copy of the config: the sections a
-    teacher must not inherit would then be a list that goes stale. It also builds criteria
-    the teacher never uses; sizing the heads from the run's tasks is the part that must
-    not be duplicated.
-    """
-    backbone = instantiate(declared.backbone, backbone_registry)
-    _, components = build_tasks(config, facts, backbone, kinds)
-    teacher = CompositeModel(backbone=backbone, components=components)
-    if declared.checkpoint_path is not None:
-        load_checkpoint(teacher, declared.checkpoint_path)
-    return teacher
-
-
-def _refuse_a_second_owner_of_the_backbone(config: ExperimentConfig) -> None:
-    """Adapters freeze the backbone themselves; a freeze callback would freeze them too.
-
-    ``Freeze`` works through Lightning's ``BaseFinetuning``, which runs at fit start
-    and sets ``requires_grad=False`` across the module it is given — the
-    adapters included, since they live inside the backbone. Training would then
-    proceed with nothing to learn, and the only symptom would be a loss that does
-    not move.
-    """
-    held = CompositeModel.BACKBONE
-    contested = [
-        declared
-        for declared in config.callbacks or []
-        if declared.name == "freeze"
-        and any(
-            str(module) == held or str(module).startswith(f"{held}.") for module in declared.params.get("modules", [])
-        )
+    watchers = [("callbacks", one.params.get("monitor")) for one in config.callbacks] + [
+        ("scheduler", config.scheduler.monitor if config.scheduler else None)
     ]
-    if contested:
-        raise ValueError(
-            f"Both 'adapters' and a 'freeze' callback claim '{held}': the adapters already hold "
-            "the base still, and freezing it again would hold the adapters too, leaving nothing to "
-            "learn. Drop the freeze callback, or drop the adapters."
-        )
+    for section, watched in watchers:
+        if watched in unwritten:
+            raise ValueError(
+                f"`{section}` watches {watched!r}, and this run never writes it: {', '.join(sorted(tasks))} "
+                f"is judged on a vocabulary the training split settled, so its objective is scored while "
+                f"it is being learned and nowhere else. Keep the run by what evaluation does measure"
+                f"{_watchable_in_evaluation(measured)}, or pin the vocabulary with "
+                f"`tasks.<name>.target_encoder: label` and `tasks.<name>.classes`, and the objective is "
+                f"then scored in every stage."
+            )
 
 
-def build_metrics(
-    config: ExperimentConfig, facts: DatasetFacts, kinds: Mapping[str, TaskKind]
-) -> dict[str, dict[Stage, MetricSet]]:
-    """Every task's metric sets, per stage — what the training module registers and reports.
+def _watchable_in_evaluation(measured: Mapping[str, MetricCollection]) -> str:
+    """What the refusal above offers instead: each reading a run could be kept by, and which way.
 
-    A task that declares no ``metrics`` is judged by its kind's default set, resolved here
-    rather than when the config loads, because the kind is a fact of ``tasks/`` and config
-    reads only ``core``; the substitution is said out loud. A declared mapping replaces the
-    default whole.
+    The direction as well as the key, because a key alone is half an instruction and the shipped saver
+    watches with ``mode: min`` — a reader who swaps only the key keeps the epoch that scored *worst*,
+    which is the defect being refused wearing different clothes. Read off the metrics themselves, which
+    is where a direction is declared and the same answer ``TrainingModule.metric_directions`` reports.
+
+    A reading that declares no direction is not offered at all. It is measured in evaluation and still
+    not an answer to this question: kept by a verification threshold, a run would choose the epoch whose
+    separation drifted furthest from the rest.
+
+    Answers with the clause that goes into the sentence, empty where a run measures nothing it could be
+    kept by — the offer is then simply not made, rather than made of nothing.
     """
-    built: dict[str, dict[Stage, MetricSet]] = {}
-    for name, declared in config.tasks.items():
-        kind = kinds[name]
-        if declared.metrics is None:
-            metrics = {label: MetricConfig.model_validate(dict(spec)) for label, spec in kind.default_metrics.items()}
-            if metrics:
-                log.info("Task '%s': metrics from kind '%s': %s.", name, declared.kind.spelled, ", ".join(metrics))
-        else:
-            metrics = dict(declared.metrics)
-        built[name] = build_metric_sets(kind, facts.get(name, TaskFacts()), metrics)
-    return built
+    by_direction: dict[str, list[str]] = {}
+    for name, collection in measured.items():
+        for label, metric in collection.items():
+            if metric.higher_is_better is not None:
+                mode = "max" if metric.higher_is_better else "min"
+                by_direction.setdefault(mode, []).append(f"`{MetricKey(Stage.VAL, label, task=name)}`")
+    offered = "; ".join(f"{', '.join(keys)} with `mode: {mode}`" for mode, keys in sorted(by_direction.items()))
+    return f" — {offered}" if offered else ""
 
 
-def build_training_data(config: ExperimentConfig, data_module: DataModule) -> TrainingData:
-    """Loader knobs forward verbatim, including ones the adapter never declared."""
-    return TrainingData(data_module, **config.loader.model_dump())
+def metrics_for(declared: TaskConfig, task: Task) -> MetricCollection:
+    """What a task is judged by; a declared set replaces the kind's own rather than adding to it."""
+    if declared.metrics is None:
+        log.info("Task %r is judged by its kind's own metrics: %s.", task.name, ", ".join(task.default_metrics))
+    with naming(f"tasks.{task.name}.metrics"):
+        return build_metrics(declared.metrics if declared.metrics is not None else task.default_metrics, task.facts())
 
 
-def build_trainer(config: ExperimentConfig, architecture: str | None = None) -> L.Trainer:
-    """The trainer, rooted at the run's output directory and carrying its callbacks.
+def build_trainer(config: ExperimentConfig, tracker: Logger | None, callbacks: Sequence[Callback]) -> L.Trainer:
+    """The loop itself: how long it runs, what it records to, and what runs alongside it.
 
-    Where a run's own files land is written in config as ``${run.directory}/...``, not
-    decided here: Lightning would otherwise resolve them from the logger, which is wrong
-    for a tracker that uploads. ``architecture`` tags the run afterwards, through the
-    ``TagsRuns`` port — config cannot supply it, because the key naming an architecture
-    differs per family, and a logger without the port is left alone.
+    Handed the two rather than building them, because both were built before the data was read: what a
+    run records to and what runs alongside it are also what three refusals above are about, and building
+    them twice would leave the run holding different objects than the ones that were answered for.
+
+    ``logger=False`` rather than None where a run declares no tracker: left to itself Lightning starts
+    a logger of its own, which is not what `tracker: none` says. Where a run's files land is written in
+    config as ``${run.directory}``, because Lightning would otherwise resolve it from the tracker.
     """
-    tracker: dict[str, Any] = {}
-    if config.logger is not None:
-        logger = instantiate(config.logger, logger_registry)
-        if isinstance(logger, TagsRuns):
-            logger.tag_run(architecture)
-        tracker["logger"] = logger
-    profiler = None if config.trainer.profiler is None else instantiate(config.trainer.profiler, profiler_registry)
     return L.Trainer(
+        max_epochs=config.epochs,
+        default_root_dir=config.run.directory,
+        logger=tracker if tracker is not None else False,
+        callbacks=list(callbacks),
+        profiler=build_profiler(config.trainer.profiler),
         **config.trainer.model_dump(exclude={"profiler"}),
-        callbacks=build_callbacks(config),
-        profiler=profiler,
-        **tracker,
     )
-
-
-def build_callbacks(config: ExperimentConfig) -> list[Callback]:
-    """The declared callbacks, in the order the file gives them.
-
-    One grammar builds them, from their declarations alone. A callback that needs the run's
-    tasks reads them off the module in ``setup``, the way any Lightning callback reads the
-    module — nothing is offered here by name. A shared config value (``mean``, ``lr``) is
-    reached by interpolation, ``${mean}``, as the transforms reach it.
-    """
-    if config.callbacks is None:
-        return []
-    built: list[Callback] = [instantiate(declared, callback_registry) for declared in config.callbacks]
-    return built
-
-
-def shipped_weights(path: str) -> dict[str, Tensor]:
-    """The weights a run's checkpoint holds for the model that ships.
-
-    A run writes its whole training module, and a distilled run nests the student one level
-    further. Unwrapping here gives one rule for every file this framework writes: a
-    checkpoint carries the shipped model's weights, and a run's scaffolding (teachers, a
-    criterion's state) is not part of them, so one file loads into a distilled and a plain
-    model alike. ``weights_only=True`` is enough for a Lightning checkpoint (measured). A
-    file without a ``state_dict`` is refused by name: a backbone's own checkpoint
-    belongs in ``model.checkpoint_path``.
-    """
-    state = torch.load(path, map_location="cpu", weights_only=True)
-    if not isinstance(state, dict) or "state_dict" not in state:
-        raise ValueError(
-            f"{path} is not a checkpoint this framework wrote: it carries no 'state_dict'. "
-            "Arrived weights of a backbone architecture go in 'model.checkpoint_path' instead."
-        )
-    model_weights = _under(state["state_dict"], TrainingModule.MODEL)
-    return _under(model_weights, DistilledModel.STUDENT) or model_weights
-
-
-def _under(weights: dict[str, Tensor], owner: str) -> dict[str, Tensor]:
-    """The entries an attribute contributed, under the names that attribute knows them by."""
-    prefix = f"{owner}."
-    return {name.removeprefix(prefix): value for name, value in weights.items() if name.startswith(prefix)}
-
-
-def load_checkpoint(model: nn.Module, path: str) -> None:
-    """Put a checkpoint's weights into the model, and nothing else of it.
-
-    Takes the model rather than the training module: what a checkpoint is *about* is the
-    model, and the optimizer and the epoch counter deliberately start fresh — a resumed
-    run goes through ``run.resume_path`` and Lightning instead.
-    """
-    load_weights(model, shipped_weights(path), path)
-    log.info("Loaded the weights from %s; the optimizer and the epoch counter start fresh.", path)
-
-
-def example_inputs(config: ExperimentConfig, batch_size: int) -> tuple[Tensor, ...]:
-    """One dummy tensor per declared model input, shaped the way the run feeds them.
-
-    Not a guess: ``image_size`` and ``mean`` are the very fields the shipped transform
-    groups hand to ``Resize`` and ``Normalize``, so the example agrees with the run for as long
-    as the transforms read them — and export needs no dataset, which is what lets it run from a
-    checkpoint anywhere. It is a convention, not a guarantee: a transforms group that resizes to
-    something of its own leaves this shape wrong, and the model refusing the example is what
-    catches it, named by ``export_model`` against the config fields it came from.
-    """
-    geometries = input_geometries(config.data.inputs)
-    not_pictures = [f"'{name}' ({geometry})" for name, geometry in geometries.items() if geometry is not Geometry.IMAGE]
-    if not_pictures:
-        raise ValueError(
-            f"Export shapes its example from 'image_size' and 'mean', which describe a picture, and input "
-            f"{', '.join(not_pictures)} is not one. A model over such an input cannot be exported from a "
-            f"checkpoint alone yet."
-        )
-    channels = len(config.mean)
-    height, width = config.image_size
-    return tuple(torch.randn(batch_size, channels, height, width) for _ in geometries)
-
-
-def export_model(model: Model, config: ExperimentConfig, exporters: Sequence[Exporter]) -> list[ExportedArtifact]:
-    """Ship the model in every declared format, from the graph the run's declarations shape.
-
-    Raises:
-        ValueError: If the example shape is not what the model takes — naming the config fields it came from.
-        RuntimeError: If any written artifact drifted outside its tolerance.
-    """
-    graph = DeployableModel(model, list(config.data.inputs), list(config.tasks))
-    destination = Path(config.run.directory or ".") / "export" / "model"
-    try:
-        return ship(graph, partial(example_inputs, config), exporters, destination)
-    except ExampleRejected as rejected:
-        raise ValueError(
-            f"{rejected} The shape comes from 'image_size' {tuple(config.image_size)} and the "
-            f"{len(config.mean)} normalisation channel(s) of 'mean'; an input that is not an image of "
-            "that shape cannot be exported yet."
-        ) from rejected

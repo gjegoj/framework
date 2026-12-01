@@ -1,178 +1,239 @@
-"""``MetricsProgressBar``: a live table of current and best values under the bar."""
+"""The bar that also shows the numbers: what has been measured, where it is going, and how far.
+
+The history and the table are plain Python and are tested as such. The one thing that needs a run is
+the hookup — that the table really ends up inside the bar's own live region — and that is tested by
+letting a real fit write to a captured screen and reading what a reader would have seen.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from io import StringIO
+from pathlib import Path
+
+import lightning as L
 import pytest
+import torch
+from lightning.pytorch.loggers import CSVLogger
+from rich.console import Console
+from rich.table import Table
+from torch import nn
+from torch.optim import SGD
+from torch.utils.data import DataLoader, TensorDataset
 
-from src.callbacks.progress import MetricHistory, MetricsProgressBar, row_key
-from src.training.ports import DeclaresMetricDirections
-from tests.support.lightning import quiet_trainer
+from src.callbacks.progress import MetricHistory, MetricsProgressBar, table
+from src.core import Stage
+from src.tracking import MetricKey
 
-
-@pytest.mark.parametrize(
-    ("logged", "row"),
-    [
-        ("train/loss", "train/loss"),
-        ("val/label/f1", "val/label/f1"),
-        ("val/label/iou/mean", "val/label/iou"),
-        ("val/label/iou/cat", None),
-        ("epoch", None),
-        ("val/label/iou/very/deep", None),
-    ],
-)
-def test_a_logged_key_normalizes_to_its_table_row_or_drops(logged: str, row: str | None) -> None:
-    """Scalars and vector means feed the table; per-class leaves and stage-less keys are noise."""
-    assert row_key(logged) == row
+ACCURACY = MetricKey(Stage.VAL, "accuracy", task="label")
+LOSS = MetricKey(Stage.TRAIN, "loss")
 
 
-def test_observing_twice_records_the_step_delta() -> None:
-    history = MetricHistory({"val/label/f1": True})
-
-    history.observe("val/label/f1", 0.5)
-    history.observe("val/label/f1", 0.7)
-
-    assert history.current["val/label/f1"] == pytest.approx(0.7)
-    assert history.step_deltas["val/label/f1"] == pytest.approx(0.2)
+def rendered(built: Table) -> str:
+    """What a reader sees, which is the only thing a table promises."""
+    screen = StringIO()
+    Console(file=screen, width=200).print(built)
+    return screen.getvalue()
 
 
-def test_best_follows_the_declared_direction() -> None:
-    """higher_is_better=True: a lower value must not overwrite the best."""
-    history = MetricHistory({"val/label/f1": True})
+class Measured(L.LightningModule):
+    """All the bar asks of a module: numbers under the run's grammar, and which way each is better."""
 
-    history.observe("val/label/f1", 0.5)
-    history.observe("val/label/f1", 0.7)
-    history.observe("val/label/f1", 0.6)
+    def __init__(self, accuracies: Sequence[float] = (0.5, 0.8)) -> None:
+        super().__init__()
+        self.layer = nn.Linear(1, 1)
+        self.accuracies = accuracies
 
-    assert history.best["val/label/f1"] == pytest.approx(0.7)
-    assert history.best_deltas["val/label/f1"] == pytest.approx(0.2)
+    def metric_directions(self) -> dict[str, bool | None]:
+        return {"label/accuracy": True}
 
+    def training_step(self, batch: Sequence[torch.Tensor], index: int) -> torch.Tensor:
+        loss: torch.Tensor = self.layer(batch[0]).mean()
+        self.log(str(LOSS), loss, on_step=False, on_epoch=True, prog_bar=True)
+        return loss
 
-def test_what_the_module_does_not_declare_is_read_as_a_loss() -> None:
-    """Metrics are declared and losses are not, so lower is knowledge here rather than a guess.
+    def validation_step(self, batch: Sequence[torch.Tensor], index: int) -> None:
+        return None
 
-    It holds for a loss part and for a term a decorated model adds at runtime
-    alike — neither has to be announced for its best to be tracked.
-    """
-    history = MetricHistory({"val/label/f1": True})
+    def on_validation_epoch_end(self) -> None:
+        self.log(str(ACCURACY), self.accuracies[min(self.current_epoch, len(self.accuracies) - 1)])
 
-    assert history.direction("train/loss") == "min"
-    assert history.direction("train/label/ce") == "min"
-    assert history.direction("train/label/kl") == "min"
+    def on_train_epoch_end(self) -> None:
+        self.log(str(MetricKey(Stage.TRAIN, "accuracy", task="label")), 0.6)
 
-    history.observe("train/label/ce", 1.0)
-    history.observe("train/label/ce", 0.4)
+    def test_step(self, batch: Sequence[torch.Tensor], index: int) -> None:
+        return None
 
-    assert history.best["train/label/ce"] == pytest.approx(0.4)
+    def on_test_epoch_end(self) -> None:
+        self.log(str(MetricKey(Stage.TEST, "accuracy", task="label")), 0.75)
 
-
-def test_a_metric_declared_directionless_still_tracks_no_best() -> None:
-    """The half of the rule doing real work: a confusion matrix has no better side to show."""
-    history = MetricHistory({"val/label/confusion_matrix": None})
-
-    history.observe("val/label/confusion_matrix", 0.5)
-    history.observe("val/label/confusion_matrix", 0.9)
-
-    assert "val/label/confusion_matrix" not in history.best
+    def configure_optimizers(self) -> SGD:
+        return SGD(self.parameters(), lr=0.1)
 
 
-@pytest.fixture(scope="module")
-def after_a_run() -> MetricsProgressBar:
-    """The bar of a finished fit-and-test, so both claims read one run rather than two."""
-    from functools import partial
+def rows() -> DataLoader[tuple[torch.Tensor, ...]]:
+    return DataLoader(TensorDataset(torch.ones(4, 1)), batch_size=2)
 
-    import torch
 
-    from src.training import TrainingData, TrainingModule
-    from tests.support.entities import a_task
-    from tests.support.fakes import a_composite
-    from tests.support.tables import in_memory_pipeline
+class TestHistory:
+    def test_it_holds_what_a_measurement_last_said(self) -> None:
+        history = MetricHistory()
 
-    task = a_task()
-    module = TrainingModule(
-        model=a_composite(2),
-        tasks=[task],
-        optimizer_factory=partial(torch.optim.SGD, lr=0.1),
+        history.observe(ACCURACY, 0.5)
+
+        assert history.current[ACCURACY] == 0.5
+
+    def test_a_measurement_that_moved_says_how_far(self) -> None:
+        history = MetricHistory()
+
+        history.observe(ACCURACY, 0.5)
+        history.observe(ACCURACY, 0.8)
+
+        assert history.moves[ACCURACY] == pytest.approx(0.3)
+
+    @pytest.mark.parametrize(
+        ("declared", "best"),
+        [pytest.param(True, 0.8, id="higher is better"), pytest.param(False, 0.5, id="lower is better")],
     )
-    data_module, _ = in_memory_pipeline()
-    data = TrainingData(data_module, batch_size=2)
-    bar = MetricsProgressBar()
-    trainer = quiet_trainer(callbacks=[bar], enable_progress_bar=True)
+    def test_the_best_of_a_measurement_is_the_best_by_its_own_direction(self, declared: bool, best: float) -> None:
+        history = MetricHistory({ACCURACY.series: declared})
 
-    trainer.fit(module, datamodule=data)
-    trainer.test(module, datamodule=data)
-    return bar
+        history.observe(ACCURACY, 0.5)
+        history.observe(ACCURACY, 0.8)
 
+        assert history.best[ACCURACY] == best
 
-def test_a_run_with_the_bar_fits_and_tests_without_a_tty(after_a_run: MetricsProgressBar) -> None:
-    """Rich disables itself off-tty; the bar must survive a full fit+test regardless."""
-    assert after_a_run is not None
+    def test_a_measurement_with_no_better_direction_keeps_no_best(self) -> None:
+        """A confusion matrix is not improved, it is read; a best of one would be a number that lies."""
+        history = MetricHistory({ACCURACY.series: None})
 
+        history.observe(ACCURACY, 0.5)
 
-def test_the_table_sees_every_stage_the_run_reported(after_a_run: MetricsProgressBar) -> None:
-    """The table has a column per stage, and only `train/loss` is logged with `prog_bar=True`.
+        assert ACCURACY not in history.best
 
-    Fed from the bar's own `get_metrics` it would show that one value and leave
-    Val and Test permanently blank — measured, empty at both.
-    """
-    seen = set(after_a_run.history.current)
+    def test_what_nobody_declares_is_a_loss(self) -> None:
+        """The objective is logged by the loop itself and measured by no metric, so it declares nothing."""
+        history = MetricHistory({ACCURACY.series: True})
 
-    assert {"train/loss", "val/loss", "test/loss"} <= seen
+        history.observe(LOSS, 0.9)
+        history.observe(LOSS, 0.4)
 
+        assert history.best[LOSS] == 0.4
 
-def test_the_finished_table_shows_train_and_val_beside_test(after_a_run: MetricsProgressBar) -> None:
-    """A Test column means nothing alone — it is there to be read against what training reached.
+    def test_a_second_declaration_adds_to_the_first_rather_than_replacing_it(self) -> None:
+        """`setup` runs again for the test stage, and a module may answer for a different set of tasks
+        there; replacing would leave what the fit measured with no direction and a backwards arrow."""
+        history = MetricHistory({ACCURACY.series: True})
 
-    Lightning empties `callback_metrics` between `fit` and `test`, so a table built
-    from the keys of one refresh blanks Train and Val exactly when Test arrives.
-    """
-    table = after_a_run.table()
-    series = [str(cell) for cell in table.columns[0].cells]
-    row = series.index("loss")
-    values = {column.header: str(list(column.cells)[row]) for column in table.columns[1:]}
+        history.declare({LOSS.series: False})
 
-    assert values["Train"], f"the Train cell is blank: {values}"
-    assert values["Val"], f"the Val cell is blank: {values}"
-    assert values["Test"], f"the Test cell is blank: {values}"
+        assert history.better_higher(ACCURACY) is True
+        assert history.better_higher(LOSS) is False
 
 
-def test_a_loss_part_gets_a_best_like_the_total_it_belongs_to(after_a_run: MetricsProgressBar) -> None:
-    """The optimizer descends the weighted sum of exactly these parts, so lower is knowledge, not a guess.
+class TestTable:
+    def test_every_stage_of_one_measurement_shares_a_row(self) -> None:
+        history = MetricHistory({ACCURACY.series: True})
+        history.observe(ACCURACY, 0.5)
+        history.observe(MetricKey(Stage.TEST, "accuracy", task="label"), 0.75)
 
-    Left without one, a part would sit beside a total that has a best and show
-    none — which reads as "this one has no direction" rather than "nobody said".
-    """
-    assert after_a_run.history.direction("train/label/ce") == "min"
-    assert "train/label/ce" in after_a_run.history.best
+        text = rendered(table(history))
+
+        assert "label/accuracy" in text
+        assert text.count("label/accuracy") == 1, "one series is one row, whatever measured it"
+        assert "0.5000" in text and "0.7500" in text
+
+    def test_a_measurement_that_moved_shows_which_way(self) -> None:
+        history = MetricHistory({ACCURACY.series: True})
+        history.observe(ACCURACY, 0.5)
+        history.observe(ACCURACY, 0.8)
+
+        text = rendered(table(history))
+
+        assert "▲" in text and "0.3000" in text
+
+    def test_the_stages_are_named_as_columns_and_only_repeated_ones_carry_a_best(self) -> None:
+        """Test is one pass after the fit: a best of a single reading is that reading, said twice."""
+        text = rendered(table(MetricHistory()))
+
+        assert "Best (train)" in text and "Best (val)" in text
+        assert "Best (test)" not in text
 
 
-def test_nothing_but_a_loss_arrives_undeclared(after_a_run: MetricsProgressBar) -> None:
-    """The premise behind reading undeclared as `min`, pinned to the keys that rely on it.
+class TestTheBar:
+    def test_it_draws_the_table_under_the_bar_while_the_run_goes(self) -> None:
+        screen = StringIO()
+        bar = MetricsProgressBar(console_kwargs={"file": screen, "force_terminal": True, "width": 200})
+        L.Trainer(max_epochs=1, callbacks=[bar], logger=False, enable_checkpointing=False, accelerator="cpu").fit(
+            Measured(), train_dataloaders=rows(), val_dataloaders=rows()
+        )
 
-    A fourth kind of scalar reaching the table would be signed as a loss in
-    silence. Naming them here makes that a red test instead.
-    """
-    module = after_a_run.trainer.lightning_module
-    assert isinstance(module, DeclaresMetricDirections)
-    undeclared = set(after_a_run.history.current) - set(module.metric_directions())
+        assert "label/accuracy" in screen.getvalue()
 
-    assert undeclared == {
-        "train/loss",
-        "val/loss",
-        "test/loss",
-        "train/label/ce",
-        "val/label/ce",
-        "test/label/ce",
-    }
+    def test_nothing_is_shown_beside_the_bar_that_the_table_under_it_already_shows(self, tmp_path: Path) -> None:
+        """A number twice in one live region is a number a reader has to check against itself.
 
+        A logger is given so that Lightning has its own answer to offer — the version it would show as
+        ``v_num`` — and the module asks for its loss beside the bar, so both halves of what is dropped
+        are really on offer here.
+        """
+        bar, module = MetricsProgressBar(), Measured()
+        trainer = L.Trainer(
+            max_epochs=1,
+            callbacks=[bar],
+            logger=CSVLogger(tmp_path),
+            enable_checkpointing=False,
+            accelerator="cpu",
+        )
+        trainer.fit(module, rows(), rows())
 
-def test_a_stage_less_observation_never_becomes_a_row_of_the_table() -> None:
-    """A key with no stage has no series to sit under: ``epoch`` is dropped on the Lightning path by
-    ``row_key``, and the table must drop it on the public path too — hand-splitting the key at the
-    separator had turned it into a row with an empty name."""
-    bar = MetricsProgressBar()
-    bar.history.observe("epoch", 3.0)
-    bar.history.observe("val/label/ce", 0.5)
+        assert str(LOSS) in trainer.progress_bar_metrics, "the module did ask for one to be shown"
+        assert bar.get_metrics(trainer, module) == {}
 
-    series = [str(cell) for cell in bar.table().columns[0].cells]
+    def test_it_takes_the_direction_of_each_measurement_from_the_module(self) -> None:
+        """Declared `higher_is_better`, never guessed from a name: a guess shows the wrong best."""
+        bar = MetricsProgressBar(console_kwargs={"file": StringIO(), "width": 200})
+        L.Trainer(max_epochs=2, callbacks=[bar], logger=False, enable_checkpointing=False, accelerator="cpu").fit(
+            Measured(accuracies=(0.8, 0.5)), train_dataloaders=rows(), val_dataloaders=rows()
+        )
 
-    assert series == ["label/ce"]
+        assert bar.history.best[ACCURACY] == pytest.approx(0.8), "an accuracy that fell kept the better epoch"
+
+    def test_the_test_reading_is_taken_in_after_the_numbers_that_make_it(self) -> None:
+        """Nothing refreshes once a test epoch has ended, so the last column would arrive to an empty table."""
+        bar = MetricsProgressBar(console_kwargs={"file": StringIO(), "width": 200})
+        L.Trainer(callbacks=[bar], logger=False, enable_checkpointing=False, accelerator="cpu").test(
+            Measured(), dataloaders=rows()
+        )
+
+        assert bar.history.current[MetricKey(Stage.TEST, "accuracy", task="label")] == pytest.approx(0.75)
+
+    def test_the_last_epochs_readings_are_taken_in_before_the_display_stops(self) -> None:
+        """A module reports its epoch after every callback has seen the end of one, so a stage's last
+        reading is not logged yet when the last hook of that stage runs — and the fit ends on it."""
+        bar = MetricsProgressBar(console_kwargs={"file": StringIO(), "width": 200})
+        L.Trainer(max_epochs=1, callbacks=[bar], logger=False, enable_checkpointing=False, accelerator="cpu").fit(
+            Measured(), train_dataloaders=rows(), val_dataloaders=rows()
+        )
+
+        assert bar.history.current[MetricKey(Stage.TRAIN, "accuracy", task="label")] == pytest.approx(0.6)
+
+    def test_what_the_fit_showed_is_still_there_when_the_test_column_arrives(self) -> None:
+        """Lightning empties its own metrics between the two, and those columns are what test is read against."""
+        bar = MetricsProgressBar(console_kwargs={"file": StringIO(), "width": 200})
+        run = L.Trainer(max_epochs=1, callbacks=[bar], logger=False, enable_checkpointing=False, accelerator="cpu")
+        measured = Measured()
+        run.fit(measured, train_dataloaders=rows(), val_dataloaders=rows())
+
+        run.test(measured, dataloaders=rows())
+
+        shown = rendered(table(bar.history))
+        assert "0.5000" in shown and "0.7500" in shown
+
+    def test_only_the_rows_a_run_asked_to_see(self) -> None:
+        bar = MetricsProgressBar(metric_filters=["accuracy"], console_kwargs={"file": StringIO(), "width": 200})
+        L.Trainer(max_epochs=1, callbacks=[bar], logger=False, enable_checkpointing=False, accelerator="cpu").fit(
+            Measured(), train_dataloaders=rows(), val_dataloaders=rows()
+        )
+
+        assert ACCURACY in bar.history.current and LOSS not in bar.history.current

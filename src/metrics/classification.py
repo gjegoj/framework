@@ -1,120 +1,57 @@
-"""Classification metrics whose computed value is an artifact rather than a number."""
+"""The classification reading whose value means an image rather than a number."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import Any, cast
 
-import torch
-from torchmetrics import ROC, ConfusionMatrix, PrecisionRecallCurve
+import torchmetrics
+from torch import Tensor
 
-from src.metrics.adapters import WrappedMetric
-from src.metrics.entities import Curve, Matrix
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from torch import Tensor
-    from torchmetrics import Metric
-
-_BINARY = "binary"
-_MULTILABEL = "multilabel"
+from src.core import Matrix, Semantics
+from src.metrics.registry import metric_registry
 
 
-class ClassificationArtifactMetric(WrappedMetric):
-    """A torchmetrics classification metric, sized by the facts its kind offers.
+@metric_registry.register("confusion_matrix")
+class ConfusionMatrix(torchmetrics.Metric):
+    """How often each class was taken for each other, as a value a tracker can draw.
 
-    The facts are *named* in this signature rather than swept into ``**kwargs``, because
-    a metric receives them by signature (``fill_signature``, ADR-0004), and ``**kwargs``
-    names nothing.
-    All three are handed on: each wrapped class dispatches on ``task`` and ignores the
-    count that does not apply. Subclasses say which torchmetrics class does the arithmetic
-    (``inner_type``) and what its value means (``compute``).
+    torchmetrics counts; what the counts *mean* is said here, because the library has no place to say
+    it: its classes subclass one another for shared state rather than for shared meaning
+    (``JaccardIndex`` extends ``ConfusionMatrix``), so nothing keyed on that hierarchy would hold.
+
+    The counting metric is held rather than inherited: torchmetrics' task wrappers dispatch in
+    ``__new__`` and return a class of their own, so a subclass of one is never the class that runs.
+    Holding it leaves this class without state of its own, which is also what keeps a collection from
+    folding it into another metric's compute group — measured on torchmetrics 1.9.0, a metric with no
+    state is never grouped.
     """
-
-    inner_type: ClassVar[Callable[..., Metric]]
-    higher_is_better = None
 
     def __init__(
         self,
-        task: str,
+        semantics: Semantics,
         num_classes: int | None = None,
         num_labels: int | None = None,
-        **kwargs: Any,
+        **options: Any,
     ) -> None:
-        build = type(self).inner_type
-        super().__init__(build(task=task, num_classes=num_classes, num_labels=num_labels, **kwargs))
-        self._task = task
-
-
-class PrecisionRecallMetric(ClassificationArtifactMetric):
-    """The precision-recall curve of a classification task, drawn with recall on x.
-
-    PR and ROC compute the same geometry with the opposite meaning —
-    ``(precision, recall, _)`` against ``(fpr, tpr, _)`` — so which tensor is which axis
-    is said by the class that knows the metric, never read off the tuple's order. Guessed,
-    the two would draw as mirror images of one another, and no chart shows that.
-    """
-
-    inner_type = PrecisionRecallCurve
-
-    def compute(self) -> Curve:
-        precision, recall, _ = self.inner.compute()
-        return Curve(
-            x=_lines(recall),
-            y=_lines(precision),
-            xaxis="Recall",
-            yaxis="Precision",
-            positive_only=self._task == _BINARY,
+        if semantics is Semantics.MULTILABEL:
+            raise ValueError(
+                "A multilabel confusion matrix is one small matrix per label, which draws as nothing; "
+                "drop 'confusion_matrix' from this task's metrics."
+            )
+        super().__init__()
+        # torchmetrics types this argument as a Literal of the three words ``Semantics`` *is*, so the
+        # member passes at runtime and only a type checker needs telling.
+        self.counts = torchmetrics.ConfusionMatrix(
+            task=cast(Any, semantics), num_classes=num_classes, num_labels=num_labels, **options
         )
 
+    def update(self, predictions: Tensor, targets: Tensor) -> None:
+        self.counts.update(predictions, targets)
 
-class RocMetric(ClassificationArtifactMetric):
-    """The receiver operating characteristic of a classification task, with FPR on x.
+    def compute(self) -> Matrix:
+        return Matrix(self.counts.compute(), xaxis="Predicted", yaxis="True")
 
-    The mirror of ``PrecisionRecallMetric``, and the reason both name their axes; see there.
-    """
-
-    inner_type = ROC
-
-    def compute(self) -> Curve:
-        false_positive, true_positive, _ = self.inner.compute()
-        return Curve(
-            x=_lines(false_positive),
-            y=_lines(true_positive),
-            xaxis="FPR",
-            yaxis="TPR",
-            positive_only=self._task == _BINARY,
-        )
-
-
-class ConfusionMatrixMetric(ClassificationArtifactMetric):
-    """The confusion matrix of a classification task, with its axes named.
-
-    A multilabel run computes ``[L, 2, 2]`` — one small matrix per label — which is no
-    single plot. Publishing nothing is the honest answer there, and it is settled from the
-    declared task rather than from the computed shape: whether this run draws is known
-    before the first epoch, and a value that publishes nothing leaves quietly rather than
-    warning every epoch about a shape nobody can change.
-    """
-
-    inner_type = ConfusionMatrix
-
-    def compute(self) -> Matrix | None:
-        if self._task == _MULTILABEL:
-            return None
-        # Labels left open: the class space belongs to the task, and the router fills it in.
-        return Matrix(value=self.inner.compute(), xaxis="Predicted", yaxis="True")
-
-
-def _lines(values: Any) -> tuple[Tensor, ...]:
-    """One tensor per plotted line, whatever shape torchmetrics chose.
-
-    A binary metric computes one tensor and a multiclass one a list per class — or a
-    stacked ``[C, points]`` tensor where the thresholds were pinned, since equal-length
-    series can share one array.
-    """
-    if isinstance(values, list):
-        return tuple(values)
-    if isinstance(values, torch.Tensor) and values.ndim == 2:
-        return tuple(values)
-    return (values,)
+    def reset(self) -> None:
+        # Measured on torchmetrics 1.9.0: `Metric.reset` clears its own state and no child metric's.
+        self.counts.reset()
+        super().reset()

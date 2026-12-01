@@ -1,179 +1,248 @@
-"""What the entry point shows before it hands a config on, and what it lets through."""
+"""The entry point: what a command line composes is what the run is built from.
+
+Hydra's own composition is exercised for real — the groups, the example, the overrides — while what it
+composes into is stubbed, because everything below has its own tests and none of them needs a fit here.
+"""
 
 from __future__ import annotations
 
+import sys
 import warnings
 from io import StringIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
 import pytest
-from hydra import compose, initialize_config_dir
-from lightning.fabric.utilities.warnings import PossibleUserWarning
-from omegaconf import OmegaConf
-from pydantic import ValidationError
+from omegaconf import MissingMandatoryValue, OmegaConf
 from rich.console import Console
 
-from src.cli import CONFIG_DIRECTORY, main, show_config, silence_third_party_notices
-from tests.support.datasets import TABLE_NAME
-
-if TYPE_CHECKING:
-    from omegaconf import DictConfig
-
-
-def test_the_config_directory_is_the_one_holding_the_groups_a_run_composes() -> None:
-    """An absolute path is returned verbatim by Hydra, so a wrong one fails only at run time.
-
-    Nothing else checks it: every test below builds its mapping in memory, and the run
-    that would notice is an e2e one. A path off by a single directory therefore reaches
-    users as "Cannot find primary config 'config'" and nothing sooner.
-    """
-    groups = Path(CONFIG_DIRECTORY)
-
-    assert (groups / "config.yaml").is_file()
-    assert (groups / "experiment").is_dir()
+from src import cli
+from src.config import ExperimentConfig
+from src.export import Manifest
+from src.export.manifest import ArtifactRecord
+from src.export.verification import Parity
 
 
-def composed() -> DictConfig:
-    """A config shaped like a real one: shared values reached through interpolation."""
-    return OmegaConf.create(
-        {
-            "lr": 3.0e-4,
-            "image_size": [224, 224],
-            "optimizer": {"name": "adamw", "lr": "${lr}"},
-            "transforms": {"train": {"height": "${image_size.0}"}},
-        }
+def _ran(started: dict[str, Any], experiment: Any) -> Manifest:
+    """A run answers with what it shipped; this one ships nothing, which is what `export: none` means."""
+    started.setdefault("ran", experiment)
+    return Manifest(inputs=(), outputs=(), artifacts=())
+
+
+def drawn(manifest: Manifest) -> str:
+    screen = Console(width=200, record=True)
+    screen.print(cli.table_for(manifest))
+    return screen.export_text()
+
+
+def test_what_a_run_shipped_is_shown_with_how_far_each_artifact_stood_from_the_model() -> None:
+    """The legacy report's job, done in the layer that may draw: the export owns no presentation, and a
+    verdict that existed only as printed text could not be asserted or sent anywhere else."""
+    parity = Parity(allowance_used=0.25, difference=3.5e-5, batches=(2, 1))
+    artifact = ArtifactRecord(
+        artifact="model.onnx",
+        travels_with=("model.onnx.data",),
+        written_by="OnnxExporter",
+        details={},
+        parity=parity,
     )
 
+    shown = drawn(Manifest(inputs=(), outputs=(), artifacts=(artifact,)))
 
-def test_the_shown_config_is_yaml_rather_than_a_rendered_object(capsys: pytest.CaptureFixture[str]) -> None:
-    """A config is YAML, so what reaches the screen has to be pasteable back into a file."""
-    show_config({"model": {"name": "timm", "pretrained": False}})
-
-    shown = capsys.readouterr().out
-
-    assert "model:" in shown
-    assert "name: timm" in shown
-    assert "{'model'" not in shown
+    assert "model.onnx" in shown
+    assert "model.onnx.data" in shown, "what it does not travel without"
+    assert "2, 1" in shown, "the batch sizes it was proven at"
+    assert "3.50e-05" in shown
+    assert "25.0%" in shown, "the share of its allowance, which is what the refusal is made of"
 
 
-def test_the_shown_config_carries_the_values_a_run_read_not_the_references(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Hydra archives the composed config with `${lr}` intact, so this is the only place the numbers appear."""
-    resolved = cast("dict[str, Any]", OmegaConf.to_container(composed(), resolve=True))
+def test_every_number_is_shown_under_the_column_that_names_it() -> None:
+    """Asserting that a value appears *somewhere* in the render cannot tell one column from another, so
+    the two numbers could be printed under each other's heading and every such assertion would hold."""
+    artifact = ArtifactRecord(
+        artifact="model.onnx",
+        travels_with=("model.onnx.data",),
+        written_by="OnnxExporter",
+        details={},
+        parity=Parity(allowance_used=0.25, difference=3.5e-5, batches=(2, 1)),
+    )
 
-    show_config(resolved)
+    built = cli.table_for(Manifest(inputs=(), outputs=(), artifacts=(artifact,)))
 
-    shown = capsys.readouterr().out
-    assert "${" not in shown
-    assert shown.count("0.0003") == 2
-    assert "height: 224" in shown
+    assert {one.header: list(one.cells) for one in built.columns} == {
+        "Artifact": ["model.onnx"],
+        "Travels with": ["model.onnx.data"],
+        "Proven at": ["2, 1"],
+        "Worst difference": ["3.50e-05"],
+        "Of its allowance": ["25.0%"],
+    }
 
 
-def test_a_list_of_numbers_stays_on_its_own_line(capsys: pytest.CaptureFixture[str]) -> None:
-    """A config read on screen has to be short enough to read; block style triples every such line.
+def test_an_artifact_nothing_compared_says_so_where_its_numbers_would_be() -> None:
+    """A run may declare `verify: false`; a blank there would read as a comparison that found nothing."""
+    artifact = ArtifactRecord(
+        artifact="model.param", travels_with=("model.bin",), written_by="NcnnExporter", details={}, parity=None
+    )
 
-    This is a rule about shape — a collection holding no collections stays inline —
-    rather than a list of key names that would have to be kept in step with the config.
+    built = cli.table_for(Manifest(inputs=(), outputs=(), artifacts=(artifact,)))
+
+    assert {one.header: list(one.cells) for one in built.columns} == {
+        "Artifact": ["model.param"],
+        "Travels with": ["model.bin"],
+        "Proven at": ["not verified"],
+        "Worst difference": ["—"],
+        "Of its allowance": ["—"],
+    }
+
+
+def test_an_artifact_that_travels_alone_says_so_rather_than_leaving_a_blank() -> None:
+    artifact = ArtifactRecord(
+        artifact="model.pt2", travels_with=(), written_by="Pt2Exporter", details={}, parity=Parity(0.0, 0.0, (2, 1))
+    )
+
+    assert "nothing" in drawn(Manifest(inputs=(), outputs=(), artifacts=(artifact,)))
+
+
+def test_a_run_that_shipped_something_ends_by_showing_what(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The table is the point of drawing it here: a run that wrote artifacts says so where a person is.
+
+    Through a console of its own rather than the captured stream: rich's global one is shared with the
+    libraries a run is built on, and what it is pointed at depends on whatever ran before this.
     """
-    show_config({"mean": [0.485, 0.456, 0.406], "transforms": {"train": [{"name": "resize", "height": 224}]}})
+    screen = Console(width=200, record=True, file=StringIO())
+    monkeypatch.setattr(cli, "console", lambda: screen)
+    artifact = ArtifactRecord(
+        artifact="model.onnx", travels_with=(), written_by="OnnxExporter", details={}, parity=Parity(0.1, 1e-6, (2, 1))
+    )
+    monkeypatch.setattr(cli, "build", lambda config: None)
+    monkeypatch.setattr(cli, "run", lambda experiment: Manifest(inputs=(), outputs=(), artifacts=(artifact,)))
+    monkeypatch.setattr(sys, "argv", ["main.py", "experiment=examples/classification", f"hydra.run.dir={tmp_path}"])
 
-    shown = capsys.readouterr().out
+    cli.main()
 
-    assert "mean: [0.485, 0.456, 0.406]" in shown
-    assert "height: 224" in shown  # the nested mapping still gets a line of its own
-
-
-def test_a_config_that_is_refused_is_shown_anyway(capsys: pytest.CaptureFixture[str]) -> None:
-    """The refused config is the one worth reading, and the refusal names a key without its surroundings."""
-    with pytest.raises(ValidationError):
-        main.__wrapped__(OmegaConf.create({"lr": 3.0e-4, "model": {"name": "timm"}}))
-
-    assert "lr: 0.0003" in capsys.readouterr().out
+    assert "model.onnx" in screen.export_text()
 
 
-def test_main_runs_the_composed_experiment_through_fit_and_test(dataset_root: Path) -> None:
-    """Past the shown config: the shipped groups compose into a run that trains, tests and logs under the run's home.
+def test_a_collection_holding_no_collection_is_shown_on_one_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What a reader takes in at a glance: a size, a vocabulary and a pair of statistics, each one line.
 
-    The overrides are the ones a user types — a source, a task, a size, a home — and nothing
-    below ``main`` is stubbed, so this is the path ``uv run main.py`` takes.
+    A declaration is mostly small collections — two sides of an image, three channel means, a class per
+    index — and written a value to a line they push everything that matters off the screen. Nested
+    collections keep the block form, because that is the shape a reader navigates by.
     """
-    home = dataset_root / "run"
-    with initialize_config_dir(version_base=None, config_dir=CONFIG_DIRECTORY):
-        composed = compose(
-            config_name="config",
-            overrides=[
-                f"data.source={dataset_root / TABLE_NAME}",
-                f"+data.inputs.image.loader.root={dataset_root}",
-                "data.split={train:0.5,val:0.25,test:0.25}",
-                "+tasks.label.kind=classification",
-                "+tasks.label.target=label",
-                "+tasks.label.classes={0:cat,1:dog}",
-                "model.pretrained=false",
-                "epochs=1",
-                "batch_size=2",
-                "image_size=[16,16]",
-                f"run.directory={home}",
-                "trainer.accelerator=cpu",
-                "trainer.devices=1",
-                "+trainer.enable_progress_bar=false",
-                "+trainer.enable_model_summary=false",
-            ],
-        )
+    screen = Console(width=200, record=True)
+    monkeypatch.setattr(cli, "console", lambda: screen)
 
-    main.__wrapped__(composed)
+    cli.show(OmegaConf.create({"preprocessing": {"image_size": [224, 224], "classes": {0: "cat", 1: "dog"}}}))
 
-    logged = list(home.rglob("metrics.csv"))
-    assert logged, "Lightning's own logger writes the run's metrics under the run's home"
-    assert "test/label/ce" in logged[0].read_text()  # the loss part every classification run logs at test
+    shown = screen.export_text()
+    assert "image_size: [224, 224]" in shown
+    assert "classes: {0: cat, 1: dog}" in shown
+    assert "preprocessing:" in shown, "and what holds them is still a block a reader navigates by"
 
 
-def raised(*notices: tuple[str, type[Warning]]) -> list[str]:
-    """The notices that survive the filter, raised inside a scope that restores it after."""
+def test_a_declaration_too_wide_for_the_panel_is_folded_rather_than_cropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compact is worth nothing if it costs the middle of a line: rich crops what a panel cannot fit.
+
+    Every value, not the last one: measured at this width, a dump wrapped to PyYAML's own default loses
+    three of these eight, and one wrapped to the panel but cropped rather than folded loses one — the
+    soft limit lets a line overhang by a token. A test naming only the tail is green through both.
+    """
+    knobs = {f"knob_{index}": index for index in range(8)}
+    screen = Console(width=60, record=True)
+    monkeypatch.setattr(cli, "console", lambda: screen)
+
+    cli.show(OmegaConf.create({"trainer": knobs}))
+
+    shown = screen.export_text()
+    assert [knob for knob, value in knobs.items() if f"{knob}: {value}" not in shown] == []
+
+
+@pytest.mark.parametrize(
+    ("message", "category"),
+    [
+        pytest.param(
+            "`isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and "
+            "treespec.is_leaf()` instead.",
+            FutureWarning,
+            id="pytree",
+        ),
+        pytest.param(
+            "You have overridden `on_after_batch_transfer` in `LightningModule` but have passed in a "
+            "`LightningDataModule`. It will use the implementation from `LightningModule` instance.",
+            UserWarning,
+            id="hook",
+        ),
+        pytest.param(
+            "3 NaN values found in confusion matrix have been replaced with zeros.",
+            UserWarning,
+            id="empty rows of a confusion matrix",
+        ),
+    ],
+)
+def test_each_silenced_notice_is_a_notice_these_libraries_actually_write(message: str, category: type[Warning]) -> None:
+    """A filter whose pattern matches nothing is not an error: it is silent, and so is its absence.
+
+    The notices are quoted as the libraries write them today, so a typo in a pattern is caught here.
+    What this cannot catch is the other direction — a library rewording its own notice makes the filter
+    dead rather than wrong, and the line then goes back to being printed, which is the safe failure.
+    """
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        silence_third_party_notices()
-        for message, category in notices:
-            warnings.warn(message, category, stacklevel=1)
-    return [str(entry.message) for entry in caught]
+        cli.silence_third_party_notices()
+        warnings.warn(message, category, stacklevel=1)
+
+    assert [str(one.message) for one in caught] == []
 
 
-def test_the_notice_about_one_library_calling_another_is_dropped() -> None:
-    """Traced to `CombinedLoader.__init__`, so it arrives on every run whatever the data — and cannot be acted on."""
-    survivors = raised(
-        ("`isinstance(treespec, LeafSpec)` is deprecated, use `treespec.is_leaf()` instead.", FutureWarning),
+def test_a_notice_a_run_can_act_on_is_left_where_a_reader_can_see_it() -> None:
+    """The filters name messages, not categories: what a library says about this run's own declaration stays."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cli.silence_third_party_notices()
+        warnings.warn("'pin_memory' argument is set as true but not supported on MPS now", UserWarning, stacklevel=1)
+
+    assert len(caught) == 1
+
+
+def test_the_configs_directory_is_found_by_absolute_path() -> None:
+    """Both entry points share it, so a run started from anywhere composes the same groups — and a
+    relative path satisfies the file check too, as long as the tests happen to run from the repository."""
+    assert Path(cli.CONFIG_DIRECTORY).is_absolute()
+    assert (Path(cli.CONFIG_DIRECTORY) / "config.yaml").exists()
+
+
+def test_a_command_line_composes_a_declaration_and_hands_it_to_a_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    started: dict[str, Any] = {}
+    monkeypatch.setattr(cli, "build", lambda config: started.setdefault("built", config))
+    monkeypatch.setattr(cli, "run", lambda experiment: _ran(started, experiment))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["main.py", "experiment=examples/classification", "lr=0.05", f"hydra.run.dir={tmp_path}"],
     )
 
-    assert survivors == []
+    cli.main()
+
+    composed = started["built"]
+    assert isinstance(composed, ExperimentConfig)
+    assert composed.tasks["label"].target_column == "species", "the example was composed"
+    assert composed.lr == 0.05, "and the override applied"
+    assert started["ran"] is composed, "the run is started over the very thing that was built"
 
 
-def test_a_run_that_silently_skips_validation_still_says_so() -> None:
-    """`PossibleUserWarning` mixes speed tips with this, so the category is no shortcut for the filter."""
-    survivors = raised(
-        ("You defined a `validation_step` but have no `val_dataloader`. Skipping val loop.", PossibleUserWarning),
-        ("Your `val_dataloader`'s sampler has shuffling enabled.", PossibleUserWarning),
+def test_a_run_that_never_said_where_its_data_is_is_told_that(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """`data.source: ???` is a promise the root config makes; resolving it away would blame the file format."""
+    monkeypatch.setattr(cli, "build", lambda config: None)
+    # Hydra turns an escaping error into a printed message and exit(1); this asks for the error itself.
+    monkeypatch.setenv("HYDRA_FULL_ERROR", "1")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["main.py", "+tasks.t.kind=classification", "+tasks.t.target_column=species", f"hydra.run.dir={tmp_path}"],
     )
 
-    assert len(survivors) == 2
-
-
-def test_the_tips_about_this_runs_own_choices_still_arrive() -> None:
-    """Both answer to config we wrote, so hiding them would hide a decision rather than someone else's chatter."""
-    survivors = raised(
-        ("The 'train_dataloader' does not have many workers which may be a bottleneck.", PossibleUserWarning),
-        ("GPU available but not used. You can set it by doing `Trainer(accelerator='gpu')`.", PossibleUserWarning),
-    )
-
-    assert len(survivors) == 2
-
-
-def test_the_shown_config_goes_through_the_frameworks_one_console(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Rich reads the terminal once per console; a second one opened just for the banner can disagree
-    about the width with everything the run prints after it."""
-    drawn = StringIO()
-    monkeypatch.setattr("src.cli.console", lambda: Console(file=drawn, width=80))
-
-    show_config({"model": {"name": "timm"}})
-
-    assert "name: timm" in drawn.getvalue()
+    with pytest.raises(MissingMandatoryValue, match=r"data\.source"):
+        cli.main()

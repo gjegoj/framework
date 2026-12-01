@@ -1,67 +1,141 @@
-"""Shared base for single-part criteria — the extension point for wrapping any loss."""
+"""What a loss is here: raw outputs and a target in, a number and the name it reports under out."""
 
 from __future__ import annotations
 
-from typing import ClassVar
+import re
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from functools import cache
+from inspect import signature
+from typing import Any, ClassVar, cast, get_args
 
+import torch
 from torch import Tensor, nn
 
-from src.core.entities import Loss
-from src.core.ports import Criterion
+from src.core import LossOutput, Representation, drop_feature_axis
 
 
-def split_views(logits: Tensor, count: int, owner: str) -> tuple[Tensor, ...]:
-    """Validate a stacked ``[B, count, D]`` tensor and return its views.
+class Loss(nn.Module, ABC):
+    """One objective over raw outputs; activations belong to a task's postprocessing, never here.
 
-    Shared by the contrastive and ranking families, so a shape mistake names the criterion
-    instead of surfacing inside a torch loss.
+    A loss is an ``nn.Module`` because some of them hold parameters (angular margins keep class
+    prototypes), and those must be optimized and checkpointed with the run.
+
+    Attributes:
+        log_name: What this term is called in a report. It starts as the loss's own name and is replaced
+            by the name the declaration used, so a run reads `loss: dice` and finds `dice` in its metrics.
+        reads: What the head's numbers have to be for this objective to mean anything. Almost every one
+            of them reads a projection, which is why that is the default; an angular margin is added to
+            an angle and has nothing to add to anything else. The pair is checked where both are built.
+        reads_per_sample: How many answers of one sample this objective compares. Almost every one reads
+            the single answer a head makes, which is why that is the default; an objective learning from
+            the batch itself reads the pair a sample gave. Read where a head declared over several
+            streams meets it, which is the one place both numbers are known.
+        reads_soft_targets: Whether a target blended from two samples — what a mixing transform leaves
+            behind — is something this can compare. An objective scoring the one class a sample *is*
+            cannot, and says so here rather than discovering it on a batch. Declared by the objective
+            rather than read off the task: the same task under an ordinary cross-entropy blends
+            perfectly well, so nothing about the task settles it.
     """
-    if logits.dim() != 3 or logits.size(1) != count:
-        raise ValueError(f"{owner} expects stacked embeddings [B, {count}, D], got {tuple(logits.shape)}.")
-    return tuple(logits.unbind(dim=1))
 
+    reads: Representation = Representation.PROJECTED
+    reads_per_sample: int = 1
+    reads_soft_targets: bool = True
 
-class WrappedCriterion(Criterion):
-    """Base for criteria that wrap one torch loss and log it as one named part.
-
-    Wrap a module, subclass a composer: math ending in one tensor-in → tensor-out
-    ``nn.Module`` belongs here; a criterion composing other criteria subclasses
-    ``Criterion`` directly. The wrapped module is a registered submodule, so its parameters
-    train and its buffers move. Declare explicitly only parameters needing conversion (a
-    YAML list into a tensor) or a framework default; forward the rest through ``**kwargs``.
-    """
-
-    part_name: ClassVar[str]
-    """What this criterion's value logs as. Declared without a default because there is
-    no honest one — a part is named after what it computes."""
-
-    def __init__(self, loss: nn.Module) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        # Checked here rather than left to the annotation: a subclass that forgot it used
-        # to surface as an AttributeError inside the first `forward`, a thousand steps into
-        # a run, reading as a torch problem. Built from config, this fires at build time.
-        # An abstract intermediate sharing a `_prepare` names no part and is never built.
-        if not hasattr(type(self), "part_name"):
-            raise TypeError(
-                f"{type(self).__name__} declares no 'part_name', so its value would have no key to "
-                f"log under. Every wrapped criterion names the part it contributes — 'ce', 'dice'."
-            )
-        self._loss = loss
+        self.log_name = snake_case(type(self).__name__)
 
-    def forward(self, logits: Tensor, target: Tensor) -> Loss:
-        logits, target = self._prepare(logits, target)
-        value: Tensor = self._loss(logits, target)
-        return Loss.part(self.part_name, value)
+    @abstractmethod
+    def forward(self, outputs: Tensor, targets: Tensor) -> LossOutput:
+        """The objective, named, as one scalar."""
 
-    def _prepare(self, logits: Tensor, target: Tensor) -> tuple[Tensor, Tensor]:
-        """Shape/type hook applied before the wrapped loss; identity by default."""
-        return logits, target
+    def __call__(self, outputs: Tensor, targets: Tensor) -> LossOutput:
+        """Typed delegate to ``nn.Module.__call__``, so hooks run and the type survives."""
+        return cast(LossOutput, super().__call__(outputs, targets))
+
+    def reported(self, value: Tensor) -> LossOutput:
+        """This loss's number under its own name, which is how every leaf loss answers."""
+        return LossOutput.reported(self.log_name, value)
 
 
-def without_channel(logits: Tensor, target: Tensor) -> Tensor:
-    """``logits`` with its single channel dropped where ``target`` carries none.
+class TorchLoss(Loss):
+    """A loss torch or a library already implements, declared rather than written.
 
-    ``[B, 1]`` against ``[B]``, dense ``[B, 1, H, W]`` against ``[B, H, W]``: the channel is
-    squeezed so a silent broadcast cannot happen; matching shapes pass through.
+    A subclass states which module to compute with and, where the library insists on an argument, what
+    this framework defaults it to. Everything a run writes reaches that module verbatim — its own
+    documentation is the reference — and an argument the library declares as a tensor may be written as
+    a list, which is the only form a config file has.
+
+    Attributes:
+        module_type: The module this loss computes with.
+        defaults: Arguments the library requires and this framework answers for; a run overrides them.
+        squeezes_channel: Drop a width-one channel before comparing, for a loss whose target has none.
     """
-    return logits.squeeze(1) if logits.dim() == target.dim() + 1 else logits
+
+    module_type: ClassVar[type[nn.Module]]
+    defaults: ClassVar[Mapping[str, Any]] = {}
+    squeezes_channel: ClassVar[bool] = False
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__()
+        declared = {**self.defaults, **options}
+        wants_tensors = tensor_arguments(type(self))
+        self.module = self.module_type(
+            **{
+                name: torch.as_tensor(value, dtype=torch.float)
+                if name in wants_tensors and value is not None
+                else value
+                for name, value in declared.items()
+            }
+        )
+
+    def forward(self, outputs: Tensor, targets: Tensor) -> LossOutput:
+        if self.squeezes_channel:
+            outputs = aligned(outputs, targets)
+        return self.reported(cast(Tensor, self.module(outputs, targets)))
+
+
+@cache
+def tensor_arguments(loss: type[TorchLoss]) -> frozenset[str]:
+    """Constructor arguments the library itself declares as tensors — a per-class weight, and its like.
+
+    Read from the signature rather than listed here: the library is the one that knows, and a list of
+    ours would drift from it. Anything it declares as a list of numbers (smp's `classes`) stays a list.
+    """
+    try:
+        accepted = signature(loss.module_type, eval_str=True).parameters
+    except (TypeError, ValueError, NameError):
+        return frozenset()
+    return frozenset(
+        name
+        for name, parameter in accepted.items()
+        if parameter.annotation is Tensor or Tensor in get_args(parameter.annotation)
+    )
+
+
+def aligned(outputs: Tensor, targets: Tensor) -> Tensor:
+    """The head's output as its target is shaped: one value per position carries a feature axis, a target none."""
+    return drop_feature_axis(outputs) if outputs.ndim == targets.ndim + 1 else outputs
+
+
+def snake_case(name: str) -> str:
+    """`BinaryCrossEntropy` reads as `binary_cross_entropy`: a class name as a log key."""
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+class NamedLoss(Loss):
+    """A loss the framework did not write, reached by import path: called, and reported under its name.
+
+    The runtime half of what ``TorchLoss`` does declaratively — that one is told which module to build,
+    this one is handed one already built — so a `_target_` to any module comparing two tensors is a
+    complete declaration, and it reports under its own class name unless a run renames it.
+    """
+
+    def __init__(self, module: nn.Module) -> None:
+        super().__init__()
+        self.module = module
+        self.log_name = snake_case(type(module).__name__.removesuffix("Loss")) or "loss"
+
+    def forward(self, outputs: Tensor, targets: Tensor) -> LossOutput:
+        return self.reported(cast(Tensor, self.module(outputs, targets)))

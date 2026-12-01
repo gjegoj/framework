@@ -1,141 +1,125 @@
-"""What a run is about to train on: counted by the encoder that owns the column."""
+"""What a split holds: counted where the cells are labels, measured where they are numbers."""
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
-from src.core import DatasetFacts, Stage
-from src.data import (
-    LabelTargetEncoder,
-    MaskTargetEncoder,
-    MultiLabelTargetEncoder,
-    ScalarTargetEncoder,
-)
-from src.data.statistics import ClassDistribution, ValueDistribution, counted, measured
-from tests.support.tables import in_memory_pipeline
+from src.core import ClassDistribution
+from src.data.encoders.label import LabelEncoder, MultilabelEncoder
+from src.data.encoders.mask import MaskEncoder
+from src.data.statistics import counted, measured
+
+CLASSES = {0: "cat", 1: "dog", 2: "bird"}
 
 
-def test_a_class_the_split_never_produced_is_still_a_row() -> None:
-    """The single most useful line in a balance table is the class that is missing.
+class TestCounted:
+    def test_a_class_the_split_never_produced_is_a_row_rather_than_an_absence(self) -> None:
+        """It is the most useful line on the table: a vocabulary naming something the data lacks."""
+        assert counted(CLASSES, ["cat", "cat", "dog"]).counts == {"cat": 2, "dog": 1, "bird": 0}
 
-    Counting only what appeared would leave it out, and the column would look
-    healthy — a model that can never predict `rare` and a report that never
-    mentions it is how the problem survives to the end of a run.
-    """
-    encoder = LabelTargetEncoder(classes={0: "cat", 1: "dog", 2: "rare"})
-    encoder.fit(["cat", "dog", "dog"])
+    def test_a_label_outside_the_vocabulary_is_still_counted(self) -> None:
+        """The encoders refuse those when they are fitted; a report should not hide the diagnosis."""
+        assert counted(CLASSES, ["fish"]).counts["fish"] == 1
 
-    shown = encoder.distribution(["cat", "dog", "dog"])
+    def test_the_shares_are_of_what_was_counted(self) -> None:
+        shares = counted(CLASSES, ["cat", "dog"]).shares
 
-    assert isinstance(shown, ClassDistribution)
-    assert shown.counts == {"cat": 1, "dog": 2, "rare": 0}
-    assert shown.shares["rare"] == 0.0
+        assert shares == {"cat": 0.5, "dog": 0.5, "bird": 0.0}
 
-
-def test_a_multilabel_column_counts_labels_not_rows() -> None:
-    """A row carrying three labels is three counts, so the total exceeds the row count.
-
-    Which is exactly why the stage's size is carried separately rather than read
-    off these numbers.
-    """
-    encoder = MultiLabelTargetEncoder(classes={0: "a", 1: "b"})
-
-    shown = encoder.distribution(["a,b", "b"])
-
-    assert isinstance(shown, ClassDistribution)
-    assert shown.counts == {"a": 1, "b": 2}
-    assert shown.total == 3  # from two rows
+    def test_an_empty_column_divides_by_nothing_rather_than_failing(self) -> None:
+        assert set(counted(CLASSES, []).shares.values()) == {0.0}
 
 
-def test_a_numeric_column_is_measured_and_a_missing_cell_does_not_poison_it() -> None:
-    """One NaN would turn every statistic into nan, and the row would say nothing at all."""
-    shown = ScalarTargetEncoder().distribution([1.0, 2.0, 3.0, float("nan")])
+class TestMeasured:
+    def test_the_five_numbers_and_the_two_beside_them(self) -> None:
+        found = measured([1.0, 2.0, 3.0, 4.0])
 
-    assert isinstance(shown, ValueDistribution)
-    assert shown.count == 3  # against the stage's row count, this is the missing one
-    assert shown.median == pytest.approx(2.0)
-    assert shown.mean == pytest.approx(2.0)
+        assert found is not None
+        assert found.deviation == pytest.approx(1.2909944, abs=1e-6), "the sample deviation, not the population one"
+        assert (found.count, found.mean, found.minimum, found.maximum) == (4, 2.5, 1.0, 4.0)
+        assert (found.q25, found.median, found.q75) == (1.75, 2.5, 3.25)
 
+    def test_a_missing_cell_is_dropped_rather_than_turning_every_number_into_nothing(self) -> None:
+        found = measured([1.0, float("nan"), 3.0])
 
-def test_a_column_holding_no_number_is_not_described() -> None:
-    assert measured([float("nan")]) is None
+        assert found is not None
+        assert found.count == 2
+        assert not math.isnan(found.mean)
 
+    def test_a_column_holding_no_number_at_all_has_no_spread(self) -> None:
+        assert measured([float("nan")]) is None
+        assert measured([]) is None
 
-def test_an_encoder_that_does_not_describe_its_column_says_so_rather_than_vanishing() -> None:
-    """A base-class method returning `None` keeps the task in the report, where the reason can be
-    printed beside its name; an omitted method would make the column disappear.
-    """
+    def test_one_value_spreads_by_nothing_rather_than_by_a_nan(self) -> None:
+        found = measured([2.0])
 
-    class Opaque(ScalarTargetEncoder):
-        pass
-
-    assert Opaque().distribution([1.0]) is not None  # inherited, and it does describe
-
-
-def test_segmentation_counts_its_pixels(tmp_path: Path) -> None:
-    """Class imbalance in a mask is measured in pixels, and it is the imbalance a loss fights.
-
-    Measured cost: 0.88 ms per mask, so seconds for a whole dataset, once, before the first epoch.
-    """
-    import cv2
-
-    root = tmp_path
-    mask = np.zeros((4, 4), dtype=np.uint8)
-    mask[:1] = 1  # a quarter of the pixels are class 1
-    cv2.imwrite(str(root / "m.png"), mask)
-    encoder = MaskTargetEncoder(classes={0: "background", 1: "object"})
-
-    shown = encoder.distribution([str(root / "m.png")])
-
-    assert isinstance(shown, ClassDistribution)
-    assert shown.counts == {"background": 12, "object": 4}
-    assert shown.shares["object"] == pytest.approx(0.25)
+        assert found is not None
+        assert found.deviation == 0.0
 
 
-def test_a_mask_beyond_the_declared_classes_is_refused_by_name(tmp_path: Path) -> None:
-    """Left alone it surfaces as a shape error inside the loss, a thousand steps in."""
-    import cv2
+class TestEncodersDescribeTheirOwnColumn:
+    def test_one_label_per_row(self) -> None:
+        described = LabelEncoder(classes=CLASSES).distribution(["cat", "dog", "cat"])
 
-    root = tmp_path
-    mask = np.full((2, 2), 7, dtype=np.uint8)
-    cv2.imwrite(str(root / "m.png"), mask)
+        assert isinstance(described, ClassDistribution)
+        assert described.counts == {"cat": 2, "dog": 1, "bird": 0}
 
-    with pytest.raises(ValueError, match="class index 7"):
-        MaskTargetEncoder(classes={0: "a", 1: "b"}).distribution([str(root / "m.png")])
+    def test_several_labels_per_row_run_the_total_past_the_row_count(self) -> None:
+        described = MultilabelEncoder(classes=CLASSES).distribution(["cat,dog", "cat"])
 
+        assert isinstance(described, ClassDistribution)
+        assert described.total == 3
 
-def test_a_pipeline_reports_its_size_and_its_targets_together() -> None:
-    """The first question is how much, the second is what — and one record answers both."""
-    module, _ = in_memory_pipeline(input="point", loader=float)
+    def test_a_mask_is_counted_in_pixels(self, tmp_path: Path) -> None:
+        """The imbalance a dense loss spends the run fighting, which no count of rows would show."""
+        plane = np.zeros((4, 5), dtype=np.uint8)
+        plane[:, :2] = 1
+        cv2.imwrite(str(tmp_path / "m.png"), plane)
 
-    statistics = module.statistics()
+        described = MaskEncoder(classes=CLASSES).distribution([str(tmp_path / "m.png")])
 
-    assert statistics.rows == {Stage.TRAIN: 4, Stage.VAL: 2, Stage.TEST: 2}
-    assert set(statistics.targets) == {"label"}
-    balance = statistics.targets["label"][Stage.TRAIN]
-    assert isinstance(balance, ClassDistribution)
-    assert sum(balance.counts.values()) == 4  # one count per row of that stage
+        assert isinstance(described, ClassDistribution)
+        assert described.counts == {"cat": 12, "dog": 8, "bird": 0}
 
+    def test_a_mask_holding_a_class_the_task_never_declared_is_named(self, tmp_path: Path) -> None:
+        cv2.imwrite(str(tmp_path / "m.png"), np.full((2, 2), 7, dtype=np.uint8))
 
-def test_a_pipeline_that_cannot_describe_its_data_answers_with_nothing() -> None:
-    """A default on the port, not a missing method: every consumer has something to call, so a
-    pipeline of someone else's making is asked the same question and answers with nothing.
-    """
-    from src.data.datamodules.base import DataModule
-
-    class Vendor(DataModule):
-        def setup(self) -> DatasetFacts:
-            return {}
-
-        def dataset(self, stage: Stage) -> object:  # type: ignore[override]
-            raise LookupError("none")
-
-    assert not Vendor().statistics()
+        with pytest.raises(ValueError, match="class index 7"):
+            MaskEncoder(classes=CLASSES).distribution([str(tmp_path / "m.png")])
 
 
-def test_counting_starts_from_the_vocabulary_even_with_nothing_to_count() -> None:
-    """An empty stage still shows its classes, at zero — rather than an empty table."""
-    assert counted(["a", "b"], []).counts == {"a": 0, "b": 0}
+class TestTheColumnIsReadTheWayTheRunReadsIt:
+    def test_a_label_column_written_as_indices_counts_under_the_declared_names(self) -> None:
+        """A vocabulary accepts a name and the index behind it, so such a column trains and validates
+        exactly like one written in words. Counting the raw cell reports every declared class as one
+        the data never shows — on a perfectly balanced column."""
+        described = LabelEncoder(classes=CLASSES).distribution([0, 1, 1, 0, 1])
+
+        assert isinstance(described, ClassDistribution)
+        assert described.counts == {"cat": 2, "dog": 3, "bird": 0}
+
+    def test_a_multilabel_cell_written_as_indices_reads_the_same_way(self) -> None:
+        described = MultilabelEncoder(classes=CLASSES).distribution(["0,1", "1"])
+
+        assert isinstance(described, ClassDistribution)
+        assert described.counts == {"cat": 1, "dog": 2, "bird": 0}
+
+    def test_a_cell_outside_the_vocabulary_keeps_its_own_spelling(self) -> None:
+        """The encoders refuse those when they are fitted; a report should not be what hides it."""
+        described = LabelEncoder(classes=CLASSES).distribution(["fish"])
+
+        assert isinstance(described, ClassDistribution)
+        assert described.counts["fish"] == 1
+
+    @pytest.mark.parametrize("cells", [["a", "b"], [1.0, None, 2.0], [None]], ids=repr)
+    def test_a_cell_that_is_not_a_number_is_a_missing_cell_and_not_a_dead_run(self, cells: list[object]) -> None:
+        """This runs from a display, before the first epoch: an unnamed conversion error there ends a
+        run over a stray `n/a`, where the count against the row count already says one was missing."""
+        found = measured(cells)
+
+        assert found is None or found.count == sum(isinstance(one, float) for one in cells)

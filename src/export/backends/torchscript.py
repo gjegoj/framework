@@ -1,114 +1,67 @@
-"""TorchScript export: the one format torch itself can write, load and prove."""
+"""TorchScript: the format torch's own C++ runtime loads, written by tracing the graph."""
 
 from __future__ import annotations
 
-import logging
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from pathlib import Path
+from typing import Any, ClassVar, cast
 
 import torch
+from torch import Tensor
 
-from src.export.exporters import Exporter
+from src.export.base import Exporter, Runnable
+from src.export.deployable import DeployableModel, as_outputs
 from src.export.registry import exporter_registry
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
-    from torch import Tensor
-
-    from src.export.deployable import DeployableModel
-
-log = logging.getLogger(__name__)
 
 
 @contextmanager
-def _without_the_deprecation_notice() -> Iterator[None]:
-    """Silence torch's ``torch.jit`` deprecation notice, and only that one.
+def without_the_authoring_notice() -> Iterator[None]:
+    """Silence torch's ``torch.jit`` deprecation notice around this package's own calls, and only there.
 
-    Scoped to our own calls so a deprecation raised by anything else still
-    reaches the user, who can act on those.
+    What torch deprecated is the authoring API, not the artifact: a ``.pt`` file is what libtorch loads,
+    and choosing to write one is a decision this module states in full below. Repeating a notice about a
+    decision already made, on every call of a run, teaches a reader to skim warnings — and every other
+    deprecation, including ones they can act on, still reaches them. Public because the ncnn backend reads
+    and rewrites the very file this module writes, and says the same about it.
     """
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r"`torch\.jit\.", category=DeprecationWarning)
         yield
 
 
-@dataclass(frozen=True, slots=True)
-class _CompiledGraph:
-    """Runs a written TorchScript file positionally, as the ``Runnable`` contract asks."""
-
-    module: torch.jit.ScriptModule
-
-    def __call__(self, inputs: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
-        with torch.no_grad(), _without_the_deprecation_notice():
-            written = self.module(*inputs)
-        return written if isinstance(written, tuple) else (written,)
-
-
 @exporter_registry.register("torchscript")
 class TorchScriptExporter(Exporter):
-    """Traces the graph with its example inputs and saves it as ``.pt``.
+    """The graph traced with its example and saved as ``.pt``, which loads without Python.
 
-    ``torch.jit`` is deprecated as an authoring API (measured on torch 2.13: every call
-    warns), but the format is not — Triton's ``pytorch_libtorch`` backend loads ``.pt`` —
-    so the notice is silenced around our own calls. Tracing only: measured,
-    ``torch.jit.script`` cannot compile a forward that builds a ``Batch``.
+    That is the whole of why this stands beside :class:`Pt2Exporter`: a PT2 archive is read by
+    ``torch.export.load`` and needs torch, while a ``.pt`` is read by libtorch from C++ — which is what
+    Triton's ``pytorch_libtorch`` backend and every embedded deployment of torch does.
+
+    Traced, not scripted: measured on torch 2.13, ``torch.jit.script`` cannot compile this graph, and the
+    three reasons are named in :class:`DeployableModel`. So the batch axis here is not *declared* free
+    the way ``torch.export`` declares it — it is generalized out of the example — which makes this the
+    one format where verifying a second batch size does real work rather than confirming a promise.
+
+    One hazard this module cannot check, measured on a timm ViT with rotary embeddings: tracing bakes
+    tensors computed inside ``forward`` as constants pinned to the device the trace ran on, so an
+    artifact that is perfect on CPU can be refused by the accelerator it was written for. A model with
+    such tensors should keep them in a registered buffer instead.
     """
 
     suffix: ClassVar[str] = "pt"
 
-    def export(self, model: DeployableModel, example: tuple[Tensor, ...], destination: Path) -> Path:
-        path = self.artifact_path(destination)
-        with torch.no_grad(), _without_the_deprecation_notice():
-            compiled = torch.jit.trace(model, example)
-            torch.jit.save(compiled, str(path))
-        _report_where_it_travels(path, example)
-        return path
+    def write(self, graph: DeployableModel, example: tuple[Tensor, ...], path: Path) -> None:
+        with torch.no_grad(), without_the_authoring_notice():
+            torch.jit.save(torch.jit.trace(graph, example), str(path))
 
-    def load(self, path: Path) -> _CompiledGraph:
-        with _without_the_deprecation_notice():
+    def load(self, path: Path) -> Runnable:
+        with without_the_authoring_notice():
             module = torch.jit.load(str(path))
-        module.eval()
-        return _CompiledGraph(module)
 
+        def run(tensors: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+            with torch.no_grad(), without_the_authoring_notice():
+                return as_outputs(cast(Any, module(*tensors)))
 
-def accelerators() -> list[str]:
-    """The devices other than the trace device this machine could deploy to."""
-    available = []
-    if torch.cuda.is_available():
-        available.append("cuda")
-    if torch.backends.mps.is_available():
-        available.append("mps")
-    return available
-
-
-def _report_where_it_travels(path: Path, example: tuple[Tensor, ...]) -> None:
-    """Run the written artifact on every accelerator this machine has, and say what refused it.
-
-    ``torch.jit.trace`` bakes tensors computed inside ``forward`` as constants pinned to the
-    trace device, so an artifact perfect on CPU can fail on the accelerator it was written
-    for (measured on a timm ViT with rotary embeddings and ``dynamic_img_size=True``). Said
-    rather than raised: the artifact is honest on the device it was traced on, and one
-    accelerator's limits do not predict another's.
-    """
-    for device in accelerators():
-        try:
-            with _without_the_deprecation_notice():
-                moved = torch.jit.load(str(path), map_location=device)
-            moved.eval()
-            with torch.no_grad():
-                moved(*(tensor.to(device) for tensor in example))
-        except Exception as error:  # noqa: BLE001 — any refusal is the report, whatever its shape
-            log.warning(
-                "%s runs on the trace device but %s refused it (%s: %s). Tracing bakes tensors computed "
-                "inside forward as constants pinned to the trace device; build the model so they live in "
-                "a registered buffer instead — for a timm ViT that is 'dynamic_img_size: false' with an "
-                "explicit 'img_size'.",
-                path.name,
-                device,
-                type(error).__name__,
-                str(error).splitlines()[0][:160],
-            )
+        return run

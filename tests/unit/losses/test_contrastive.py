@@ -1,84 +1,87 @@
-"""Contrastive criteria: InfoNCE and SigLIP over stacked pair embeddings ``[B, 2, D]``."""
+"""What a batch supervises: the other draw of a picture is the answer, and every other picture is not."""
 
 from __future__ import annotations
 
 import pytest
 import torch
+from torch.nn.functional import normalize
 
-from src.losses import InfoNceCriterion, SigLipCriterion, TripletCriterion
+from src.losses.contrastive import PAIR, InfoNce
+
+SAMPLES, WIDTH = 4, 8
 
 
-def matched_pairs(batch: int = 4, dim: int = 8) -> torch.Tensor:
-    """Identical view embeddings: every pair matches its diagonal partner."""
+def drawn(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
+    """Two draws of every sample, in the order a viewing backbone leaves them: each sample's, adjacent."""
+    return torch.stack([first, second], dim=1).flatten(0, 1)
+
+
+def rows() -> torch.Tensor:
+    return torch.arange(SAMPLES)
+
+
+def test_draws_that_already_point_the_same_way_are_what_this_objective_descends_towards() -> None:
+    """The pair is the only right answer in the batch, so agreement is the floor and anything else is above it."""
+    directions = normalize(torch.eye(SAMPLES, WIDTH), dim=-1)
+    agreed = InfoNce()(drawn(directions, directions), rows())
+    apart = InfoNce()(drawn(directions, directions.roll(1, dims=0)), rows())
+
+    assert float(agreed.total) < float(apart.total)
+
+
+def test_the_pair_is_recovered_from_the_rows_next_to_each_other_and_not_from_any_other_grouping() -> None:
+    """A viewing backbone leaves every draw of a sample adjacent, and this objective reads that order.
+
+    Grouped any other way — the first half against the second, say — the matrix's diagonal would pair a
+    picture with a different picture's draw, and the run would descend towards telling them apart.
+    """
+    directions = normalize(torch.eye(SAMPLES, WIDTH), dim=-1)
+    adjacent = drawn(directions, directions)
+
+    paired = InfoNce()(adjacent, rows())
+    halved = InfoNce()(torch.cat([adjacent[::PAIR], adjacent[1::PAIR]]), rows())
+
+    assert float(paired.total) < float(halved.total)
+
+
+def test_which_draw_is_read_first_changes_nothing() -> None:
+    """Both directions are scored, so neither side of a pair alone is responsible for finding the other.
+
+    Read one way only, the number would depend on which draw the stage happened to stack first — a
+    property of the shuffle rather than of the model.
+    """
     torch.manual_seed(0)
-    views = torch.nn.functional.normalize(torch.randn(batch, dim), dim=-1)
-    return torch.stack([views, views], dim=1)
+    first, second = torch.randn(SAMPLES, WIDTH), torch.randn(SAMPLES, WIDTH)
+
+    forward = InfoNce()(drawn(first, second), rows())
+    backward = InfoNce()(drawn(second, first), rows())
+
+    assert float(forward.total) == pytest.approx(float(backward.total), abs=1e-6)
 
 
-def test_infonce_rewards_matching_pairs() -> None:
-    matched = InfoNceCriterion()(matched_pairs(), torch.empty(0))
+def test_the_temperature_is_learned_with_the_run_rather_than_fixed_at_the_declaration() -> None:
+    """CLIP learns the scale; keeping it as a parameter is what puts it in the optimizer and the checkpoint."""
+    objective = InfoNce()
 
-    torch.manual_seed(1)
-    shuffled = matched_pairs().clone()
-    shuffled[:, 1] = shuffled.flip(0)[:, 1]  # Pair each image with the wrong text.
-    mismatched = InfoNceCriterion()(shuffled, torch.empty(0))
+    objective(drawn(torch.randn(SAMPLES, WIDTH), torch.randn(SAMPLES, WIDTH)), rows()).total.backward()
 
-    assert set(matched.parts) == {"infonce"}
-    assert matched.total.item() < mismatched.total.item()
+    assert [name for name, _ in objective.named_parameters()] == ["log_scale"]
+    assert objective.log_scale.grad is not None
 
 
-def test_infonce_temperature_is_learnable() -> None:
-    criterion = InfoNceCriterion()
+@pytest.mark.parametrize("cure", ["MultiViewTransform", "multiencoder"], ids=["one input drawn twice", "two inputs"])
+def test_a_run_answering_once_per_sample_is_refused_with_both_ways_it_could_answer_twice(cure: str) -> None:
+    """One row per sample means nothing was paired, and there are two declarations that would pair it.
 
-    assert sum(1 for _ in criterion.parameters()) == 1
-
-
-def test_infonce_rejects_non_pair_carriers() -> None:
-    with pytest.raises(ValueError, match="B, 2, D"):
-        InfoNceCriterion()(torch.randn(4, 8), torch.empty(0))
-
-
-def test_siglip_runs_on_pair_carriers_and_learns_scale_and_bias() -> None:
-    criterion = SigLipCriterion()
-
-    loss = criterion(matched_pairs(), torch.empty(0))
-
-    assert set(loss.parts) == {"siglip"}
-    assert loss.total.shape == ()
-    assert sum(1 for _ in criterion.parameters()) == 2
+    Both named, because this objective cannot tell which the reader meant: it never learns whether the
+    two answers came from one input drawn twice or from two inputs read side by side, and a refusal
+    naming only the one that happened to be written first would send half its readers the wrong way.
+    """
+    with pytest.raises(ValueError, match=cure):
+        InfoNce()(torch.randn(SAMPLES, WIDTH), rows())
 
 
-def triplets(anchor_matches_positive: bool) -> torch.Tensor:
-    """[B, 3, D] carriers: anchor, positive, negative."""
-    torch.manual_seed(0)
-    anchor = torch.randn(4, 8)
-    negative = anchor + 10.0
-    positive = anchor.clone() if anchor_matches_positive else negative.clone()
-    return torch.stack([anchor, positive, negative], dim=1)
-
-
-def test_triplet_scores_zero_when_the_positive_is_the_anchor() -> None:
-    loss = TripletCriterion()(triplets(anchor_matches_positive=True), torch.empty(0))
-
-    assert set(loss.parts) == {"triplet"}
-    assert loss.total.item() == pytest.approx(0.0)
-
-
-def test_triplet_penalizes_a_positive_at_the_negative() -> None:
-    loss = TripletCriterion()(triplets(anchor_matches_positive=False), torch.empty(0))
-
-    assert loss.total.item() > 0
-
-
-def test_triplet_margin_forwards_via_kwargs() -> None:
-    carrier = triplets(anchor_matches_positive=False)
-
-    narrow = TripletCriterion(margin=0.5)(carrier, torch.empty(0))
-    wide = TripletCriterion(margin=5.0)(carrier, torch.empty(0))
-
-    assert narrow.total.item() < wide.total.item()
-
-
-def test_triplet_rejects_non_triplet_carriers() -> None:
-    with pytest.raises(ValueError, match="B, 3, D"):
-        TripletCriterion()(matched_pairs(), torch.empty(0))
+@pytest.mark.parametrize("temperature", [0.0, -1.0], ids=["zero", "negative"])
+def test_a_temperature_that_cannot_divide_is_refused_where_it_is_declared(temperature: float) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        InfoNce(temperature=temperature)

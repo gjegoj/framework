@@ -1,89 +1,55 @@
-"""A minimal, type-safe registry: pluggable components looked up by key.
-
-Being built does not un-register anything (a default may build registered
-components directly); abstract bases such as ``WrappedCriterion`` are not components.
-"""
+"""Names a declaration may write, mapped to the classes that serve them."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Iterator
-from typing import Any, overload
+from collections.abc import Callable, Iterator
 
 
 class Registry[T]:
-    """Maps hashable keys to component factories.
+    """A package's catalogue: implementations register beside their definition, a config names one.
 
-    The framework's single extension mechanism: packages declare registries in
-    ``<package>/registry.py``, implementations register at import time, a declared name
-    resolves through them. A registry holds what a declaration *names*; what it only
-    *implies* (a composer built from a section's shape) has no name to register under, and
-    anything unregistered stays reachable by ``_target_``.
+    A registry holds what a declaration *names*; what a declaration only *implies* (a composite built
+    from a section's shape) has no name here, and anything unregistered stays reachable by ``_target_``.
+    Construction is not this class's business: a resolved class is built by ``config.instantiate`` with
+    the declaration's arguments, the same way a ``_target_`` is.
 
-    Parameters:
-        kind (str): What is being registered, as it reads in an error message — ``"criterion"``.
+    A class registers when the module defining it runs, so every package's ``__init__`` imports its
+    implementations: importing a package is what makes its names resolvable, and ``tests/test_registries.py``
+    holds that to be true.
+
+    Args:
+        label: What is registered, as it reads in an error message, e.g. ``"loss"``.
     """
 
-    def __init__(self, kind: str) -> None:
-        self._kind = kind
-        self._factories: dict[Hashable, Callable[..., T]] = {}
+    def __init__(self, label: str) -> None:
+        self._label = label
+        self._entries: dict[str, type[T]] = {}
 
-    def register(self, key: Hashable) -> Callable[[Callable[..., T]], Callable[..., T]]:
-        """Return a decorator that registers a class or factory under ``key``."""
+    def register(self, name: str) -> Callable[[type[T]], type[T]]:
+        """Return a decorator registering a class under ``name``, and refusing a name already taken.
 
-        def decorator(factory: Callable[..., T]) -> Callable[..., T]:
-            self._add(key, factory)
-            return factory
-
-        return decorator
-
-    @overload
-    def register_instance(self, key: Hashable, instance: T) -> None: ...
-
-    @overload
-    def register_instance(self, key: Hashable) -> Callable[[type[T]], type[T]]: ...
-
-    def register_instance(self, key: Hashable, instance: T | None = None) -> Callable[[type[T]], type[T]] | None:
-        """Register a prebuilt object; ``create(key)`` returns it as-is.
-
-        For components configured once and shared. Pass the instance,
-        or omit it to decorate a class whose no-argument construction *is* the instance; the
-        decorator constructs eagerly, so a declaration that cannot build dies at import.
+        One name per class and no second spelling, so a thing cannot be written two ways in two configs
+        and read as two things in a report.
         """
-        if instance is not None:
-            self._add(key, lambda: instance)
-            return None
 
         def decorator(cls: type[T]) -> type[T]:
-            built = cls()
-            self._add(key, lambda: built)
+            if name in self._entries:
+                raise ValueError(f"{self._label} {name!r} is already registered.")
+            self._entries[name] = cls
             return cls
 
         return decorator
 
-    def create(self, key: Hashable, **kwargs: Any) -> T:
-        """Build the component registered under ``key`` with ``kwargs``."""
-        return self.get(key)(**kwargs)
-
-    def get(self, key: Hashable) -> Callable[..., T]:
-        """Return the factory registered under ``key``.
-
-        Raises:
-            LookupError: If ``key`` is unknown; names the kind and lists
-                the registered keys.
-        """
+    def get(self, name: str) -> type[T]:
+        """Return the class registered under ``name``; an unknown name lists the known ones."""
         try:
-            return self._factories[key]
+            return self._entries[name]
         except KeyError:
-            known = ", ".join(sorted(str(existing) for existing in self._factories)) or "none"
-            raise LookupError(f"Unknown {self._kind} '{key}'. Registered: {known}.") from None
+            known = ", ".join(sorted(self._entries)) or "none"
+            raise LookupError(f"Unknown {self._label} {name!r}. Registered: {known}.") from None
 
-    def __contains__(self, key: object) -> bool:
-        return key in self._factories
+    def __contains__(self, name: object) -> bool:
+        return name in self._entries
 
-    def __iter__(self) -> Iterator[Hashable]:
-        return iter(self._factories)
-
-    def _add(self, key: Hashable, factory: Callable[..., T]) -> None:
-        if key in self._factories:
-            raise ValueError(f"{self._kind} '{key}' is already registered.")
-        self._factories[key] = factory
+    def __iter__(self) -> Iterator[str]:
+        return iter(sorted(self._entries))

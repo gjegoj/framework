@@ -1,96 +1,128 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for Claude Code working in this repository. What follows is the working
+agreement, not a description of the code: the mechanics live in `README.md`, and the
+design stance below is what every change is measured against.
 
 ## Commands
 
 ```bash
-make install                       # uv sync
-uv run pytest                      # full suite
-uv run pytest tests/unit/data/test_cache.py -q            # one file
-uv run pytest tests/unit/data/test_cache.py::test_name    # one test
-make test-gate                     # the whole suite minus the hub tests — the pre-commit gate
-make typecheck                     # mypy --strict over src and tests
-uv run pre-commit run --files <changed files>             # runs mypy + test-gate + linters
-make test-run                      # fetches Oxford-IIIT Pet once, trains the multitask example
-
-uv run main.py experiment=examples/classification lr=3e-4 epochs=50
+make install      # sync dependencies — the only command that may touch them
+make test         # the whole suite
+make test-unit    # one package at a time, nothing assembled
+make test-e2e     # assembled runs, end to end
+make test-gate    # the suite minus the tests that need a model hub
+make typecheck    # strict type checking over source and tests
+make check        # typecheck + test
+make pre-commit   # every hook, the two above included
+make test-run     # fetch the dataset once and train an example on a slice
 ```
 
-Overrides: a key the composed config declares is overridden by name (`lr=3e-4`);
-a key it does not declare is *added* with `+` (`+run.checkpoint_path=...`).
+Checks run through these targets and no other way: they carry the flags the project is
+judged by, so a bare `pytest`/`mypy`/`ruff` invocation is judging something else. Never
+install a tool to make a check pass — everything needed is already here.
 
-## How to work in this repo
+**`pre-commit` only sees files git knows about.** An untracked file is skipped in
+silence, so add new files to the index before the gate, or it passes on nothing.
 
-- **Analyze first, implement after approval.** For any non-trivial change: read the
-  relevant code, present what is wrong and why, propose a plan with trade-offs named
-  honestly, and wait for the owner's approval. Then implement in TODO format with
-  self-validation as you go. Questions get assessments, not unsolicited patches.
-- **Look for an existing shape before inventing one.** Before writing anything new,
-  check whether the repo already has the concept — a seam, a registry, a naming
-  pattern, a class that solves the analogous problem — and either reuse it or build
-  the new thing *in its shape*, so the codebase keeps one way of doing each kind of
-  thing rather than a second near-identical class per feature. The precedent is a
-  default, not a law: existing code can itself be the mistake (one whole module has
-  been deleted for that), so when honest analysis says the established shape is
-  wrong or missing, say so and build the right new one.
-- **The repo owner drives git.** Never commit, branch, stash — and never revert a
-  file with `git checkout`/`git restore`: the working tree holds uncommitted work.
-  Revert experimental edits by replacing the exact lines back.
-- **Never edit `pyproject.toml`.**
-- **Every new guarantee gets a mutation check.** Break the code the way a regression
-  would, watch the *specific* test go red, restore, and confirm green. A test that
-  cannot fail is not evidence.
-- **Measure before asserting.** Claims about behavior (a library's semantics, a
-  performance effect, an edge case) are verified with a small experiment first;
-  docstrings record the measurement ("measured, ...") next to the decision it
-  justified. Deliberate trade-offs are written down where they were made.
-- **Gate before "done":** full `uv run pytest`, then `pre-commit` on the touched
-  files (which runs strict mypy over the whole tree and the unit suite). Report
-  failures verbatim; never claim green without the run.
-- **Match the house style.** Docstrings explain *why* and record constraints, not
-  what the next line does. Comments only for what the code cannot say. Test names
-  are full sentences about observable behavior (`test_the_label_tells_the_truth_
-  when_the_swing_is_clipped`), asserted through the public API.
+## How to work here
 
-## The concepts the code is written in
+- **Understand before changing.** Read the code that exists, say what is wrong and why,
+  propose the change with its trade-offs named honestly, and wait for the owner's
+  go-ahead. A question is answered with an assessment, not an unsolicited patch.
+- **Work in reviewable steps.** Each one ends with a green gate and a short report of
+  what changed, what was measured, and what was deliberately left out. The next step
+  starts on the owner's word.
+- **Rethink; never transcribe.** A reference implementation — an older branch, a paper's
+  repository, a library's example — states the *problem*, not the solution. Port the
+  intent and re-derive the design in this codebase's terms. Copying a shape imports its
+  accidents, and those accidents are usually why it is being replaced; every carried-over
+  line justifies itself on its own or does not come.
+- **Look for the existing shape first.** Before writing a new class, seam, registry, or
+  naming pattern, find the one this codebase already uses for the analogous problem and
+  build inside it: one way of doing each kind of thing beats a second near-identical
+  mechanism per feature. The precedent is a default, not a law — when honest analysis
+  says the established shape is itself the mistake, say so and replace it everywhere,
+  not just at the new call site.
+- **Nothing without a consumer.** A class, method, constant, enum member, parameter or
+  configuration group arrives together with the code that uses it and the test that pins
+  it. "We will need it later" is how a codebase fills with things nobody dares delete.
+- **One home per invariant.** A fact is stated once and read wherever it is needed, and a
+  change that creates two statements free to disagree is wrong. A component checks only
+  *what the declaration cannot see*: a typed declaration owns its own constraint and is
+  trusted; untyped passthrough has no owner, so whoever consumes it validates; a fact that
+  exists only at runtime has no declaration to own it; and agreement between separately
+  built parts is visible only to whoever assembles them.
+- **Finish the whole thing.** Scope is never quietly narrowed. A part that turns out to
+  be blocked is carried as far as it goes and named as unfinished.
 
-The mechanics live in `README.md` and `docs/`; read them when a detail matters.
-What follows is the *design stance* every change is measured against.
+## Tests are the specification
 
-- **Arrows point down only.** Thin `core/` (torch and stdlib), capability packages
-  around it, one composition root (`cli.py + build.py`) that alone reads the whole
-  config — a package reads only its own section, through its `build.py`.
-  Third-party stacks are quarantined — Lightning in `training/`, pydantic in
-  `config/`, Hydra's composition in `cli.py` (its `get_object` resolves `_target_`, in
-  `config/instantiate.py`), albumentations behind a seam. New code first
-  answers: *which layer does this knowledge belong to?* A fact about processes
-  belongs where processes are made; presentation belongs to the driver, not the
-  component that knows the numbers.
-- **Declare once, derive everywhere.** A fact is stated in one place and offered to
-  whoever names it; nothing user-visible is written twice, and whatever can be
-  computed from data or schema is never asked for in config (`num_classes` does not
-  exist there). If a change makes two declarations that can disagree, it is wrong.
-- **Config declares *what*, never *how*.** A knob exists only where a real choice
-  does — a parameter with one correct value is not a parameter, it is code. Every
-  component speaks one grammar (`name` from a registry or `_target_`, the rest
-  constructor arguments), so extension is one new class plus one config line, with
-  no edit to existing code. Third-party models come through adapters to narrow ports;
-  the ports never bend toward a library's signatures.
-- **A task is a kind.** One class states what a task needs — encoder, head, loss,
-  activation, metrics, drawing; familiar kinds are registered under the name config
-  spells, a new one is a subclass reachable by `_target_`, and sizes come from the
-  task's facts. New capability usually means a new kind or an override on one, not
-  a new subsystem.
-- **Fail at construction, by name.** A bad declaration dies while the experiment is
-  built, with a message that names the declaration and the fix — never mid-epoch,
-  never by one value silently winning over another. Silent fallback is a defect;
-  when the framework substitutes something (val for a missing test split), it says
-  so out loud.
-- **Reported values mean what their names say.** A label is read back from what was
-  actually done, not from what was intended; a metric under an honest name must not
-  carry an optimistic number. When behavior and its report can drift apart, the
-  report follows the behavior.
-- **The reader is a data scientist without a glossary.** Names reveal intention,
-  docstrings carry the *why* and the measured facts behind decisions, and any
-  mechanism a DS cannot extend by reading one class is too clever to keep.
+- **Write the failing test first, and watch it fail for the right reason.** A test that
+  errors on a missing import proves nothing; it has to fail because the behaviour is
+  absent. A test written after the code passes immediately, which is not evidence.
+- **Then break the implementation.** Every guarantee gets a mutation check: change the
+  code the way a regression would, watch that *specific* test go red, restore, confirm
+  green. A test that cannot fail is not evidence, and one that passes for a reason other
+  than its name is worse than none.
+- **Test names are sentences about observable behaviour**, asserted through the public
+  interface. The docstring says what would be untrue if the test failed.
+- **Fixtures are factories with defaults**, so a test names only what it is about; shared
+  declarations live in one support module, and refusal tables are parametrised rather than
+  copied. One test per invariant, not per trivial case.
+- **Measure; do not assume.** Any claim about a library's semantics, a performance
+  effect, or an edge case is settled by a small experiment before it is written down or
+  relied on. Record the measurement beside the decision it justified.
+
+## The stance the code is written in
+
+- **Arrows point down only.** A thin core, capability packages around it, one composition
+  root that alone sees the whole declaration. Every third-party stack lives behind a seam
+  in one package and never leaks its vocabulary upward. New code answers first: *which
+  layer does this knowledge belong to?*
+- **Declare once, derive everywhere.** Whatever can be computed from the data or the
+  schema is never asked for again in configuration.
+- **Configuration declares *what*, never *how*.** A knob exists only where a real choice
+  does; a parameter with one correct value is code. One grammar for every component, so
+  extending the framework is a new class plus a line of declaration, with no edit to
+  anything that already works.
+- **Fail at construction, by name.** A bad declaration dies while the run is assembled,
+  with a message naming the declaration and the fix — never mid-epoch, never by one value
+  silently winning over another. Silent fallback is a defect; a substitution says so.
+- **Reported values mean what their names say.** A number is read back from what was
+  actually done, not from what was intended. Where behaviour and its report can drift
+  apart, the report follows the behaviour.
+- **Never restate what the language already gives.** A constant duplicating an enum
+  member, a conversion the type already performs, a wrapper whose body is a single call —
+  each gives one idea a second name, free to drift from the first. Before adding a helper,
+  check whether the enum, the dataclass, or the standard library already answers.
+- **Abstractions earn their place.** A base class for shared implementation with a
+  sensible default; a protocol for an optional capability that has none. A check that can
+  never fail is dead code, and a registry for something nobody declares is a closed set
+  written the long way.
+
+## Names are the interface
+
+- **The reader is a domain expert without a glossary.** Use the word the field uses, and
+  never rename a standard concept for variety. Any mechanism that cannot be extended by
+  reading one class is too clever to keep.
+- **One concept, one word, everywhere.** The same thing under two names in two packages
+  is a defect even when both names are good — and so is one word meaning two things.
+- **Names reveal intention, not implementation.** A helper named after the sentence it
+  lets its caller read beats one named after what it does inside.
+- **Docstrings carry the *why***: the constraint, the measurement, the trade-off, and the
+  reason the obvious alternative was rejected. Comments only for what the code cannot
+  say; nothing restates the next line. Prose that describes the code is written once the
+  code has stopped moving, not alongside it.
+
+## The owner drives
+
+- **Git is the owner's.** Never commit, branch, or stash unasked. Never revert with
+  `git checkout` or `git restore`: the working tree holds uncommitted work, and restoring
+  from the index destroys it without a word. Undo an experiment with the inverse edit.
+- **Dependencies are the owner's.** Never add, remove, or upgrade one.
+- **A revert has to be observed.** Apply and undo experimental edits with a script that
+  asserts the text actually changed. An edit whose pattern matched nothing reports
+  success, and the mutation check then "passes" having tested nothing at all.
+- **Report what happened.** Failures verbatim, skipped steps named, and "green" only
+  after the run that says so. Work is done when it is verified, not when it is written.

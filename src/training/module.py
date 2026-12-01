@@ -1,293 +1,278 @@
-"""The single Lightning module serving every ``Model`` family."""
+"""The one Lightning module every run trains through: it keeps the books, the learner does the work.
+
+What a step *is* belongs to the learner; what happens around it belongs here — which stage a value was
+produced in, which metrics accumulate it, when they are read out and where the reading goes. That split
+is why a second algorithm needs no module of its own, and why this file knows no task kind, no loss and
+no backend by name.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Final, override
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, ClassVar, override
 
 import lightning as L
-from torch import nn
+from torch import Tensor, nn
 
-from src.core import log_keys
-from src.core.taxonomy import Stage
-from src.loggers.report import report_metric
-from src.training.optim import FitProfile
-from src.training.ports import AwaitsPreview, LightningStepOutput, StepPreview
+from src.core import Batch, LossOutput, Stage, StepOutput, TensorTree, submodule_at
+from src.metrics import DeclaresStages, Metric, MetricCollection
+from src.tracking import MetricKey, report, series
+from src.training.base import FitProfile, Learner, OptimizerFactory, SchedulerFactory, StepPreview, StepWatcher
 
 if TYPE_CHECKING:
     from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
     from torch.optim import Optimizer
 
-    from src.core.entities import Batch, Loss, StepResult
-    from src.core.ports import Model
-    from src.metrics.ports import MetricSet
-    from src.tasks import Task
-    from src.training.optim import OptimizerFactory, SchedulerFactory
+    from src.metrics import MetricCollection
 
-SHARED_GROUP: Final = "backbone"
-"""What the parameter group holding everything no task claims is called in a chart.
-
-Defined by subtraction — the parameters left once every task has taken its head
-and criterion — and named for what that remainder *is*: the encoder, in the
-composite family and in the student of a distilled one alike. A label, not an
-address: the dot-path a config freezes by is published as ``CompositeModel.BACKBONE``
-and the two are free to drift, since renaming the attribute does not rename the
-pace a reader is comparing.
-"""
+LOSS = "loss"
+"""What the objective is called in a report — the name `scheduler.monitor: val/loss` is written against."""
 
 
 class TrainingModule(L.LightningModule):
-    """Runs any ``Model`` through Lightning: one class for every family.
+    """Runs a learner through Lightning: one class for every algorithm and every task.
 
-    The unified ``Model.step`` contract keeps this module family-agnostic —
-    composite, whole, and decorated models all train through the same
-    code path. The metric sets are built by the composition root, per task and stage, and
-    registered here as submodules so Lightning moves them across devices with
-    the model.
+    Metrics arrive as one collection per task and are kept per stage, each with state of its own, so a
+    validation epoch never reads rows a training epoch accumulated. Values are read out at the end of
+    the epoch they were produced in and routed by what they are: numbers to the log, images to the
+    trackers that draw images.
 
-    Log keys follow ``{stage}/...``: the total as ``{stage}/loss``, loss parts
-    as ``{stage}/{task}/{part}``, metrics as ``{stage}/{task}/{metric}``.
+    The learner sits under ``learner`` and its network under ``learner.model``, which is what a
+    checkpoint's keys and a callback's dot-path are written against.
     """
 
-    MODEL: ClassVar[str] = "model"
-    """The attribute the model sits under, and so the head of every dot-path into it.
+    LEARNER: ClassVar[str] = "learner"
+    """Where the algorithm sits in this module: the network and any objective carrying parameters of its own."""
 
-    Published rather than assumed: a freeze callback names the backbone by dot-path
-    in config, and a checkpoint's keys are this attribute's own under this name.
-    Both readers compose the path from here, so the copies of the string cannot
-    drift apart.
-    """
+    MODEL: ClassVar[str] = f"{LEARNER}.model"
+    """Where the network sits in this module: what a checkpoint's keys carry and a config's path names."""
 
     def __init__(
         self,
-        model: Model,
-        tasks: Sequence[Task],
+        learner: Learner,
         optimizer_factory: OptimizerFactory,
         scheduler_factory: SchedulerFactory | None = None,
-        metrics: Mapping[str, Mapping[Stage, MetricSet]] | None = None,
+        metrics: Mapping[str, MetricCollection] | None = None,
     ) -> None:
         super().__init__()
-        # Public, unlike this module's other state: a config freezing part of a model
-        # names it by dot-path, so the attribute is part of the contract.
-        self.model = model
-        self._tasks = tuple(tasks)
+        self.learner = learner
         self._optimizer_factory = optimizer_factory
         self._scheduler_factory = scheduler_factory
-        self._metrics = {name: dict(sets) for name, sets in (metrics or {}).items()}
-        self._answered: dict[Stage, set[str]] = {stage: set() for stage in Stage}
-        self._metric_containers = nn.ModuleList(
-            metric_set for sets in self._metrics.values() for metric_set in sets.values()
-        )
+        declared = dict(metrics or {})
+        self._refuse_metrics_for_a_task_that_is_not_learned(declared)
+        self._metrics = {
+            stage: {name: _as_read_in(collection, stage) for name, collection in declared.items()} for stage in Stage
+        }
+        # Registered so Lightning moves them with the model between devices; the mapping above is what
+        # reads them back, because torch's containers answer as plain modules. Flat, and not nested by
+        # stage, because a container keyed by stage cannot be built: `train` is a method every module
+        # already has, and torch refuses a child that would shadow one. Their state is not checkpointed
+        # and needs not be — measured, torchmetrics registers it non-persistent, and every reading below
+        # is reset at the end of the epoch that produced it.
+        self._measured = nn.ModuleList(collection for stage in self._metrics.values() for collection in stage.values())
+        self._transform: Callable[[Batch], Batch] | None = None
+        self._watchers: list[StepWatcher] = []
 
-    @property
-    def tasks(self) -> Sequence[Task]:
-        """The tasks this module trains, for the callbacks that need them.
+    def transform_batches(self, transform: Callable[[Batch], Batch] | None) -> None:
+        """Install what rewrites a training batch before a step reads one, or take it back out.
 
-        Published for the callbacks: Lightning hands them the module and nothing else, and
-        reading the tasks here in ``setup`` leaves one declaration of them (ADR-0004).
+        A seam rather than a hook of its own, because a ``Batch`` is frozen and Lightning discards
+        whatever a callback's hook returns: a callback can therefore never replace a batch, only ask
+        this to. Which is also why the decision of *what* to install, and for how long, stays with the
+        callback that declared it — this only knows that training reads what is installed.
         """
-        return self._tasks
+        self._transform = transform
+
+    def preview_steps(self, watcher: StepWatcher) -> None:
+        """Ask to be shown what every step produced, for as long as this module runs.
+
+        Idempotent, because Lightning calls a callback's ``setup`` once per stage and a display that
+        asked in it must not then draw a page twice. Nothing is ever taken back out: a watcher costs a
+        call per step and decides for itself which ones it wants.
+        """
+        if watcher not in self._watchers:
+            self._watchers.append(watcher)
 
     @override
-    def training_step(self, batch: Batch, batch_index: int) -> LightningStepOutput:
-        return self._shared_step(batch, Stage.TRAIN)
+    def on_after_batch_transfer(self, batch: Batch, dataloader_idx: int) -> Batch:
+        """Training reads what was installed; every other stage reads the data as it is.
+
+        A report is about the data a run will be judged on, and a mixed image is not that.
+        """
+        return self._transform(batch) if self.training and self._transform is not None else batch
 
     @override
-    def validation_step(self, batch: Batch, batch_index: int) -> LightningStepOutput:
-        return self._shared_step(batch, Stage.VAL)
+    def training_step(self, batch: Batch, batch_index: int) -> Tensor | None:
+        return self._step(batch, Stage.TRAIN, batch_index)
 
     @override
-    def test_step(self, batch: Batch, batch_index: int) -> LightningStepOutput:
-        return self._shared_step(batch, Stage.TEST)
+    def validation_step(self, batch: Batch, batch_index: int) -> Tensor | None:
+        return self._step(batch, Stage.VAL, batch_index)
+
+    @override
+    def test_step(self, batch: Batch, batch_index: int) -> Tensor | None:
+        return self._step(batch, Stage.TEST, batch_index)
 
     @override
     def on_train_epoch_end(self) -> None:
-        self._shared_epoch_end(Stage.TRAIN)
+        self._report(Stage.TRAIN)
 
     @override
     def on_validation_epoch_end(self) -> None:
-        self._shared_epoch_end(Stage.VAL)
+        self._report(Stage.VAL)
 
     @override
     def on_test_epoch_end(self) -> None:
-        self._shared_epoch_end(Stage.TEST)
+        self._report(Stage.TEST)
+
+    def metric_directions(self) -> dict[str, bool | None]:
+        """Which way each measured value is better, as the metric producing it declares.
+
+        Keyed by series rather than by logged key, because a direction is a fact about the
+        measurement and holds in every stage it is measured in — each stage answers the same, since
+        they are clones of one declaration. ``None`` is a reading with no better direction at all:
+        a confusion matrix is not improved, it is read.
+
+        Every stage is walked rather than the training one alone: a reading taken only in evaluation
+        is absent from training, and a monitor that cannot find a direction assumes one — `mode="min"`
+        over a recall keeps the worst epoch of the run and says nothing about it.
+        """
+        return {
+            series(task, label): metric.higher_is_better
+            for stage in Stage
+            for task, collection in self._metrics[stage].items()
+            for label, metric in collection.items()
+        }
 
     @override
     def configure_optimizers(self) -> Optimizer | OptimizerLRSchedulerConfig:
-        """Build the optimizer, and the scheduler once the trainer can be read."""
-        optimizer = self._optimizer_factory(self._parameter_groups())
+        """Build the optimizer over the learner's groups, and the schedule once the fit has a length."""
+        optimizer = self._optimizer_factory(self.learner.parameter_groups())
         if self._scheduler_factory is None:
             return optimizer
-        return {"optimizer": optimizer, "lr_scheduler": self._scheduler_factory(optimizer, self._fit_profile())}
-
-    def _parameter_groups(self) -> list[dict[str, Any]]:
-        """One named group per task with components of its own, and one for what they share.
-
-        Split whether or not a rate was declared, because the groups are what a learning-rate
-        monitor draws (measured: AdamW through one group or three moves every parameter the
-        same). A group carries an ``lr`` only where its task declared one; the base rate has
-        one home, the optimizer section.
-        """
-        groups: list[dict[str, Any]] = []
-        owned: set[int] = set()
-        for task in self._tasks:
-            parameters = list(self.model.task_parameters(task.name))
-            if not parameters:
-                if task.lr is not None:
-                    raise ValueError(
-                        f"Task '{task.name}' declares lr={task.lr}, but the model has no parameters of "
-                        f"its own for it — nothing for the rate to move. Drop the task's lr."
-                    )
-                continue
-            owned.update(id(parameter) for parameter in parameters)
-            group: dict[str, Any] = {"params": parameters, "name": task.name}
-            if task.lr is not None:
-                group["lr"] = task.lr
-            groups.append(group)
-        shared = [parameter for parameter in self.parameters() if id(parameter) not in owned]
-        if shared:
-            groups.insert(0, {"params": shared, "name": SHARED_GROUP})
-        return groups
-
-    def metric_directions(self) -> dict[str, bool | None]:
-        """Each metric's ``higher_is_better`` flag, keyed exactly as this module logs it.
-
-        The structural half of ``DeclaresMetricDirections``: consumers rank
-        values without re-deriving semantics from metric names.
-
-        Metrics only. The losses this module also logs are not here because their
-        direction needs no declaring — a consumer reads anything undeclared as a
-        loss, which is what keeps a runtime part like distillation's from having
-        to be announced.
-        """
-        return {
-            log_keys.join(stage, task_name, name): flag
-            for task_name, sets in self._metrics.items()
-            for stage, metric_set in sets.items()
-            for name, flag in metric_set.directions().items()
+        optimized: OptimizerLRSchedulerConfig = {
+            "optimizer": optimizer,
+            "lr_scheduler": self._scheduler_factory(optimizer, FitProfile.of(self.trainer)),
         }
+        return optimized
 
-    def _fit_profile(self) -> FitProfile:
-        """Read the fit-time facts a scheduler may need; only the trainer has them.
+    def _step(self, batch: Batch, stage: Stage, batch_index: int) -> Tensor | None:
+        output = self.learner.step(batch)
+        if output.loss is None and stage is Stage.TRAIN:
+            raise ValueError(
+                f"{type(self.learner).__name__} produced no loss on a training step, so there is nothing to "
+                "descend. A learner may leave the loss out in evaluation alone."
+            )
+        for watcher in self._watchers:
+            watcher(StepPreview(stage=stage, batch_index=batch_index, batch=batch, output=output))
+        for name, collection in self._metrics[stage].items():
+            predicted, wanted = self._scored(output, name, stage)
+            collection.update(predicted, wanted)
+        if output.loss is None:
+            return None
+        self._log_objective(output.loss, stage, len(batch))
+        return output.loss.total
 
-        Everything is derived from ``estimated_stepping_batches``: it is the one
-        value Lightning guarantees at this point (``num_training_batches`` is
-        still infinite until the loops are set up).
+    def _scored(self, output: StepOutput, task: str, stage: Stage) -> tuple[TensorTree, TensorTree]:
+        """What one task's metrics read, refused by name when the step answered for something else.
+
+        A metric fed nothing would report a score for a task the run never actually answered, which is
+        the silent failure this replaces: the parts are assembled separately and have to agree.
         """
-        return FitProfile.of(self.trainer)
+        if task not in output.predictions or task not in output.targets:
+            answered = ", ".join(sorted(output.predictions.keys() & output.targets.keys())) or "nothing"
+            raise ValueError(
+                f"Task {task!r} is measured in {stage}, but this step answered for {answered}: its metrics "
+                "would be computed over no rows at all."
+            )
+        return output.predictions[task], output.targets[task]
 
-    def _shared_step(self, batch: Batch, stage: Stage) -> LightningStepOutput:
-        result = self.model.step(batch)
-        self._log_losses(result.loss, stage, self._batch_size(batch))
-        for task in self._tasks:
-            metric_set = self._metrics.get(task.name, {}).get(stage)
-            predicted = result.prediction.outputs.get(task.name)
-            # Absent rather than empty is a real answer: a family whose head only assembles
-            # a decodable output in eval mode produced nothing to evaluate on a training step,
-            # and a metric fed a fabricated blank would report that as a score.
-            if predicted is not None:
-                self._answered[stage].add(task.name)
-            if metric_set is not None and predicted is not None:
-                metric_set.update(predicted, result.targets[task.name])
-        # Returned, not remembered: Lightning hands a step's return value to every
-        # ``on_*_batch_end`` hook, so a consumer is given the batch it was called
-        # for and the module keeps no state that could go stale or outlive its use.
-        step: LightningStepOutput = {"loss": result.loss.total}
-        if self._preview_is_wanted():
-            step["preview"] = _preview(result)
-        return step
+    def _log_objective(self, loss: LossOutput, stage: Stage, count: int) -> None:
+        """The total, then every term it is made of; a term already carries its task in its own name.
 
-    def _log_losses(self, loss: Loss, stage: Stage, batch_size: int) -> None:
-        """The total under ``{stage}/loss``, then every named part beside it.
-
-        Epoch-level throughout: a per-step loss is noise at the resolution anyone
-        actually reads a chart at, and ``sync_dist`` makes the epoch value the
-        run's rather than rank zero's. Only the total reaches the progress bar,
-        and only while training — the parts are what a report is for.
+        Epoch-level throughout: a per-step loss is noise at the resolution a chart is read at, and the
+        epoch value is the run's rather than rank zero's. Only the total reaches the progress bar, and
+        only while training — the terms are what a report is for.
         """
         self.log(
-            log_keys.total_loss(stage),
+            str(MetricKey(stage, LOSS)),
             loss.total,
             prog_bar=stage is Stage.TRAIN,
-            batch_size=batch_size,
+            batch_size=count,
             on_step=False,
             on_epoch=True,
             sync_dist=True,
         )
-        for part, value in loss.parts.items():
-            self.log(
-                log_keys.join(stage, part),
-                value,
-                batch_size=batch_size,
-                on_step=False,
-                on_epoch=True,
-                sync_dist=True,
-            )
+        for name, value in loss.breakdown().items():
+            self.log(str(MetricKey(stage, name)), value, batch_size=count, on_step=False, on_epoch=True, sync_dist=True)
 
-    def _preview_is_wanted(self) -> bool:
-        """Did any consumer ask for this batch's preview before the step ran?
+    def _report(self, stage: Stage) -> None:
+        """Read this stage's metrics out, send each value where its shape belongs, and start over.
 
-        A preview shares storage with the activated outputs, which Lightning keeps alive
-        through the optimizer step — measured: 352 MB for a ``[16, 21, 512, 512]`` batch — so
-        it is built only when asked, per step. Outside a ``Trainer`` a bare call is handed everything.
+        A sanity check is not an epoch: Lightning suppresses ``self.log`` during one, but nothing
+        suppresses handing an image straight to a tracker, and an untrained network would be drawn
+        at the same iteration as the first real epoch. Its readings are dropped rather than reported.
         """
-        # ``self.trainer`` raises when the module is not attached, so the private
-        # attribute is what asks *whether* it is; the property reads it after.
-        if self._trainer is None:
-            return True
-        # Lightning assigns ``callbacks`` in ``__init__`` rather than declaring it on the class.
-        registered = self.trainer.callbacks  # type: ignore[attr-defined]
-        return any(isinstance(consumer, AwaitsPreview) and consumer.awaiting_preview for consumer in registered)
-
-    def _shared_epoch_end(self, stage: Stage) -> None:
-        self._refuse_a_silent_task(stage)
-        for task in self._tasks:
-            metric_set = self._metrics.get(task.name, {}).get(stage)
-            if metric_set is None:
+        for name, collection in self._metrics[stage].items():
+            if self._trainer is not None and self.trainer.sanity_checking:
+                collection.reset()
                 continue
-            for name, value in metric_set.compute().items():
-                report_metric(
-                    log_keys.join(stage, task.name, name),
+            classes = self.learner.tasks[name].info.classes
+            for label, value in collection.compute().items():
+                report(
+                    MetricKey(stage, label, task=name),
                     value,
                     scalar_log=self.log,
-                    loggers=self.loggers,
+                    trackers=self.loggers,
                     step=self.current_epoch,
-                    class_names=task.facts.class_names,
+                    classes=classes,
                 )
-            metric_set.reset()
+            collection.reset()
 
-    def _refuse_a_silent_task(self, stage: Stage) -> None:
-        """An evaluation epoch that ended without one output for a task with metrics is an integration slip.
-
-        A training step may legitimately produce nothing to evaluate — a head that only decodes in eval
-        mode — so a missing output is skipped there. In ``val`` and ``test`` a task the model never
-        answered for would have its metrics computed on nothing and reported under an honest name,
-        which is the silent failure this refusal replaces.
-        """
-        answered = self._answered[stage]
-        self._answered[stage] = set()
-        if stage is Stage.TRAIN:
-            return
-        silent = [
-            task.name
-            for task in self._tasks
-            if self._metrics.get(task.name, {}).get(stage) and task.name not in answered
-        ]
-        if silent:
+    def _refuse_metrics_for_a_task_that_is_not_learned(self, metrics: Mapping[str, object]) -> None:
+        unknown = sorted(metrics.keys() - self.learner.tasks.keys())
+        if unknown:
             raise ValueError(
-                f"Task '{silent[0]}' produced no output in a whole {stage} epoch, and its metrics would report on "
-                f"nothing: the model's outputs must carry every task the run declares. Declared: "
-                f"{', '.join(task.name for task in self._tasks)}; answered: {', '.join(sorted(answered)) or 'none'}."
+                f"Metrics are declared for {', '.join(unknown)}, which this run does not learn: it has "
+                f"{', '.join(sorted(self.learner.tasks)) or 'no tasks'}. Nothing would ever update them."
             )
 
-    @staticmethod
-    def _batch_size(batch: Batch) -> int:
-        return len(next(iter(batch.inputs.values())))
+
+def _as_read_in(declared: MetricCollection, stage: Stage) -> MetricCollection:
+    """This stage's own copy of one task's collection, holding only what is read in this stage.
+
+    Cloned before it is narrowed and never after: measured on torchmetrics 1.9.0, a collection built
+    from another's live members shares their state, so two stages would accumulate into one reading.
+    Rebuilt rather than emptied in place, measured on the same version: deleting a member leaves the
+    compute groups still naming it, and the next ``update`` raises on the name that is gone.
+    """
+    kept = declared.clone()
+    read: dict[str, Metric | MetricCollection] = {
+        label: metric for label, metric in kept.items() if _is_read_in(metric, stage)
+    }
+    return MetricCollection(read)
 
 
-def _preview(result: StepResult) -> StepPreview:
-    """Detach what a display can use; leave the graph, the loss and the features behind."""
-    return StepPreview(
-        outputs={name: value.detach() for name, value in result.prediction.outputs.items()},
-        targets={name: value.detach() for name, value in result.targets.items()},
-    )
+def _is_read_in(metric: object, stage: Stage) -> bool:
+    """Whether this stage is one the metric is meaningful in; a metric that says nothing is read in all."""
+    return stage in metric.read_on if isinstance(metric, DeclaresStages) else True
+
+
+def module_at(pl_module: L.LightningModule, path: str, *, reader: str) -> nn.Module:
+    """The sub-module a dot-path names, relative to the model, or a message naming what is there.
+
+    Here rather than beside whichever callback walks one: the path is *this* module's layout, the same
+    one ``MODEL_PREFIX`` turns into a checkpoint's keys, so a config's path and a saved file's contents
+    are two readings of one declaration rather than two spellings to keep in step.
+
+    Two walks rather than one: where the model sits is this module's own fact, and the path under it is
+    what a declaration wrote, so each is answered for by whoever owns it. Written as one, a refusal would
+    quote the reader their own path with this module's prefix glued to the front of it.
+
+    Parameters:
+        pl_module: The training module the path is relative to the model of.
+        path: Dot-path under the model — ``backbone``, ``heads.species``.
+        reader: Who is asking, so a refusal names the declaration the path was written in.
+    """
+    holder = submodule_at(pl_module, TrainingModule.MODEL, reader=type(pl_module).__name__)
+    return submodule_at(holder, path, reader=reader)

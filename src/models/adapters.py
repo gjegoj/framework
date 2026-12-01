@@ -1,154 +1,138 @@
-"""Training a low-rank delta instead of the weights it stands in for."""
+"""Parameters a run adds to a network it did not build, and folds back into it before the run ends."""
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, override
 
+from torch import nn
+
+from src.core import submodule_at
 from src.models.registry import adapter_registry
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from peft import LoraModel
 
-    from torch import Tensor, nn
+DECLARATION = "adapter"
+"""The section an adapter is declared in, so a refusal names the key a reader would go and edit."""
 
-log = logging.getLogger(__name__)
+DELTA_NAME = "default"
+"""What this run's added parameters are called inside peft, which keeps several sets under names.
 
-type Adapters = Callable[[nn.Module], None]
-"""Injects trainable adapters into a model in place and freezes what they stand in for.
-
-Returns nothing on purpose: the model is rewritten, and a returned module would
-suggest the original survived it. Not to be read as ``models.composite.TargetAdapter``,
-which shapes one batch's target — this adapts a model's parameters.
+A run declares one ``adapter`` section, so there is one, and nothing this framework writes ever carries
+the name: the delta is folded back in before a checkpoint of it is ever read.
 """
 
 
-@adapter_registry.register("lora")
-class LoraAdapters:
-    """Low-rank adapters on the named projections, everything else frozen.
+class Adapter(ABC):
+    """A run's own parameters over weights it did not learn, kept apart until the run is over.
 
-    The backbone stays frozen and a small ``lora_A``/``lora_B`` pair learns beside each
-    targeted projection — measured on a timm ViT-tiny, 118K trainable of 5.6M. Applied as
-    a transformation of a built model, because peft rewrites the layers in place; peft is
-    imported inside the calls that need it (measured: 5.5 s import).
+    Two moments, and the order between them is the design. A delta is attached after the network is
+    built and before it is trained, so that the epochs are spent on it; it is folded back in after the
+    epoch the run kept has been restored and before anything is evaluated or shipped, so that what the
+    run leaves behind is named exactly as a run that adapted nothing. Measured on peft 0.20.0: folding
+    reproduces the adapted answer to 2.4e-08 and restores every ``state_dict`` key.
+
+    A *part* of the model rather than the whole of it, and that is the difference this class exists to
+    make. Wrapping the model moves every path under it — ``backbone`` becomes ``base_model.model.backbone``
+    (measured) — and those paths are a contract: a freeze callback writes them, a checkpoint carries
+    them, a parameter group is split by them. Adapting a named part leaves all of them naming what they
+    named, and only the adapted leaves gain a level.
+
+    Attached in the constructor rather than by a call of its own: between an adapter that exists and one
+    that has been attached there is no state worth representing, and a second step would leave ``merge``
+    with a question to answer about a run that never took the first.
 
     Parameters:
-        target_modules (Sequence[str]): Module-name suffixes or regexes to adapt, e.g.
-            ``[qkv, proj, fc1, fc2]`` for a timm ViT. No default; matching nothing is refused.
-        rank (int): Width of the delta — peft's ``r``.
-        alpha (float): Scaling numerator; the effective scale is ``alpha / rank``.
-        dropout (float): Dropout on the adapter's input.
-        **kwargs: Forwarded verbatim to ``peft.LoraConfig`` (``use_dora``, ``use_rslora``, ``bias``, ...).
+        module: Dot-path of what to adapt, relative to the model — ``backbone``, ``backbone.blocks``.
+        model: The network this run will train; it is adapted in place.
+    """
+
+    def __init__(self, module: str, model: nn.Module) -> None:
+        self.module = module
+        self.target = submodule_at(model, module, reader=f"`{DECLARATION}.module`")
+
+    @abstractmethod
+    def merge(self) -> None:
+        """Fold what was learned into the weights it was added to, leaving the network named as it was."""
+        raise NotImplementedError
+
+
+@adapter_registry.register("lora")
+class LoraAdapter(Adapter):
+    """A low-rank delta beside chosen weights: the network is held still and two small matrices learn.
+
+    Which weights is the one thing with no safe default. peft matches a name against the end of a
+    module's path, so ``qkv`` reaches every attention projection of a transformer and ``conv1`` every
+    first convolution of a residual block — and a name reaching none of them is refused here with the
+    parts that are actually there, which peft's own message cannot know to offer.
+
+    Parameters:
+        module: Dot-path of what to adapt, relative to the model.
+        model: The network this run will train; it is adapted in place.
+        target_modules: Which parts under ``module`` the delta is added beside, by the end of their path.
+        r: The rank of the delta — how many columns the pair of matrices shares, and the whole of what
+            this costs in parameters.
+        alpha: What the delta is scaled by, as ``alpha / r``; with the default pair it is doubled.
+        dropout: Dropout over the input of the delta during training, in the usual place.
     """
 
     def __init__(
         self,
+        module: str,
+        model: nn.Module,
+        *,
         target_modules: Sequence[str],
-        rank: int = 8,
-        alpha: float = 16.0,
+        r: int = 8,
+        alpha: int = 16,
         dropout: float = 0.0,
-        **kwargs: Any,
     ) -> None:
-        if not target_modules:
-            raise ValueError("LoraAdapters needs at least one target module, e.g. target_modules: [qkv, proj].")
-        if rank <= 0:
-            raise ValueError(f"LoRA rank is the width of the delta and must be positive, got {rank}.")
-        self.target_modules = list(target_modules)
-        self.rank = rank
-        self.alpha = alpha
-        self.dropout = dropout
-        self._options = kwargs
+        super().__init__(module, model)
+        from peft import LoraConfig, LoraModel
 
-    def __call__(self, model: nn.Module) -> None:
-        from peft import LoraConfig, inject_adapter_in_model
+        declared = LoraConfig(r=r, lora_alpha=alpha, lora_dropout=dropout, target_modules=list(target_modules))
+        try:
+            self._delta: LoraModel = LoraModel(self.target, declared, DELTA_NAME)
+        except ValueError as error:
+            raise ValueError(self._nothing_it_could_adapt(target_modules)) from error
 
-        inject_adapter_in_model(
-            LoraConfig(
-                r=self.rank,
-                # peft annotates lora_alpha as int but only ever divides by r — keep the float.
-                lora_alpha=self.alpha,  # type: ignore[arg-type]
-                lora_dropout=self.dropout,
-                target_modules=self.target_modules,
-                **self._options,
-            ),
-            model,
+    @override
+    def merge(self) -> None:
+        """Fold the delta into the weights it was added beside, and take its layers back out.
+
+        The module it answers with is the one it was handed, adapted in place, which is why nothing here
+        puts anything back: the network already holds what was merged, under the names it started with.
+        """
+        self._delta.merge_and_unload()
+
+    def _nothing_it_could_adapt(self, target_modules: Sequence[str]) -> str:
+        """What to write instead, which is the half of this refusal peft has no way to answer.
+
+        Shaped like ``load_weights``: the library's own sentence stands above, because it says precisely
+        what it could not do, and this adds what a reader needs — the declaration to edit, the module it
+        was searched under, and the names that are there.
+        """
+        named = ", ".join(sorted(_where_a_delta_fits(self.target))) or "no part at all"
+        return (
+            f"`{DECLARATION}.target_modules` names {', '.join(target_modules)}, and peft could not adapt "
+            f"{type(self.target).__name__} at `{DECLARATION}.module: {self.module}` with it — peft's own "
+            f"words are above. A name is matched against the end of a module's path, and a low-rank delta "
+            f"goes beside a weight that is a matrix; under this module that is {named}."
         )
-        adapted = _adapted_layers(model)
-        if not adapted:
-            raise ValueError(
-                f"LoRA matched no module against target_modules={self.target_modules}. Check the names "
-                "against the backbone's named_modules() — an unmatched target would train every weight."
-            )
-        for name, parameter in model.named_parameters():
-            parameter.requires_grad = "lora_" in name
-        trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
-        total = sum(parameter.numel() for parameter in model.parameters())
-        log.info("LoRA adapted %d layers; %d of %d parameters train.", len(adapted), trainable, total)
 
 
-def graft_base_weights(model: nn.Module, weights: Mapping[str, Tensor]) -> bool:
-    """Load a plain checkpoint's weights beneath the model's adapters, exactly.
+def _where_a_delta_fits(module: nn.Module) -> set[str]:
+    """The end of the path of every part a low-rank delta could go beside, which is every weight matrix.
 
-    peft renamed every targeted layer (``net.weight`` → ``net.base_layer.weight``), so the
-    plain keys are rewritten to the adapted names; ``lora_B`` initialises at zero, so the
-    grafted model computes exactly what the checkpoint says until training moves the delta.
-    Returns ``False`` when there is nothing to graft (no adapters, or adapter keys already
-    present); raises when the renamed weights still do not fit.
+    A rule about the tensor rather than a copy of the list of classes peft handles: that list is peft's
+    to grow, and a second copy of it here would drift into offering parts that cannot be adapted. What
+    the rule answers was measured — ``qkv, proj, fc1, fc2`` over a ViT, ``conv1, conv2`` over a resnet —
+    which is the whole of what a reader wants to see and four names rather than the forty-one a module
+    tree holds.
     """
-    adapted = {name for name, _ in _adapted_layers(model)}
-    if not adapted or any(".base_layer." in key or "lora_" in key for key in weights):
-        return False
-    renamed = {_beneath(key, adapted): value for key, value in weights.items()}
-    try:
-        report = model.load_state_dict(renamed, strict=False)
-    except RuntimeError as error:
-        # ``strict=False`` forgives absent keys, not mismatched shapes — a head sized
-        # for different classes still raises, and it deserves the named refusal too.
-        raise ValueError(
-            f"The checkpoint does not fit {type(model).__name__} even beneath the adapters — "
-            "the mismatched shapes are above. The graft renames the adapted layers and nothing "
-            "else; a layer of a different width is the architecture disagreeing, not the naming."
-        ) from error
-    strays = [key for key in report.missing_keys if "lora_" not in key] + list(report.unexpected_keys)
-    if strays:
-        raise ValueError(
-            f"The checkpoint does not fit {type(model).__name__} even beneath the adapters: "
-            f"{', '.join(strays)}. The graft renames the adapted layers and nothing else — "
-            "this checkpoint disagrees with the model's architecture itself."
-        )
-    log.info(
-        "Grafted the checkpoint's weights beneath %d adapted layers; the deltas keep their fresh start.", len(adapted)
-    )
-    return True
-
-
-def _beneath(key: str, adapted: set[str]) -> str:
-    """The adapted spelling of one plain parameter key; untouched where no adapter sits."""
-    owner, _, parameter = key.rpartition(".")
-    return f"{owner}.base_layer.{parameter}" if owner in adapted else key
-
-
-def merge_adapters(model: nn.Module) -> int:
-    """Fold every adapter into the layer it stands in for, and return how many were folded.
-
-    Exact, measured: outputs unchanged, keys identical to a model that never saw peft.
-    Destructive, so it belongs after the run's final weights are in place — a checkpoint is
-    keyed with ``lora_`` names a folded model no longer has. A no-op on an unadapted model.
-    """
-    adapted = _adapted_layers(model)
-    for name, module in adapted:
-        module.merge(safe_merge=True)
-        parent_name, _, child_name = name.rpartition(".")
-        parent = model.get_submodule(parent_name) if parent_name else model
-        setattr(parent, child_name, module.get_base_layer())
-    if adapted:
-        log.info("Folded %d LoRA layers back into their weights.", len(adapted))
-    return len(adapted)
-
-
-def _adapted_layers(model: nn.Module) -> list[tuple[str, Any]]:
-    """Every peft LoRA layer in the tree, named — empty when peft never ran."""
-    from peft.tuners.lora import LoraLayer
-
-    return [(name, module) for name, module in model.named_modules() if isinstance(module, LoraLayer)]
+    return {
+        name.rsplit(".", 1)[-1]
+        for name, part in module.named_modules()
+        if name and isinstance(getattr(part, "weight", None), nn.Parameter) and part.weight.dim() >= 2
+    }

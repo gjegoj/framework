@@ -1,71 +1,71 @@
-"""Per-task class colours: the golden angle around the hue circle."""
+"""Per-class colours: one for telling classes apart, one for writing a class's name.
+
+Two readings of one hue, because the two jobs pull opposite ways. A mask over a photograph and a
+swatch in a sidebar want colours that separate at a glance, which is a mid-lightness palette. Text at
+chip size wants contrast against its ground, which the same palette does not have. So the hue is the
+class's identity and the lightness is chosen per job.
+"""
 
 from __future__ import annotations
 
 import colorsys
 import zlib
-from typing import TYPE_CHECKING, Final
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
+from collections.abc import Sequence
+from typing import Final
 
 GOLDEN_ANGLE: Final = 137.508
-"""Successive hues land maximally far apart at any count — the reason for the angle."""
+"""Successive hues land maximally far apart at any count — the reason for this angle and no other."""
 
 REGRESSION_COLOR: Final = "#607d8b"
-"""Regression has no classes, so it takes one neutral colour outside every palette."""
+"""A regressed number has no classes, so it takes one neutral colour outside every palette."""
 
 FALLBACK_COLOR: Final = "#888888"
-"""A leaf missing from its palette still renders — grey, and visibly unclaimed."""
+"""A leaf missing from its palette still draws — grey, and visibly unclaimed."""
 
 _SATURATION: Final = 0.62
 _LIGHTNESS: Final = 0.52
+"""What separates twelve classes from each other, which is a different job from being readable."""
+
+INK_LIGHTNESS: Final = 0.28
+"""The lightness a class's hue is re-emitted at to be read as text, either way round.
+
+Contrast is symmetric, so one number serves both chips: the class written on white, and white written
+on the class. Chosen by sweeping the whole hue circle rather than the classes of one page — at 0.30
+the worst hue (a yellow-green) reaches only 4.4:1 against white, under the 4.5 that 11px text needs,
+and at 0.32 only 4.0:1. At this value the worst hue reaches 5.0:1. Held by the test, not by this note.
+"""
 
 
 def task_palette(task: str, classes: Sequence[str]) -> dict[str, str]:
-    """Map each class to a reproducible hex colour, offset per task.
+    """Map each class to a reproducible colour, offset per task.
 
-    Classes are sorted, then spaced 137.508° apart around the hue circle from a per-task
-    offset seeded by the task's name: deterministic, distinct at any class count, and one
-    colour per class everywhere it appears. Reordering classes in config cannot recolour a
-    report somebody has already read.
+    Classes are sorted, then spaced ``GOLDEN_ANGLE`` apart around the hue circle from an offset
+    seeded by the task's name: deterministic, distinct at any class count, and one colour per class
+    everywhere it appears. Reordering classes in a config cannot recolour a report somebody has read.
     """
     offset = _hue_offset(task)
     return {name: _hsl_hex((offset + index * GOLDEN_ANGLE) % 360) for index, name in enumerate(sorted(classes))}
 
 
-def _hue_offset(task: str) -> int:
-    """Scatter a task name over the hue circle — a checksum, not a digest.
-
-    ``crc32`` is the honest tool for the job: nothing here is secret, and the
-    goal is only that two task names land far apart. Measured over a dozen
-    plausible names, its offsets stay 5° apart at the closest, where an md5
-    digest folded two of them to within 1° — the same colour to any eye.
-    """
-    return zlib.crc32(task.encode("utf-8")) % 360
-
-
-INK_LIGHTNESS: Final = 0.30
-"""The lightness a class colour is written at on a white chip.
-
-Chosen by measurement, not by eye. The palette's own colours sit at ``0.52``,
-where contrast against white runs from 1.8 to 7.4 across a twelve-class palette
-— most of it below the 4.5 that 11px bold text needs, and the greens unreadable.
-Re-emitting the same hue at ``0.30`` puts the whole palette between 4.8 and 13.3,
-so every class passes while staying recognisably its own colour.
-"""
-
-
 def ink(value: str) -> str:
-    """The same hue, dark enough to read on white — a class's colour as writing."""
+    """The same hue, dark enough to be read against white and to have white read on it."""
     hue, _, saturation = colorsys.rgb_to_hls(*(channel / 255 for channel in hex_to_rgb(value)))
     return _hex(*colorsys.hls_to_rgb(hue, INK_LIGHTNESS, saturation))
 
 
 def hex_to_rgb(value: str) -> tuple[int, int, int]:
-    """``"#rrggbb"`` to ``(r, g, b)`` — what painting mask pixels needs."""
+    """``"#rrggbb"`` as the three numbers a mask is painted with."""
     digits = value.lstrip("#")
     return int(digits[0:2], 16), int(digits[2:4], 16), int(digits[4:6], 16)
+
+
+def _hue_offset(task: str) -> int:
+    """Scatter a task's name over the hue circle — a checksum, not a digest.
+
+    Nothing here is secret; the only requirement is that two task names land far apart, which is
+    what a checksum over a short string already does.
+    """
+    return zlib.crc32(task.encode("utf-8")) % 360
 
 
 def _hsl_hex(hue_degrees: float) -> str:
@@ -74,35 +74,3 @@ def _hsl_hex(hue_degrees: float) -> str:
 
 def _hex(red: float, green: float, blue: float) -> str:
     return f"#{round(red * 255):02x}{round(green * 255):02x}{round(blue * 255):02x}"
-
-
-DARK_INK: Final = "#10131a"
-"""The dark side of ``ink_on`` — near-black with the page's own blue-grey cast."""
-
-
-def ink_on(color: str) -> str:
-    """White or near-black, whichever reads better on ``color`` — measured, not thresholded.
-
-    WCAG relative-luminance contrast decides. Measured over the generated palette:
-    white ink reads at 1.9–2.3:1 on the light classes (yellow ``#d0a439``, cyan
-    ``#39d0d0``) where near-black reads at 8–10:1, and the ranking flips on the dark
-    reds and blues (``#394cd0``: white 6.7, dark 2.8). Comparing the two measured
-    contrasts has no tuning constant to drift: the palette's green sits at YIQ 148,
-    one point under the luma threshold a draft used, and kept unreadable white ink.
-    """
-    return "#ffffff" if _contrast(color, "#ffffff") >= _contrast(color, DARK_INK) else DARK_INK
-
-
-def _contrast(one: str, other: str) -> float:
-    """WCAG contrast ratio between two hex colours."""
-    lighter, darker = sorted((_relative_luminance(one), _relative_luminance(other)), reverse=True)
-    return (lighter + 0.05) / (darker + 0.05)
-
-
-def _relative_luminance(color: str) -> float:
-    def linear(channel: int) -> float:
-        scaled = channel / 255
-        return scaled / 12.92 if scaled <= 0.04045 else ((scaled + 0.055) / 1.055) ** 2.4
-
-    red, green, blue = (linear(channel) for channel in hex_to_rgb(color))
-    return 0.2126 * red + 0.7152 * green + 0.0722 * blue

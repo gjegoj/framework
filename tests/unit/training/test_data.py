@@ -1,154 +1,207 @@
-"""``TrainingData``: per-stage DataLoaders from an already-set-up ``DataModule``."""
+"""Stage datasets in, DataLoaders out: the one adapter between a prepared pipeline and Lightning.
+
+What is under test is the handful of conventions a loop relies on — which split a stage reads, who
+makes the batch, and which options are the stage's own rather than the run's.
+"""
 
 from __future__ import annotations
 
-import logging
-from typing import Any, override
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from types import SimpleNamespace
+from typing import cast
 
-import cv2
+import lightning as L
 import pytest
-from torch.utils.data import RandomSampler, SequentialSampler
+import torch
+from torch.utils.data import DataLoader, Dataset, IterableDataset, RandomSampler, SequentialSampler
+from torch.utils.data.distributed import DistributedSampler
 
-from src.core import Batch, DatasetFacts, Stage
-from src.data import (
-    TableDataModule,
-    single_threaded_cv2,
-)
-from src.data.datamodules.base import DataModule
+from src.core import Batch, DatasetInfo, Sample
+from src.data import DataModule, Preprocessor, single_threaded_cv2
 from src.training import TrainingData
-from tests.support.tables import in_memory_pipeline
+
+SPLITS = {"train": 6, "val": 4, "test": 2}
 
 
-def make_data_module() -> TableDataModule:
-    module, _ = in_memory_pipeline(input="point")
-    return module
+class Rows(Dataset[Sample]):
+    """As many samples as the split has, each carrying the number it sits at."""
+
+    def __init__(self, split: str, size: int) -> None:
+        self.split, self.size = split, size
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, index: int) -> Sample:
+        return Sample(inputs={"row": torch.tensor([index])}, metadata={"split": self.split})
 
 
-class TrainAndValOnly(DataModule):
-    """A pipeline that honestly carries no test split, as a YOLO descriptor often does."""
+class Marked(Preprocessor):
+    """A preprocessor whose collate is recognisable, so a batch can say who made it."""
 
-    def __init__(self, complete: TableDataModule) -> None:
-        self._complete = complete
+    @property
+    def info(self) -> DatasetInfo:
+        return DatasetInfo(inputs={}, targets={})
 
-    @override
-    def setup(self) -> DatasetFacts:
-        return {}
+    def preprocess(self, sample: Sample, transform: object = None) -> Sample:
+        return sample
 
-    @override
-    def dataset(self, stage: Stage) -> Any:
-        if stage is Stage.TEST:
-            raise LookupError("No dataset for stage 'test'. Available stages: train, val.")
-        return self._complete.dataset(stage)
+    def collate(self, samples: Sequence[Sample]) -> Batch:
+        return Batch(
+            inputs={"row": torch.stack([torch.as_tensor(one.inputs["row"]) for one in samples])},
+            count=len(samples),
+            metadata={"collated_by": "preprocessor", "split": samples[0].metadata["split"]},
+        )
 
 
-def test_a_run_with_no_test_data_is_tested_on_its_validation_set() -> None:
-    """Falling back lets the run finish and report, instead of dying with the weights trained.
+class Prepared(DataModule):
+    """A module whose splits are already prepared: this is a test about loaders, not about sources."""
 
-    A pipeline may honestly carry no test split: a YOLO descriptor often ships
-    without one, and per-stage sources need not declare all three.
+    def __init__(self) -> None:
+        self._preprocessor = Marked()
+
+    @property
+    def preprocessor(self) -> Preprocessor:
+        return self._preprocessor
+
+    @property
+    def info(self) -> DatasetInfo:
+        return DatasetInfo(inputs={}, targets={}, splits=tuple(SPLITS))
+
+    def setup(self, splits: Sequence[str]) -> None:
+        return None
+
+    def dataset(self, split: str) -> Dataset[Sample]:
+        if split not in SPLITS:
+            raise LookupError(f"No split named {split!r}.")
+        return Rows(split, SPLITS[split])
+
+
+@pytest.fixture
+def data() -> TrainingData:
+    return TrainingData(Prepared(), batch_size=2)
+
+
+def first(batches: Iterable[Batch]) -> Batch:
+    return next(iter(batches))
+
+
+class TestStages:
+    @pytest.mark.parametrize("stage", list(SPLITS))
+    def test_every_stage_reads_the_split_of_its_own_name(self, data: TrainingData, stage: str) -> None:
+        loaders: Mapping[str, object] = {
+            "train": data.train_dataloader,
+            "val": data.val_dataloader,
+            "test": data.test_dataloader,
+        }
+
+        batch = first(loaders[stage]())  # type: ignore[operator]
+
+        assert batch.metadata["split"] == stage
+
+    def test_a_batch_is_made_by_the_preprocessor_that_prepared_the_samples(self, data: TrainingData) -> None:
+        """Collation belongs to the pipeline: a ragged modality collates its own way, and this adapter never knows."""
+        assert first(data.train_dataloader()).metadata["collated_by"] == "preprocessor"
+
+    def test_training_shuffles_and_evaluation_keeps_the_order_it_was_given(self, data: TrainingData) -> None:
+        assert isinstance(data.train_dataloader().sampler, RandomSampler)
+        assert isinstance(data.val_dataloader().sampler, SequentialSampler)
+        assert isinstance(data.test_dataloader().sampler, SequentialSampler)
+
+
+class TestOptions:
+    def test_only_training_may_drop_an_incomplete_batch(self) -> None:
+        """Evaluation reports on every sample it was given; a dropped tail would be a silently smaller test."""
+        data = TrainingData(Prepared(), batch_size=4, drop_last=True)
+
+        assert data.train_dataloader().drop_last is True
+        assert data.val_dataloader().drop_last is False
+
+    def test_whatever_else_a_run_declares_reaches_every_loader(self, data: TrainingData) -> None:
+        declared = TrainingData(Prepared(), batch_size=2, num_workers=2, pin_memory=True)
+
+        assert declared.val_dataloader().num_workers == 2
+        assert declared.val_dataloader().pin_memory is True
+        assert data.val_dataloader().num_workers == 0
+
+    def test_workers_decode_on_one_thread_each_unless_the_run_says_otherwise(self, data: TrainingData) -> None:
+        """Workers are the parallelism; cv2's own pool would run them against each other."""
+
+        def mine(worker: int) -> None:
+            return None
+
+        assert data.train_dataloader().worker_init_fn is single_threaded_cv2
+        assert TrainingData(Prepared(), worker_init_fn=mine).train_dataloader().worker_init_fn is mine
+
+
+class TestAcrossDevices:
+    """The one thing several devices must not do to a report: score a row twice because a batch was padded."""
+
+    @staticmethod
+    def loader(stage: str, *, world_size: int, rank: int = 0) -> DataLoader[Sample]:
+        data = TrainingData(Prepared(), batch_size=2)
+        # What Lightning attaches before it asks for a loader, and all this decision needs of it.
+        data.trainer = cast("L.Trainer", SimpleNamespace(world_size=world_size, global_rank=rank))
+        return cast("DataLoader[Sample]", getattr(data, f"{stage}_dataloader")())
+
+    @staticmethod
+    def rows(loader: DataLoader[Sample]) -> list[int]:
+        return [int(row) for batch in loader for row in batch.inputs["row"]]
+
+    @pytest.mark.parametrize(("stage", "devices"), [("val", 3), ("test", 2)])
+    def test_evaluation_reads_every_row_exactly_once_across_the_devices(self, stage: str, devices: int) -> None:
+        read = [row for rank in range(devices) for row in self.rows(self.loader(stage, world_size=devices, rank=rank))]
+
+        assert sorted(read) == list(range(SPLITS[stage])), "a padded tail is scored twice and skews the report"
+
+    def test_the_sampler_is_one_lightning_leaves_alone(self) -> None:
+        """Measured on lightning 2.6.5: it inserts its own padding sampler unless the loader carries a
+        ``DistributedSampler`` already, so being one is what keeps ours from being wrapped."""
+        assert isinstance(self.loader("val", world_size=2).sampler, DistributedSampler)
+
+    def test_training_is_left_to_lightning(self) -> None:
+        """Gradients sync every step, so every device owes the same number of them; a repeat is the cheaper cost."""
+        assert isinstance(self.loader("train", world_size=2).sampler, RandomSampler)
+
+    def test_one_device_reads_the_split_as_it_is(self) -> None:
+        assert isinstance(self.loader("val", world_size=1).sampler, SequentialSampler)
+
+
+class Streamed(Rows, IterableDataset[Sample]):
+    """A split that yields its samples rather than answering by index."""
+
+    def __iter__(self) -> Iterator[Sample]:
+        return iter(self[index] for index in range(self.size))
+
+
+class Streaming(Prepared):
+    """A pipeline whose splits can only be read from front to back."""
+
+    def dataset(self, split: str) -> Dataset[Sample]:
+        return Streamed(split, SPLITS[split])
+
+
+def test_a_split_that_can_only_be_streamed_is_refused_by_name() -> None:
+    """Training shuffles and evaluation takes each rank's share, and both address rows by index.
+
+    Refused here rather than left to torch, whose own message — "DataLoader with IterableDataset:
+    expected unspecified shuffle option" — names neither the split nor the pipeline that served it.
     """
-    partial = TrainAndValOnly(make_data_module())
-    data = TrainingData(partial, batch_size=2)
-
-    assert data.test_dataloader().dataset is partial.dataset(Stage.VAL)
+    with pytest.raises(TypeError, match="train"):
+        TrainingData(Streaming(), batch_size=2).train_dataloader()
 
 
-def test_the_substitution_of_val_for_test_is_said_out_loud(caplog: pytest.LogCaptureFixture) -> None:
-    """Silence here publishes an optimistic number under an honest name.
+def test_the_data_adapter_implements_no_hook_the_module_would_win_over() -> None:
+    """Three hooks belong to the module and the data module both, and Lightning prefers the data module's.
 
-    Every `test/*` scalar would be computed on the rows the checkpoint was selected
-    on, reported under the one stage name that is supposed to mean held-out data.
+    This adapter implements none of them, which is what makes the notice a run prints about the pair
+    vacuous here — what Lightning says is being ignored is the base class's own empty body. The CLI
+    silences that notice on the strength of this, so a hook added here has to be read as revoking it.
+    The list is asked of Lightning rather than written out, because it is Lightning's to grow.
     """
-    data = TrainingData(TrainAndValOnly(make_data_module()), batch_size=2)
+    from lightning.pytorch.trainer.connectors.data_connector import _DataHookSelector
 
-    with caplog.at_level(logging.WARNING):
-        data.test_dataloader()
+    shared = _DataHookSelector._valid_hooks
+    implemented = [name for name in shared if getattr(TrainingData, name) is not getattr(L.LightningDataModule, name)]
 
-    said = [record.message for record in caplog.records if "no test data" in record.message]
-    assert len(said) == 1
-    assert "validation set" in said[0]
-
-
-def test_a_run_that_has_test_data_is_tested_on_it_and_says_nothing(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The fallback must not fire — nor warn — when there is nothing to fall back from."""
-    complete = make_data_module()
-    data = TrainingData(complete, batch_size=2)
-
-    with caplog.at_level(logging.WARNING):
-        loader = data.test_dataloader()
-
-    assert loader.dataset is complete.dataset(Stage.TEST)
-    assert not [record for record in caplog.records if "no test data" in record.message]
-
-
-def test_train_loader_shuffles_and_collates_batches() -> None:
-    data = TrainingData(make_data_module(), batch_size=2)
-
-    loader = data.train_dataloader()
-    batch = next(iter(loader))
-
-    assert isinstance(loader.sampler, RandomSampler)
-    assert isinstance(batch, Batch)
-    assert batch.inputs["point"].shape == (2, 2)
-
-
-def test_evaluation_loaders_keep_the_order() -> None:
-    data = TrainingData(make_data_module(), batch_size=2)
-
-    assert isinstance(data.val_dataloader().sampler, SequentialSampler)
-    assert isinstance(data.test_dataloader().sampler, SequentialSampler)
-
-
-def test_unknown_loader_options_reach_torch() -> None:
-    """The forwarding convention: a knob the adapter never declared still works."""
-    data = TrainingData(make_data_module(), batch_size=2, num_workers=1, prefetch_factor=2)
-
-    assert data.train_dataloader().prefetch_factor == 2
-
-
-def test_only_training_drops_the_last_batch() -> None:
-    """A truncated val/test split would mean metrics computed on part of the data."""
-    data = TrainingData(make_data_module(), batch_size=3, drop_last=True)
-
-    assert data.train_dataloader().drop_last is True
-    assert data.val_dataloader().drop_last is False
-    assert data.test_dataloader().drop_last is False
-
-
-def test_workers_decode_with_one_cv2_thread() -> None:
-    """Eight workers on eight cores must not run sixty-four decoding threads.
-
-    The function is what every worker runs on start; called here, it must leave
-    cv2 answering one thread — the workers are the parallelism.
-    """
-    before = cv2.getNumThreads()
-    try:
-        single_threaded_cv2(0)
-        assert cv2.getNumThreads() == 1
-    finally:
-        cv2.setNumThreads(before)
-
-
-def test_every_stage_loader_carries_the_cv2_worker_init() -> None:
-    """Wired per loader rather than set once in the parent process.
-
-    A parent-process setting survives only while ``fork`` lets children inherit
-    it, and dies under ``spawn`` — the loader carries the init to every worker.
-    """
-    data = TrainingData(make_data_module(), batch_size=2)
-
-    assert data.train_dataloader().worker_init_fn is single_threaded_cv2
-    assert data.val_dataloader().worker_init_fn is single_threaded_cv2
-    assert data.test_dataloader().worker_init_fn is single_threaded_cv2
-
-
-def test_a_callers_own_worker_init_is_honoured() -> None:
-    """The framework fills a default; it does not overrule a caller's declaration."""
-
-    def their_own(worker_id: int) -> None: ...
-
-    data = TrainingData(make_data_module(), batch_size=2, worker_init_fn=their_own)
-
-    assert data.train_dataloader().worker_init_fn is their_own
+    assert shared and implemented == []

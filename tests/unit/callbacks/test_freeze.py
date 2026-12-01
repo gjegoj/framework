@@ -1,204 +1,102 @@
-"""``Freeze``: a backbone held still while the head learns, and let go on schedule."""
+"""Holding part of a model still while the rest learns, and letting it go when the run says."""
 
 from __future__ import annotations
 
-import logging
-from functools import partial
-from typing import Any, cast
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
-import lightning as L
 import pytest
 import torch
 from torch import nn
 
-from src.callbacks import Freeze
-from src.callbacks.registry import callback_registry
-from src.models import DistilledModel
-from src.training import TrainingModule
-from tests.support.fakes import FlattenBackbone, a_composite
-from tests.support.lightning import quiet_trainer
+from src.callbacks.freeze import Freeze
+from tests.unit.callbacks.conftest import prepared, statistics_of, weights_of
 
 
-class BackboneAndHead(nn.Module):
-    """A stand-in module with the two parts a transfer-learning run has."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.backbone = nn.Linear(4, 4)
-        self.head = nn.Linear(4, 2)
+def freezing(**declared: Any) -> list[dict[str, Any]]:
+    return [{"name": "freeze", "modules": ["backbone"], **declared}]
 
 
-def module(model: nn.Module) -> L.LightningModule:
-    """A stand-in for the training module: the callback reads ``pl_module.model`` and walks from there."""
-    root = nn.Module()
-    root.add_module("model", model)
-    return cast("L.LightningModule", root)
+def test_what_is_named_is_held_still_while_the_rest_learns(declaration: Mapping[str, Any]) -> None:
+    """Declared with ``train_bn: false``, so that held still means all of it: normalisation keeps
+    learning by default, and what it learns has a test of its own below."""
+    built = prepared(declaration, callbacks=freezing(train_bn=False))
+    model = built.module.learner.model
+    backbone, head = weights_of(model.get_submodule("backbone")), weights_of(model.get_submodule("heads.species"))
+
+    built.trainer.fit(built.module, datamodule=built.data)
+
+    assert torch.equal(weights_of(model.get_submodule("backbone")), backbone), "the frozen part learned anyway"
+    assert not torch.equal(weights_of(model.get_submodule("heads.species")), head), "and the rest learned nothing"
 
 
-def frozen(part: nn.Module) -> bool:
-    return not any(parameter.requires_grad for parameter in part.parameters())
+def test_it_lets_go_at_the_epoch_the_run_declared(declaration: Mapping[str, Any]) -> None:
+    """Half of a two-epoch run is the first whole epoch at that share, so the second one trains it.
+
+    Held with ``train_bn: false`` so that the only thing able to move these weights is being let go.
+    """
+    built = prepared(declaration, epochs=2, callbacks=freezing(until=0.5, train_bn=False))
+    backbone = weights_of(built.module.learner.model.get_submodule("backbone"))
+
+    built.trainer.fit(built.module, datamodule=built.data)
+
+    assert not torch.equal(weights_of(built.module.learner.model.get_submodule("backbone")), backbone)
 
 
-class _Parts(nn.Module):
-    """A model with the one part a transfer-learning run holds still."""
+@pytest.mark.parametrize(
+    ("train_bn", "moves"),
+    [pytest.param(True, True, id="kept learning"), pytest.param(False, False, id="held with the rest")],
+)
+def test_normalisation_may_keep_learning_this_datasets_statistics(
+    declaration: Mapping[str, Any], train_bn: bool, moves: bool
+) -> None:
+    """Those statistics describe *this* data, not the one the frozen weights were trained on."""
+    built = prepared(declaration, callbacks=freezing(train_bn=train_bn))
+    before = statistics_of(built.module.learner.model.get_submodule("backbone"))
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.backbone = nn.Linear(4, 4)
+    built.trainer.fit(built.module, datamodule=built.data)
 
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return cast("torch.Tensor", self.backbone(inputs))
-
-
-class _Trainable(L.LightningModule):
-    """Something to freeze, something to keep learning, and a step for each stage."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.model = _Parts()  # its backbone is the part held still
-        self.head = nn.Linear(4, 2)  # so the step still has a gradient to take
-
-    def training_step(self, batch: Any, batch_index: int) -> torch.Tensor:
-        inputs, targets = batch
-        return nn.functional.cross_entropy(self.head(self.model(inputs)), targets)
-
-    def test_step(self, batch: Any, batch_index: int) -> None:
-        return None
-
-    def configure_optimizers(self) -> torch.optim.Optimizer:
-        return torch.optim.SGD(self.parameters(), lr=0.1)
+    assert torch.equal(statistics_of(built.module.learner.model.get_submodule("backbone")), before) is not moves
 
 
-def test_the_named_module_is_frozen_before_training() -> None:
-    parts = BackboneAndHead()
+def test_a_path_that_names_nothing_says_what_is_there_instead(declaration: Mapping[str, Any]) -> None:
+    built = prepared(declaration, callbacks=freezing(modules=["trunk"]))
 
-    Freeze(modules=["backbone"]).freeze_before_training(module(parts))
-
-    assert frozen(parts.backbone)
-    assert not frozen(parts.head)
+    with pytest.raises(LookupError, match="backbone"):
+        built.trainer.fit(built.module, datamodule=built.data)
 
 
-class Deep(nn.Module):
-    """A backbone of two layers, so a path can name one of them."""
+def test_a_path_reaching_something_that_is_not_a_module_is_refused(declaration: Mapping[str, Any]) -> None:
+    built = prepared(declaration, callbacks=freezing(modules=["backbone.feature_shapes"]))
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.backbone = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
-
-
-def test_a_path_reaches_into_nested_modules() -> None:
-    parts = Deep()
-
-    Freeze(modules=["backbone.1"]).freeze_before_training(module(parts))
-
-    assert frozen(parts.backbone[1])
-    assert not frozen(parts.backbone[0])
+    with pytest.raises(LookupError, match="feature_shapes"):
+        built.trainer.fit(built.module, datamodule=built.data)
 
 
-def test_the_old_training_module_prefix_is_refused_with_the_new_spelling() -> None:
-    """A config whose paths start at the training module is told what to write instead, not left to match nothing."""
-    with pytest.raises(LookupError, match=r"relative to the model.*'backbone'"):
-        Freeze(modules=["model.backbone"]).freeze_before_training(module(BackboneAndHead()))
-
-
-def test_in_a_distilled_run_the_paths_resolve_against_the_student() -> None:
-    """Distillation nests the student, and a path must not move with the scaffolding around the model that ships."""
-    student_backbone = FlattenBackbone(dim=4)
-    student = a_composite(4, backbone=student_backbone)
-    distilled = DistilledModel(
-        student=student,
-        teachers=[a_composite(4, backbone=FlattenBackbone(dim=4))],
-        criterion=nn.Identity(),  # type: ignore[arg-type]
-    )
-
-    Freeze(modules=["backbone"]).freeze_before_training(module(distilled))
-
-    assert frozen(student_backbone)
-    assert not frozen(student.heads)
-
-
-def test_an_empty_target_list_is_refused() -> None:
-    """Freezing nothing is a config mistake, not a no-op worth running."""
-    with pytest.raises(ValueError, match="at least one"):
+def test_freezing_nothing_is_refused_where_it_was_declared() -> None:
+    with pytest.raises(ValueError, match="named"):
         Freeze(modules=[])
 
 
-def test_a_path_that_names_nothing_lists_what_there_was() -> None:
-    with pytest.raises(LookupError, match="backbone"):
-        Freeze(modules=["encoder"]).freeze_before_training(module(BackboneAndHead()))
+def held(module: nn.Module) -> set[bool]:
+    """Whether each parameter is still held, as a set — one value means the whole part agrees."""
+    return {parameter.requires_grad for parameter in module.parameters()}
 
 
-@pytest.mark.parametrize("until", [0.0, 1.5, -0.5])
-def test_a_schedule_outside_the_run_is_refused(until: float) -> None:
-    with pytest.raises(ValueError, match="until"):
-        Freeze(modules=["backbone"], until=until)
-
-
-def test_a_whole_number_is_an_epoch_and_a_fraction_is_a_share() -> None:
-    assert Freeze(modules=["backbone"], until=3).release_epoch(max_epochs=10) == 3
-    assert Freeze(modules=["backbone"], until=0.3).release_epoch(max_epochs=10) == 3
-
-
-def test_a_share_follows_a_change_of_epoch_count() -> None:
-    """That is the point of expressing it as a share rather than an epoch."""
-    held = Freeze(modules=["backbone"], until=0.5)
-
-    assert (held.release_epoch(max_epochs=10), held.release_epoch(max_epochs=100)) == (5, 50)
-
-
-def test_never_unfreezing_is_the_default() -> None:
-    assert Freeze(modules=["backbone"]).release_epoch(max_epochs=10) == 10  # an epoch the run never reaches
-
-
-def test_it_is_reachable_from_config_by_name() -> None:
-    assert isinstance(callback_registry.create("freeze", modules=["backbone"]), Freeze)
-
-
-def test_the_documented_path_resolves_against_a_real_training_module() -> None:
-    """The other tests build a stand-in named ``model``, so they cannot see this.
-
-    ``modules: [backbone]`` is what the guide and this callback's own docstring
-    tell a user to write, and it only works if the training module really
-    exposes the model the paths are relative to.
-    """
-    backbone = FlattenBackbone(dim=4)
-    built = TrainingModule(
-        model=a_composite(4, backbone=backbone),
-        tasks=[],
-        optimizer_factory=partial(torch.optim.SGD, lr=0.1),
-    )
-
-    Freeze(modules=["backbone"]).freeze_before_training(built)
-
-    assert frozen(backbone)
-
-
-def test_a_share_smaller_than_one_epoch_still_freezes_the_first() -> None:
-    """int() would release at epoch 0 and the declared freeze would be a lie."""
-    assert Freeze(modules=["backbone"], until=0.1).release_epoch(max_epochs=5) == 1
-
-
-def test_the_hold_is_announced_once_for_a_fit_and_not_again_for_the_test_pass(
-    caplog: pytest.LogCaptureFixture,
+def test_a_run_continued_past_the_release_lets_go_as_an_uninterrupted_one_did(
+    declaration: Mapping[str, Any], tmp_path: Path
 ) -> None:
-    """`BaseFinetuning` freezes from `setup`, which Lightning calls once per stage.
+    """``BaseFinetuning`` freezes again from every ``setup``, and a continued run starts after the
+    epoch the release was tied to — so it would be held for the rest of its life, and say nothing."""
+    saving = {"name": "checkpoint", "save_top_k": -1, "dirpath": str(tmp_path / "kept")}
+    declared = [*freezing(until=0.5, train_bn=False), saving]
+    first = prepared(declaration, epochs=4, callbacks=declared)
+    first.trainer.fit(first.module, datamodule=first.data)
+    # One epoch short of the end, which is also past the release: the case a crash actually leaves.
+    written = sorted((tmp_path / "kept").glob("*.ckpt"))[-2]
 
-    Announcing it there printed "frozen until ..." a second time as the test pass
-    began — about a run whose training had already finished, which reads as a run
-    still holding its backbone. The freezing itself stays where Lightning puts it;
-    only the sentence moved to `on_fit_start`.
+    resumed = prepared(declaration, epochs=4, callbacks=declared)
+    resumed.trainer.fit(resumed.module, datamodule=resumed.data, ckpt_path=str(written))
 
-    The moment is given in both currencies, as every boundary in `callbacks/` is.
-    """
-    data = torch.utils.data.DataLoader(
-        torch.utils.data.TensorDataset(torch.randn(4, 4), torch.tensor([0, 1, 0, 1])), batch_size=2
-    )
-    trained = _Trainable()
-    trainer = quiet_trainer(max_epochs=2, callbacks=[Freeze(modules=["backbone"], until=1.0)])
-
-    with caplog.at_level(logging.INFO):
-        trainer.fit(trained, data)
-        trainer.test(trained, data, verbose=False)
-
-    said = [record.getMessage() for record in caplog.records if "Frozen until" in record.getMessage()]
-    assert said == ["Frozen until epoch 2 (step 4): backbone"]
+    assert held(resumed.module.learner.model.get_submodule("backbone")) == {True}

@@ -1,99 +1,59 @@
-"""``Registry`` contract: keyed factories with duplicate protection and named errors."""
+"""A registry maps the names a config may write to the classes that serve them."""
 
 from __future__ import annotations
 
 import pytest
 
-from src.core import Registry
+from src.core.registry import Registry
 
 
-class Greeter:
-    def __init__(self, name: str = "world") -> None:
-        self.name = name
+class Base:
+    pass
 
 
-def test_register_and_create_with_kwargs() -> None:
-    registry: Registry[Greeter] = Registry("greeter")
-    registry.register("plain")(Greeter)
-
-    created = registry.create("plain", name="ds")
-
-    assert isinstance(created, Greeter)
-    assert created.name == "ds"
+@pytest.fixture
+def registry() -> Registry[Base]:
+    return Registry[Base]("loss")
 
 
-def test_register_works_as_a_decorator() -> None:
-    registry: Registry[Greeter] = Registry("greeter")
-
-    @registry.register("decorated")
-    class Decorated(Greeter):
+def test_a_decorator_registers_and_returns_the_class_unchanged(registry: Registry[Base]) -> None:
+    @registry.register("ce")
+    class CrossEntropy(Base):
         pass
 
-    assert isinstance(registry.create("decorated"), Decorated)
+    assert registry.get("ce") is CrossEntropy
+    assert CrossEntropy.__name__ == "CrossEntropy"
 
 
-def test_duplicate_keys_are_rejected() -> None:
-    registry: Registry[Greeter] = Registry("greeter")
-    registry.register("plain")(Greeter)
+def test_the_names_it_lists_come_out_in_one_order(registry: Registry[Base]) -> None:
+    """Tests parametrise over a registry, so the order it lists in is the order their ids appear in."""
+    registry.register("focal")(Base)
+    registry.register("cross_entropy")(Base)
 
-    with pytest.raises(ValueError, match="already"):
-        registry.register("plain")(Greeter)
-
-
-def test_missing_key_error_lists_the_registered_ones() -> None:
-    registry: Registry[Greeter] = Registry("greeter")
-    registry.register("plain")(Greeter)
-
-    with pytest.raises(LookupError, match="plain"):
-        registry.create("typo")
+    assert list(registry) == ["cross_entropy", "focal"]
 
 
-def test_register_instance_returns_the_same_object() -> None:
-    registry: Registry[Greeter] = Registry("greeter")
-    shared = Greeter()
-    registry.register_instance("shared", shared)
+def test_an_unknown_name_is_refused_with_the_known_names_listed(registry: Registry[Base]) -> None:
+    registry.register("dice")(Base)
 
-    assert registry.create("shared") is shared
-
-
-def test_registry_iterates_over_its_keys() -> None:
-    registry: Registry[Greeter] = Registry("greeter")
-    registry.register("a")(Greeter)
-    registry.register("b")(Greeter)
-
-    assert set(registry) == {"a", "b"}
-    assert "a" in registry
+    with pytest.raises(LookupError, match=r"loss.*'focal'.*dice"):
+        registry.get("focal")
 
 
-def test_hashable_composite_keys_work() -> None:
-    registry: Registry[str] = Registry("pair")
-    registry.register_instance(("global", "metric"), "arcface")
-
-    assert registry.create(("global", "metric")) == "arcface"
+def test_an_empty_registry_says_so(registry: Registry[Base]) -> None:
+    with pytest.raises(LookupError, match="none"):
+        registry.get("focal")
 
 
-def test_register_instance_as_a_decorator_serves_one_shared_object() -> None:
-    """The decorator arity exists because Python decorates a class, never an expression."""
-    registry: Registry[Greeter] = Registry("greeter")
+def test_a_name_is_registered_once(registry: Registry[Base]) -> None:
+    registry.register("dice")(Base)
 
-    @registry.register_instance("shared")
-    class Named(Greeter):
-        pass
-
-    assert registry.create("shared") is registry.create("shared")
-    assert isinstance(registry.create("shared"), Named)
+    with pytest.raises(ValueError, match="dice"):
+        registry.register("dice")(Base)
 
 
-def test_a_declaration_that_cannot_build_dies_at_registration_not_first_use() -> None:
-    """The decorator constructs eagerly, so a bad declaration fails at import —
-    the same moment a passed instance would have — and registers nothing."""
-    registry: Registry[Greeter] = Registry("greeter")
+def test_membership_reads_like_a_mapping(registry: Registry[Base]) -> None:
+    registry.register("dice")(Base)
 
-    with pytest.raises(ZeroDivisionError):
-
-        @registry.register_instance("broken")
-        class Broken(Greeter):
-            def __init__(self) -> None:
-                raise ZeroDivisionError
-
-    assert "broken" not in registry
+    assert "dice" in registry
+    assert "focal" not in registry

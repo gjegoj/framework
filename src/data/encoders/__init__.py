@@ -1,28 +1,23 @@
-"""Target encoders: raw column values into the values a task's target starts as."""
+"""Encoders by modality and target type; each registers under the name a config writes."""
 
 from __future__ import annotations
 
-from src.data.encoders.base import FileTargetEncoder, TargetEncoder, VocabularyTargetEncoder
-from src.data.encoders.boxes import BoxesTargetEncoder
-from src.data.encoders.continuous import (
-    BinnedTargetEncoder,
-    GaussianBinsTargetEncoder,
-    LinearBinsTargetEncoder,
-    ScalarTargetEncoder,
-)
-from src.data.encoders.label import LabelTargetEncoder, MultiLabelTargetEncoder
-from src.data.encoders.mask import MaskTargetEncoder
+from src.data.encoders.continuous import GaussianBinsEncoder, LinearBinsEncoder, ScalarEncoder
+from src.data.encoders.identity import IdentityEncoder
+from src.data.encoders.image import ImageEncoder, single_threaded_cv2
+from src.data.encoders.label import LabelEncoder, MultilabelEncoder
+from src.data.encoders.mask import MaskEncoder
+from src.data.encoders.text import TextEncoder
 
 __all__ = [
-    "BinnedTargetEncoder",
-    "BoxesTargetEncoder",
-    "FileTargetEncoder",
-    "GaussianBinsTargetEncoder",
-    "LabelTargetEncoder",
-    "LinearBinsTargetEncoder",
-    "MaskTargetEncoder",
-    "MultiLabelTargetEncoder",
-    "ScalarTargetEncoder",
-    "TargetEncoder",
-    "VocabularyTargetEncoder",
+    "GaussianBinsEncoder",
+    "IdentityEncoder",
+    "ImageEncoder",
+    "LabelEncoder",
+    "LinearBinsEncoder",
+    "MaskEncoder",
+    "MultilabelEncoder",
+    "ScalarEncoder",
+    "TextEncoder",
+    "single_threaded_cv2",
 ]

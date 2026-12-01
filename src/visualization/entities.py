@@ -1,32 +1,40 @@
-"""Visualization IR: one sample projected for display, in FiftyOne's vocabulary."""
+"""What a page is given: one sample projected for display.
+
+Plain values over numpy and the standard library — no tensors, no notion of a task or a model. This is
+the seam the rest of this package is written against, and the reason it can be lifted out whole: every
+name below is something a viewer can see, and nothing above it is.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import numpy as np
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
+type Side = Literal["gt", "pred"]
+"""Which side of a cell something belongs to, in reading order — what is true, then what was said.
 
-type Kind = Literal["gt", "pred"]
+Not ``Kind``: this framework spells a task's kind that way in every experiment file it ships, and one
+word for two things is the thing this package exists to avoid. The two values stay the words a
+computer-vision reader already has, and the stylesheet keys off them.
+"""
 
-KINDS: tuple[Kind, ...] = ("gt", "pred")
-"""Every field kind, in reading order — what is true first, what was predicted second."""
+TRUTH: Side = "gt"
+PREDICTED: Side = "pred"
+SIDES: tuple[Side, ...] = (TRUTH, PREDICTED)
+"""The two sides in reading order, derived from them so a page and whoever fills it cannot disagree."""
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Image:
-    """Pixels ready to display, and where they came from if anywhere.
+    """Pixels ready to show, and where they came from if anywhere.
 
-    ``eq=False`` because an ndarray field breaks the generated ``__eq__`` — the
-    same reason ``TaskComponents`` opts out, and nothing here compares media.
+    ``eq=False`` because an array field breaks the generated ``__eq__``, and nothing compares images.
 
     Parameters:
-        pixels (np.ndarray): ``[H, W, 3]`` uint8 RGB, already denormalised.
-        source (str | None): The path or URL the row named, when it named one;
-            a link or a copy-to-clipboard pill on the cell.
+        pixels: ``[H, W, 3]`` uint8 RGB, already back in the colours a viewer expects.
+        source: The path or URL the sample came from, when there is one — a link on the cell.
     """
 
     pixels: np.ndarray
@@ -34,24 +42,8 @@ class Image:
 
 
 @dataclass(frozen=True, slots=True)
-class Text:
-    """A readable string shown beside its sample — a caption, a prompt, a document.
-
-    Taken from the row rather than from the tensor on purpose: a text input
-    reaches the model as ``input_ids``, and the tokenizer that produced them is
-    not something a callback holds. The row still has the words.
-    """
-
-    text: str
-
-
-type Media = Image | Text
-"""What a sample shows. Keyed by input alias, because a sample may have several."""
-
-
-@dataclass(frozen=True, slots=True)
 class Classification:
-    """One predicted or true class; ``confidence`` only where a model expressed one."""
+    """One class, with the confidence behind it where the side that said it expressed one."""
 
     label: str
     confidence: float | None = None
@@ -59,27 +51,25 @@ class Classification:
 
 @dataclass(frozen=True, slots=True)
 class Classifications:
-    """A multilabel set: every active class, each with its own confidence."""
+    """Several classes at once, each with its own confidence — what a multilabel answer looks like."""
 
     classifications: tuple[Classification, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class Regression:
-    """One regressed number — FiftyOne's shape exactly.
+    """One number.
 
-    Scalar because that is what this framework produces: ``Regression``'s activation collapses
-    a head's output to one value. It carries no error field: the direction of a miss is
-    readable from the two chips, and how far belongs to the verdict, which can be filtered on.
+    It carries no error: which way a prediction missed is readable from the two chips, and how far
+    is a score, which is the thing a page can filter on.
     """
 
     value: float
-    confidence: float | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class SegmentationClass:
-    """One class's boolean mask at display resolution."""
+    """One class's boolean mask, at the resolution it was predicted."""
 
     name: str
     mask: np.ndarray
@@ -87,26 +77,25 @@ class SegmentationClass:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Segmentation:
-    """A segmentation label: the classes present in this sample, one mask each.
+    """The classes present in one sample, a mask each.
 
-    Per class rather than FiftyOne's single integer map, because a dense
-    multilabel task lets classes overlap — which one map cannot express — and
-    because the sidebar switches classes on and off individually.
+    One mask per class rather than a single map of indices: classes may overlap where a dense task is
+    multilabel, which one map cannot say, and the sidebar switches them on and off one at a time.
     """
 
     classes: tuple[SegmentationClass, ...] = ()
 
 
 type Label = Classification | Classifications | Regression | Segmentation
+"""Everything a side of a cell can say. Every arm of it is drawn; see ``renderers.py``."""
 
 
 @dataclass(frozen=True, slots=True)
 class Score:
-    """A number a task measured on one sample.
+    """A number measured on one sample, named as the run names it — ``iou``, ``mae``.
 
-    Named as the framework names it — ``iou``, ``mae`` — so the page and the progress
-    table call one quantity one thing. It carries no direction: the page filters with a
-    two-handle range, and a direction-aware view should read ``metric_registry``.
+    No direction: the page filters with a two-handle band, which needs none, and a low overlap and a
+    high error are the same complaint said two ways.
     """
 
     name: str
@@ -115,43 +104,26 @@ class Score:
 
 @dataclass(frozen=True, slots=True)
 class Verdict:
-    """How one task scored this sample, structured so no consumer parses a string.
+    """How one task scored one sample, structured so nothing downstream parses a string.
 
-    ``correct`` is a whole-match answer: ``True`` only when everything predicted matches,
-    ``False`` when any of it does not, ``None`` where the task has no binary notion of
-    rightness (a regression misses by an amount). ``scores`` are the measured numbers — an
-    IoU, an error — plural because a task can measure itself more than one way.
+    ``correct`` answers the whole match — ``True`` when everything predicted agrees, ``False`` when
+    any of it does not, ``None`` where the task has no yes-or-no notion of right (a number misses by
+    an amount). ``scores`` are what was measured, plural because a task may be measured several ways.
     """
 
     correct: bool | None = None
     scores: tuple[Score, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class TaskView:
-    """One task as a page needs to know it: the name its fields are keyed under, and its class space.
-
-    Named apart from ``Task`` so this package stays a leaf (ADR-0003). A drawer keys a
-    field, spells a class index as a word and names a task in a refusal; a task's kind,
-    weight, criterion and facts are none of its business, and importing them for two
-    attributes would put an arrow back up. The caller holding a ``Task`` builds one.
-    """
-
-    name: str
-    class_names: Sequence[str] | None = None
-
-
 @dataclass(slots=True)
 class SampleView:
-    """One sample projected for display: what it shows and what was said about it.
+    """One cell: the image, what each task said about it on each side, and how each one scored.
 
-    The framework-agnostic layer between annotators (torch) and a renderer (HTML): plain
-    dataclasses over numpy and stdlib. Label names are FiftyOne's; the library itself is
-    not a dependency. ``media`` is keyed by input alias, as ``Batch.inputs`` is; ``fields``
-    by a structural ``(task, kind)`` tuple, never a glued string. Mutable on purpose: each
-    task's annotator writes its fields and verdict in turn.
+    ``fields`` is keyed by a structural ``(task, side)`` pair rather than a glued string, so nothing
+    here has to split back what something else joined. Mutable on purpose: whoever builds a view
+    fills in one task at a time.
     """
 
-    media: dict[str, Media] = field(default_factory=dict)
-    fields: dict[tuple[str, Kind], Label] = field(default_factory=dict)
+    image: Image
+    fields: dict[tuple[str, Side], Label] = field(default_factory=dict)
     verdicts: dict[str, Verdict] = field(default_factory=dict)

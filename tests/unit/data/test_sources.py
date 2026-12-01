@@ -1,75 +1,61 @@
-"""Table sources: file-backed formats behind the ``TableSource`` port."""
+"""Rows come from files in three formats, one or several per source, and can be capped for a smoke run."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from src.data import CsvSource, JsonLinesSource, JsonSource
 from src.data.registry import table_source_registry
+from src.data.sources import TableSource, capped, format_of, source_for
 
 
-def write_csv(path: Path, rows: int, sep: str = ",") -> None:
-    frame = pd.DataFrame({"path": [f"img_{index}.jpg" for index in range(rows)], "label": ["cat"] * rows})
-    frame.to_csv(path, index=False, sep=sep)
+@pytest.fixture
+def table() -> pd.DataFrame:
+    return pd.DataFrame({"image": ["a.png", "b.png", "c.png"], "species": ["cat", "dog", "cat"]})
 
 
-def test_csv_source_reads_one_file(tmp_path: Path) -> None:
-    write_csv(tmp_path / "annotations.csv", rows=3)
-
-    table = CsvSource(tmp_path / "annotations.csv").read()
-
-    assert len(table) == 3
-    assert list(table.columns) == ["path", "label"]
-
-
-def test_reader_kwargs_forward_to_pandas(tmp_path: Path) -> None:
-    write_csv(tmp_path / "semi.csv", rows=2, sep=";")
-
-    table = CsvSource(tmp_path / "semi.csv", sep=";").read()
-
-    assert list(table.columns) == ["path", "label"]
+@pytest.fixture
+def files(tmp_path: Path, table: pd.DataFrame) -> dict[str, Path]:
+    table.to_csv(tmp_path / "rows.csv", index=False)
+    table.to_json(tmp_path / "rows.json", orient="records")
+    (tmp_path / "rows.jsonl").write_text("\n".join(json.dumps(row) for row in table.to_dict("records")))
+    return {suffix: tmp_path / f"rows.{suffix}" for suffix in ("csv", "json", "jsonl")}
 
 
-def test_multiple_paths_concatenate_in_order(tmp_path: Path) -> None:
-    write_csv(tmp_path / "a.csv", rows=2)
-    write_csv(tmp_path / "b.csv", rows=3)
+@pytest.mark.parametrize("suffix", ["csv", "json", "jsonl"])
+def test_every_format_reads_the_same_rows(files: dict[str, Path], table: pd.DataFrame, suffix: str) -> None:
+    read = source_for(files[suffix]).read()
 
-    table = CsvSource([tmp_path / "a.csv", tmp_path / "b.csv"]).read()
-
-    assert len(table) == 5
-    assert list(table.index) == [0, 1, 2, 3, 4]
+    pd.testing.assert_frame_equal(read, table)
 
 
-def test_json_source_reads_records(tmp_path: Path) -> None:
-    pd.DataFrame({"path": ["a.jpg"], "label": ["cat"]}).to_json(tmp_path / "rows.json", orient="records")
-
-    table = JsonSource(tmp_path / "rows.json").read()
-
-    assert table.iloc[0]["label"] == "cat"
+def test_several_files_of_one_format_concatenate_in_order(files: dict[str, Path]) -> None:
+    assert len(source_for([files["csv"], files["csv"]]).read()) == 6
 
 
-def test_json_lines_reads_one_row_per_line_keeping_nested_objects(tmp_path: Path) -> None:
-    """The detection canon's carrier: nested lists arrive as lists, negatives as empty ones."""
-    path = tmp_path / "train.jsonl"
-    path.write_text(
-        '{"image": "a.jpg", "objects": [{"box": [1.0, 2.0, 3.0, 4.0], "class": "dog"}]}\n'
-        '{"image": "b.jpg", "objects": []}\n'
-    )
-
-    table = JsonLinesSource(path).read()
-
-    assert list(table.columns) == ["image", "objects"]
-    assert table["objects"].iloc[0] == [{"box": [1.0, 2.0, 3.0, 4.0], "class": "dog"}]
-    assert table["objects"].iloc[1] == []
+def test_the_format_follows_the_suffix_unless_declared(files: dict[str, Path]) -> None:
+    assert format_of("x.CSV") == "csv"
+    assert isinstance(source_for(files["csv"], format="csv"), TableSource)
+    with pytest.raises(LookupError, match="parquet"):
+        format_of("x.parquet")
 
 
-def test_file_sources_are_registered_for_config() -> None:
-    assert set(table_source_registry) == {"csv", "json", "jsonl"}
+@pytest.mark.parametrize("name", list(table_source_registry))
+def test_every_registered_source_is_a_table_source(name: str) -> None:
+    assert issubclass(table_source_registry.get(name), TableSource)
 
 
-def test_an_empty_path_list_is_rejected() -> None:
-    with pytest.raises(ValueError, match="path"):
-        CsvSource([])
+class TestCap:
+    def test_a_count_or_a_fraction_keeps_a_reproducible_random_subset(self, table: pd.DataFrame) -> None:
+        assert len(capped(table, 2)) == 2
+        assert len(capped(table, 2 / 3)) == 2
+        assert capped(table, 2).equals(capped(table, 2))
+        assert capped(table, None) is table
+
+    @pytest.mark.parametrize("cap", [0, -1, 1.5])
+    def test_refuses_a_cap_that_selects_nothing_or_more_than_everything(self, table: pd.DataFrame, cap: float) -> None:
+        with pytest.raises(ValueError):
+            capped(table, cap)

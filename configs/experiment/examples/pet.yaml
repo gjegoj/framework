@@ -16,19 +16,29 @@
 defaults:
   - override /transforms: augmented
   - override /callbacks: default
+  # An example is meant to be run, so it records what it learned: a local file in the run
+  # directory. The framework's own default is `tracker: none` — nothing is written unless a
+  # run asks. `lr_monitor` needs one of these: a learning rate has nowhere to go otherwise.
+  - override /tracker: csv
 
 lr: 3.0e-4
 epochs: 10
 batch_size: 32
-image_size: [224, 224]
 
 data:
+  name: table
   source: data/pet/data.csv
   inputs:
     image: {column: image_path}
-  # Stratified so a rare class cannot land wholly in one stage. The paths inside the
-  # table are absolute, so no loader `root` is needed.
-  split: {train: 0.7, val: 0.15, test: 0.15, stratify_by: species}
+  # A rule of its own: stratified, so a rare class cannot land wholly in one stage. Leaving `rule`
+  # out shuffles and cuts; `GroupedSplit` keeps every row of a patient or a scene on one side; and
+  # a rule of your own arrives the same way, by import path. The paths inside the table are
+  # absolute, so the image encoder needs no `root` of its own.
+  split:
+    train: 0.7
+    val: 0.15
+    test: 0.15
+    rule: {_target_: src.data.StratifiedSplit, by: species}
 
 run:
   project: pet

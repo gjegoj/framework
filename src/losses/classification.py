@@ -1,141 +1,113 @@
-"""Classification criteria: cross-entropy, its binary/multilabel form, and focal."""
+"""Objectives over class scores: one choice, one yes-or-no, or one per label."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
+from typing import ClassVar
 
 import torch
-from torch import nn
-from torch.nn import functional
+from torch import Tensor, nn
 
-from src.core.choices import one_of
-from src.losses.base import WrappedCriterion, without_channel
-from src.losses.registry import criterion_registry
-
-if TYPE_CHECKING:
-    from torch import Tensor
-
-type Reduction = Literal["mean", "sum", "none"]
-"""How a per-sample loss becomes the number that is back-propagated."""
+from src.core import FEATURE_AXIS, LossOutput, Semantics
+from src.losses.base import Loss, TorchLoss, aligned
+from src.losses.registry import loss_registry
 
 
-@criterion_registry.register("cross_entropy")
-class CrossEntropyCriterion(WrappedCriterion):
-    """Multiclass cross-entropy on logits ``[B, C]`` vs class indices ``[B]``.
+@loss_registry.register("cross_entropy")
+class CrossEntropy(TorchLoss):
+    """The choice between classes; takes an index or, after a batch transform, a share of each class."""
 
-    Parameters:
-        weight (list[float] | None): Per-class rescaling — a plain list so a
-            config file can express it; converted to a tensor here.
-        **kwargs: Forwarded verbatim to ``nn.CrossEntropyLoss``
-            (``label_smoothing``, ``ignore_index``, ...).
-    """
-
-    part_name: ClassVar[str] = "ce"
-
-    def __init__(self, weight: list[float] | None = None, **kwargs: Any) -> None:
-        weight_tensor = torch.tensor(weight, dtype=torch.float) if weight is not None else None
-        super().__init__(nn.CrossEntropyLoss(weight=weight_tensor, **kwargs))
+    module_type: ClassVar[type[nn.Module]] = nn.CrossEntropyLoss
 
 
-@criterion_registry.register("bce")
-class BinaryCrossEntropyCriterion(WrappedCriterion):
-    """Binary and multilabel cross-entropy on raw logits.
+@loss_registry.register("bce")
+class BinaryCrossEntropy(TorchLoss):
+    """One independent yes-or-no per output, from raw scores."""
 
-    Accepts a single-output head against channel-free targets — ``[B, 1]``
-    logits vs ``[B]``, or dense ``[B, 1, H, W]`` vs ``[B, H, W]`` — by
-    squeezing the channel dimension (preventing a silent broadcast), as well
-    as multilabel shapes (``[B, C]`` both).
-
-    Parameters:
-        pos_weight (list[float] | None): Positive-class weighting — a plain
-            list so a config file can express it; converted to a tensor here.
-        **kwargs: Forwarded verbatim to ``nn.BCEWithLogitsLoss``.
-    """
-
-    part_name: ClassVar[str] = "bce"
-
-    def __init__(self, pos_weight: list[float] | None = None, **kwargs: Any) -> None:
-        pos_weight_tensor = torch.tensor(pos_weight, dtype=torch.float) if pos_weight is not None else None
-        super().__init__(nn.BCEWithLogitsLoss(pos_weight=pos_weight_tensor, **kwargs))
-
-    @override
-    def _prepare(self, logits: Tensor, target: Tensor) -> tuple[Tensor, Tensor]:
-        return without_channel(logits, target), target
+    module_type: ClassVar[type[nn.Module]] = nn.BCEWithLogitsLoss
+    squeezes_channel: ClassVar[bool] = True
 
 
-class FocalLoss(nn.Module):
-    """Multiclass focal loss on logits: cross-entropy that fades on easy examples.
+@loss_registry.register("focal")
+class Focal(Loss):
+    """Cross-entropy that stops rewarding the examples it already gets right.
 
-    ``-alpha_t * (1 - p_t) ** gamma * log p_t``. The class dimension is dim 1 and the rest
-    is carried along, so one module serves ``[B, C]`` and ``[B, C, H, W]`` alike. A soft
-    target (a mixed sample's class shares) weights ``log p`` and ``alpha``; for a one-hot
-    target that is exactly the hard formula, so the two need no flag, only their dtype.
+    Every term is scaled by ``(1 - p)**gamma``, where ``p`` is the probability given to the right
+    class, so a class that dominates the data stops dominating the gradient. ``alpha`` adds the
+    usual per-class weight on top.
 
-    Parameters:
-        alpha (list[float] | None): Per-class weights, length C. ``None`` keeps classes equal.
-        gamma (float): How hard easy examples fade; 0 recovers cross-entropy.
-        reduction (str): ``mean``, ``sum`` or ``none``.
-        eps (float): Floor for ``1 - p_t``: at ``p_t == 1.0`` in fp32, ``pow``'s backward is
-            infinite for ``gamma < 1``, a domain an annealed gamma crosses.
+    Args:
+        alpha: Per-class weight, as a config writes it.
+        gamma: How sharply an easy example is discounted; 0 is plain cross-entropy.
+        semantics: What this task's labels mean, settled by the task rather than declared. It is what
+            tells a share of each class apart from a row of independent yes-or-nos, which have the same
+            shape and are different questions — see ``forward``.
     """
 
     alpha: Tensor | None
+    """Registered as a buffer, so per-class weights travel with the model."""
 
     def __init__(
-        self, alpha: list[float] | None = None, gamma: float = 2.0, reduction: Reduction = "mean", eps: float = 1e-6
+        self, alpha: list[float] | None = None, gamma: float = 2.0, semantics: Semantics | None = None
     ) -> None:
         super().__init__()
         if gamma < 0:
-            raise ValueError(f"FocalLoss gamma must be non-negative, got {gamma}.")
-        reduction = one_of(reduction, Reduction)
-        if eps <= 0:
-            raise ValueError(f"FocalLoss eps must be positive, got {eps}.")
-        weights = torch.tensor(alpha, dtype=torch.float) if alpha is not None else None
-        # Not persisted: like expectation's class values, alpha describes the recipe,
-        # not the trained weights — a later run may weigh its classes differently.
-        self.register_buffer("alpha", weights, persistent=False)
+            raise ValueError(f"Focal gamma discounts easy examples, so it cannot be negative; got {gamma}.")
         self.gamma = gamma
-        self.reduction = reduction
-        self.eps = eps
+        self.semantics = semantics
+        self.register_buffer("alpha", None if alpha is None else torch.as_tensor(alpha, dtype=torch.float))
 
-    def forward(self, logits: Tensor, target: Tensor) -> Tensor:
-        if self.alpha is not None and self.alpha.numel() != logits.shape[1]:
+    def _per_position(self, targets: Tensor) -> Tensor | None:
+        """The declared class weight spread over a yes-or-no target: one weight on each side of it.
+
+        Without this, ``alpha`` was honoured only where the target names a class, and a run that
+        declared it on a binary task got plain focal loss and no word about it.
+        """
+        if self.alpha is None:
+            return None
+        if self.alpha.numel() != 2:
             raise ValueError(
-                f"FocalLoss has {self.alpha.numel()} alpha weight(s) but the head produced "
-                f"{logits.shape[1]} classes; declare one alpha per class."
+                f"A yes-or-no target has two sides, so focal's alpha needs two weights; "
+                f"{self.alpha.numel()} were declared."
             )
-        log_probabilities = functional.log_softmax(logits, dim=1)
-        if target.is_floating_point():
-            target_log_probability = (log_probabilities * target).sum(dim=1)
-            spread = self.alpha.view(1, -1, *([1] * (target.dim() - 2))) if self.alpha is not None else None
-            weight = (spread * target).sum(dim=1) if spread is not None else None
-        else:
-            target_log_probability = log_probabilities.gather(1, target.long().unsqueeze(1)).squeeze(1)
-            weight = self.alpha[target] if self.alpha is not None else None
-        probability = target_log_probability.exp()
-        base = (1.0 - probability).clamp_min(self.eps)
-        loss = -base.pow(self.gamma) * target_log_probability
-        if weight is not None:
-            loss = loss * weight
-        if self.reduction == "mean":
-            return loss.mean()
-        if self.reduction == "sum":
-            return loss.sum()
-        return loss
+        return torch.where(targets > 0.5, self.alpha[1], self.alpha[0])
 
+    def forward(self, outputs: Tensor, targets: Tensor) -> LossOutput:
+        """The probability the right answer was given, and the term discounting it where it was already high.
 
-@criterion_registry.register("focal")
-class FocalCriterion(WrappedCriterion):
-    """Focal loss as a criterion — see :class:`FocalLoss` for the math and every knob.
+        Which question is being asked cannot be read off the shapes. A share of each class and a row of
+        independent yes-or-nos arrive identically shaped — both as wide as the output — so what tells
+        them apart is what the task settled its labels mean. Read from the shapes alone, a multiclass
+        target left soft by MixUp or CutMix went down the yes-or-no branch and the run descended a set
+        of independent binary questions: measured, the same batch read 0.55476 where cross-entropy read
+        0.30643, and moving every logit by the same amount — which a distribution over classes cannot
+        notice — moved it to 6.66671.
+        """
+        outputs = aligned(outputs, targets)
+        if outputs.ndim == targets.ndim + 1:  # a class axis against an index per position
+            given = outputs.softmax(dim=FEATURE_AXIS).gather(FEATURE_AXIS, targets.long().unsqueeze(FEATURE_AXIS))
+            given = given.squeeze(FEATURE_AXIS)
+            terms = nn.functional.cross_entropy(outputs, targets.long(), weight=self.alpha, reduction="none")
+        elif self.semantics is Semantics.MULTICLASS:  # a share of each class per position
+            given, terms = self._over_shares(outputs, targets)
+        else:  # one score per position: a yes-or-no
+            probabilities = outputs.sigmoid()
+            given = torch.where(targets > 0.5, probabilities, 1 - probabilities)
+            terms = nn.functional.binary_cross_entropy_with_logits(
+                outputs, targets.float(), weight=self._per_position(targets), reduction="none"
+            )
+        return self.reported((terms * (1 - given).pow(self.gamma)).mean())
 
-    ``gamma`` is a plain number, so the ``anneal`` callback can move it over the run. For
-    the binary and multilabel forms, reach ``smp.losses.FocalLoss`` by import path.
+    def _over_shares(self, outputs: Tensor, targets: Tensor) -> tuple[Tensor, Tensor]:
+        """One distribution against another: the share each class was given, against the share it holds.
 
-    Parameters:
-        **kwargs: Forwarded verbatim to :class:`FocalLoss` (``alpha``, ``gamma``, ``reduction``, ``eps``).
-    """
-
-    part_name: ClassVar[str] = "focal"
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(FocalLoss(**kwargs))
+        Reduces to the branch above exactly — a share naming one class *is* that class's index — which
+        is what keeps `loss: focal` one objective whether or not a run declares a batch transform beside
+        it. ``alpha`` weighs each class's own share, as it weighs the named class there.
+        """
+        logarithms = nn.functional.log_softmax(outputs, dim=FEATURE_AXIS)
+        shares = targets
+        if self.alpha is not None:
+            # Along the class axis, whatever sits after it: `[C]` for a whole-sample answer, `[C, 1, 1]`
+            # where a dense one carries height and width behind it.
+            shares = targets * self.alpha.reshape(-1, *(1,) * (outputs.ndim - FEATURE_AXIS - 1))
+        return (targets * logarithms.exp()).sum(FEATURE_AXIS), -(shares * logarithms).sum(FEATURE_AXIS)

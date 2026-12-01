@@ -1,251 +1,236 @@
-"""Numeric targets: a scalar as it is, or as a distribution over bins."""
+"""Numbers: as they are, or as a distribution over bins whose centres the task reads back."""
 
 from __future__ import annotations
 
 import logging
+from abc import abstractmethod
 from collections.abc import Iterable
-from typing import Any, ClassVar, Self, override
+from typing import ClassVar, Self
 
-import numpy as np
+import torch
+from torch import Tensor
 
-from src.data.encoders.base import TargetEncoder
+from src.core import Distribution, TargetInfo
+from src.data.base import TargetEncoder
 from src.data.registry import target_encoder_registry
-from src.data.statistics import Distribution, measured
+from src.data.statistics import as_number, measured
 
 log = logging.getLogger(__name__)
 
 
-@target_encoder_registry.register("scalar")
-class ScalarTargetEncoder(TargetEncoder):
-    """Real-valued targets; nothing to fit."""
+class NumericEncoder(TargetEncoder):
+    """What the encoders below share: the cells hold numbers, whatever is made of them afterwards.
 
-    def encode(self, value: Any) -> float:
-        return float(value)
+    A binned target declares a vocabulary of bin centres, and its *column* is still a spread — which
+    is why the shape of a report follows from the cells rather than from the facts an encoder settles.
+    """
 
-    @override
-    def distribution(self, values: Iterable[Any]) -> Distribution | None:
+    def fit(self, values: Iterable[object]) -> Self:
+        self.validate(values)
+        return self
+
+    def validate(self, values: Iterable[object]) -> None:
+        """Refuse a column with a gap in it where the column is read, not where a loss goes nan.
+
+        ``float()`` answers for a blank cell with ``nan``, and nothing downstream refuses one: a nan
+        target makes a nan loss, which makes nan gradients, which makes every weight in the network
+        nan — so one unfilled cell of an annotation table takes the whole run from the step it is first
+        drawn in, and the only number that says so is the objective, hours later.
+        """
+        self._numbers(values)
+
+    def distribution(self, values: Iterable[object]) -> Distribution | None:
         return measured(values)
 
+    def _number(self, value: object) -> float:
+        """The number one cell holds, refused by the same words that refuse a column of them.
 
-class BinnedTargetEncoder(TargetEncoder):
-    """Base for encoders spreading one continuous value over ordered bins.
+        Read on every sample of every epoch, and measured at 0.24 us over the bare conversion it
+        replaced — 24 ms an epoch of a hundred thousand rows, beside the millisecond each of their
+        pictures costs to decode.
+        """
+        return self._numbers([value])[0]
 
-    Label distribution learning: the model expresses "around 42" and is read back as the
-    distribution's expectation. The range is learned from the training split unless declared
-    and padded (``_padding``), because bins ending at the data's extremes clip edge values
-    and the expectation no longer equals the value. ``num_classes`` is the bin count, so a
-    head sizes itself as for any categorical task; ``class_values`` carries the bin centres.
+    def _numbers(self, values: Iterable[object]) -> list[float]:
+        """Every cell as the number it stands for, naming the ones that stand for none."""
+        read = [(value, as_number(value)) for value in values]
+        refused = [value for value, number in read if number is None]
+        if refused:
+            named = ", ".join(repr(one) for one in refused[:5])
+            raise ValueError(
+                f"{len(refused)} cells hold no number {type(self).__name__} can read: {named}"
+                f"{', ...' if len(refused) > 5 else ''}. A blank cell reads back as nan, and one nan "
+                "target is a nan loss: fill the cell, or drop the row from the table."
+            )
+        return [number for _, number in read if number is not None]
 
-    Parameters:
-        bins (int): Number of bins the value is spread over.
-        low (float | None): Smallest value to represent; learned when omitted.
-        high (float | None): Largest value to represent; learned when omitted.
-    """
+
+@target_encoder_registry.register("scalar")
+class ScalarEncoder(NumericEncoder):
+    @property
+    def info(self) -> TargetInfo:
+        return TargetInfo()
+
+    def encode(self, value: object) -> Tensor:
+        return torch.tensor(self._number(value), dtype=torch.float32)
+
+
+class BinnedEncoder(NumericEncoder):
+    """A number as a distribution over ``bins`` centres laid out over a range: declared, or learned on fit."""
 
     MINIMUM_BINS: ClassVar[int] = 2
-    """Fewer than two bins is not a distribution over anything.
-
-    Named because a subclass with a stricter rule of its own has to know where the plain
-    one starts, and speak only above it — a particular refusal over a basic mistake
-    tells the user about the wrong thing.
-    """
 
     def __init__(self, bins: int = 20, low: float | None = None, high: float | None = None) -> None:
         if bins < self.MINIMUM_BINS:
             raise ValueError(f"{type(self).__name__} needs at least {self.MINIMUM_BINS} bins, got {bins}.")
         if (low is None) != (high is None):
-            raise ValueError(f"{type(self).__name__} takes both 'low' and 'high' or neither, not one.")
+            raise ValueError(f"{type(self).__name__} takes both low and high or neither.")
         if low is not None and high is not None and low >= high:
-            raise ValueError(f"{type(self).__name__} needs low < high, got low={low}, high={high}.")
-        self._bins = bins
+            raise ValueError(f"{type(self).__name__} needs low < high, got {low} and {high}.")
+        self.bins = bins
         self._declared = low is not None
-        self._centers: np.ndarray | None = None
+        self._centers: Tensor | None = None
         if low is not None and high is not None:
-            self._lay_out_bins(low, high)
+            self._lay_out(low, high)
 
-    @override
-    def distribution(self, values: Iterable[Any]) -> Distribution | None:
-        """The column as it arrives, not as the bins encode it.
+    @property
+    def info(self) -> TargetInfo:
+        centers = self._require_centers()
+        values = tuple(float(center) for center in centers)
+        return TargetInfo(classes={index: f"{value:g}" for index, value in enumerate(values)}, values=values)
 
-        A dataset report answers "what am I training on", and the answer is the
-        continuous target the user wrote down — the binning is this encoder's
-        choice about how to learn it, not a fact about the data.
-        """
-        return measured(values)
-
-    @override
-    def fit(self, values: Iterable[Any]) -> Self:
+    def fit(self, values: Iterable[object]) -> Self:
+        numbers = self._numbers(values)
         if self._declared:
+            self._refuse_what_the_layout_cannot_hold(numbers)
             return self
-        numbers = np.asarray([float(value) for value in values], dtype=np.float64)
-        if numbers.size == 0:
+        if not numbers:
             raise ValueError(f"{type(self).__name__} cannot learn a range from an empty training split.")
-        low, high = float(numbers.min()), float(numbers.max())
+        low, high = min(numbers), max(numbers)
         if low == high:
             raise ValueError(f"{type(self).__name__} cannot bin a constant target: every training value is {low}.")
         log.info(
-            "%s learned its range from the training split: [%g, %g]; declare 'low' and 'high' to pin it.",
+            "%s learned its range from the training split: [%g, %g]; declare low and high to pin it.",
             type(self).__name__,
             low,
             high,
         )
-        self._lay_out_bins(low, high)
+        self._lay_out(low, high)
         return self
 
-    def _lay_out_bins(self, low: float, high: float) -> None:
-        """Place the bin centres, which are the midpoints of evenly spaced edges."""
+    def validate(self, values: Iterable[object]) -> None:
+        self._refuse_what_the_layout_cannot_hold(self._numbers(values))
+
+    def _refuse_what_the_layout_cannot_hold(self, numbers: Iterable[float]) -> None:
+        """Refuse a number this layout cannot stand for, rather than pulling it to the nearest edge.
+
+        A binned target is learned and read back as a distribution over the centres, so the outermost
+        centre is the largest number the column can either mean or predict. A value past it is encoded
+        as the edge, and the metric then compares two edges: measured over ``[0, 10]`` in ten bins, the
+        target 100 was scored against a prediction of 10 as a perfect answer, hiding all 90 of the
+        error — and the worse the model, the more of it the clamp hid.
+
+        Which is why this refuses instead of warning: the layout, not the data, is what was declared
+        wrongly, and `low` and `high` are the two words that fix it.
+        """
+        centers = self._require_centers()
+        low, high = float(centers[0]), float(centers[-1])
+        outside = sorted({number for number in numbers if not low <= number <= high})
+        if outside:
+            named = ", ".join(f"{value:g}" for value in outside[:5])
+            raise ValueError(
+                f"{len(outside)} values are outside the [{low:g}, {high:g}] this layout stands for: {named}"
+                f"{', ...' if len(outside) > 5 else ''}. Declare low and high wide enough to hold them, "
+                "or use the scalar encoder, which needs no layout."
+            )
+
+    def _lay_out(self, low: float, high: float) -> None:
         padding = self._padding(low, high)
-        edges = np.linspace(low - padding, high + padding, self._bins + 1, dtype=np.float64)
+        edges = torch.linspace(low - padding, high + padding, self.bins + 1, dtype=torch.float64)
         self._centers = (edges[:-1] + edges[1:]) / 2.0
 
+    @abstractmethod
     def _padding(self, low: float, high: float) -> float:
-        """Room to leave beyond the data on each side, in target units."""
-        return 0.0
+        """How far past the observed range the outermost centres sit; every layout answers for itself."""
 
-    def _require_centers(self) -> np.ndarray:
-        # An invariant, not a refusal: the pipeline fits every encoder before a dataset exists,
-        # and no declaration can reorder that — so a miss here is a programming error.
-        assert self._centers is not None, f"{type(self).__name__} is not fitted; fit(train_values) runs in setup."
+    def _require_centers(self) -> Tensor:
+        if self._centers is None:
+            raise ValueError(
+                f"{type(self).__name__} is not fitted: fit it on the training split or declare low and high."
+            )
         return self._centers
 
     @property
     def bin_width(self) -> float:
-        """Distance between neighbouring bin centres, once the range is known."""
         centers = self._require_centers()
         return float(centers[1] - centers[0])
 
-    @property
-    def num_classes(self) -> int | None:
-        return self._bins if self._centers is not None else None
 
-    @property
-    def class_values(self) -> list[float] | None:
-        return [float(center) for center in self._centers] if self._centers is not None else None
+@target_encoder_registry.register("linear_bins")
+class LinearBinsEncoder(BinnedEncoder):
+    """Mass split between the two nearest centres in proportion to distance; the expectation returns the value."""
+
+    def _padding(self, low: float, high: float) -> float:
+        return (high - low) / (2.0 * (self.bins - 1))
+
+    def encode(self, value: object) -> Tensor:
+        centers = self._require_centers()
+        distribution = torch.zeros(centers.numel(), dtype=torch.float32)
+        clamped = min(max(self._number(value), float(centers[0])), float(centers[-1]))
+        upper = int(torch.searchsorted(centers, torch.tensor(clamped, dtype=torch.float64)))
+        if float(centers[upper]) == clamped:
+            distribution[upper] = 1.0
+            return distribution
+        gap = float(centers[upper] - centers[upper - 1])
+        distribution[upper - 1] = (float(centers[upper]) - clamped) / gap
+        distribution[upper] = (clamped - float(centers[upper - 1])) / gap
+        return distribution
 
 
 @target_encoder_registry.register("gaussian_bins")
-class GaussianBinsTargetEncoder(BinnedTargetEncoder):
-    """A continuous value as a normal density over bin centres, normalised to sum 1.
-
-    Neighbouring bins carry real mass, so near-misses are taught as nearly right. ``sigma``
-    defaults to one bin width; much smaller collapses the density into one bin and turns the
-    scheme into plain classification. The range is padded by three sigma so the density is
-    never clipped.
-
-    Parameters:
-        bins (int): Number of bins the value is spread over.
-        sigma (float | None): Width of the smoothing, in target units; defaults to one bin width.
-        low (float | None): Smallest value to represent; learned when omitted.
-        high (float | None): Largest value to represent; learned when omitted.
-    """
+class GaussianBinsEncoder(BinnedEncoder):
+    """A Gaussian around the value, sampled at the centres; ``sigma`` defaults to the bin width."""
 
     NARROW_SIGMA_RATIO: ClassVar[float] = 0.35
-    """Below this sigma-to-bin-width ratio the density is one-hot in all but name."""
-
     SIGMAS_OF_ROOM: ClassVar[float] = 3.0
-    """How many sigma of room the range is padded by on each side, so nothing is clipped.
-
-    Three is where a normal density is spent: beyond it lies 0.3% of the mass, which is
-    below what the expectation this encoding is read back by can notice.
-    """
 
     def __init__(
-        self,
-        bins: int = 20,
-        sigma: float | None = None,
-        low: float | None = None,
-        high: float | None = None,
+        self, bins: int = 20, sigma: float | None = None, low: float | None = None, high: float | None = None
     ) -> None:
         if sigma is not None and sigma <= 0:
             raise ValueError(f"gaussian_bins needs a positive sigma, got {sigma}.")
-        # Above the base's own minimum only: `bins < 2` is the plainer mistake and the base
-        # names it, so this more particular rule must not speak over it.
-        if sigma is None and self.MINIMUM_BINS <= bins <= 2 * self.SIGMAS_OF_ROOM:
-            # An undeclared sigma *is* the bin width, and the padding widens the bins it
-            # is measured against — so the two are one equation, and below this many bins
-            # it has no solution: the room needed grows without bound.
+        if sigma is None and bins <= 2 * self.SIGMAS_OF_ROOM:
             raise ValueError(
-                f"gaussian_bins takes its sigma from the bin width and pads the range by "
-                f"{self.SIGMAS_OF_ROOM:g} of them, which {bins} bins cannot both satisfy. "
-                f"Declare a 'sigma', or use at least {int(2 * self.SIGMAS_OF_ROOM) + 1} bins."
+                f"gaussian_bins takes its sigma from the bin width and pads the range by {self.SIGMAS_OF_ROOM:g} "
+                f"of them, which {bins} bins cannot satisfy: declare sigma or use at least "
+                f"{int(2 * self.SIGMAS_OF_ROOM) + 1} bins."
             )
         self._declared_sigma = sigma
-        self._sigma = 0.0  # Resolved with the bins, from the declaration or the bin width.
+        self.sigma = 0.0
         super().__init__(bins=bins, low=low, high=high)
 
-    @override
     def _padding(self, low: float, high: float) -> float:
-        """Three sigma of room on each side, so an edge value's density is never clipped.
+        if self._declared_sigma is not None:
+            return self.SIGMAS_OF_ROOM * self._declared_sigma
+        return self.SIGMAS_OF_ROOM * (high - low) / (self.bins - 2 * self.SIGMAS_OF_ROOM)
 
-        An undeclared sigma *is* the bin width, which this padding changes, so the two are solved
-        together: with ``width = (span + 2·room)/bins`` and ``room = 3·width``, ``room =
-        3·span/(bins - 6)``. Measured over a span of 100, the approximation ``3·span/(bins - 1)``
-        leaves 2.00 sigma at 10 bins and drifts the lowest value's expectation inward by 0.797.
-        """
-        declared = self._declared_sigma
-        if declared is not None:
-            return self.SIGMAS_OF_ROOM * declared
-        return self.SIGMAS_OF_ROOM * (high - low) / (self._bins - 2 * self.SIGMAS_OF_ROOM)
-
-    @override
-    def _lay_out_bins(self, low: float, high: float) -> None:
-        super()._lay_out_bins(low, high)
-        if self._declared_sigma is None:
-            self._sigma = self.bin_width
-            return
-        self._sigma = self._declared_sigma
-        if self._sigma < self.NARROW_SIGMA_RATIO * self.bin_width:
+    def _lay_out(self, low: float, high: float) -> None:
+        super()._lay_out(low, high)
+        self.sigma = self._declared_sigma if self._declared_sigma is not None else self.bin_width
+        if self.sigma < self.NARROW_SIGMA_RATIO * self.bin_width:
             log.warning(
-                "gaussian_bins sigma %.4g is small next to the %.4g bin width: the density lands "
-                "almost entirely in one bin, which is plain classification over quantised values. "
-                "Raise sigma towards the bin width, or use fewer bins.",
-                self._sigma,
+                "gaussian_bins sigma %.4g is small next to the %.4g bin width: nearly all mass lands in one bin.",
+                self.sigma,
                 self.bin_width,
             )
 
-    def encode(self, value: Any) -> np.ndarray:
+    def encode(self, value: object) -> Tensor:
         centers = self._require_centers()
-        density = np.exp(-0.5 * ((centers - float(value)) / self._sigma) ** 2)
-        total = density.sum()
+        number = self._number(value)
+        density = torch.exp(-0.5 * ((centers - number) / self.sigma) ** 2)
+        total = float(density.sum())
         if total <= 0.0:
-            # Far outside the fitted range (val and test are not bound by it): all the
-            # mass the value deserves belongs to the nearest bin rather than nowhere.
-            density = np.zeros_like(centers)
-            density[int(np.abs(centers - float(value)).argmin())] = 1.0
+            density = torch.zeros_like(centers)
+            density[int((centers - number).abs().argmin())] = 1.0
             total = 1.0
-        normalized: np.ndarray = (density / total).astype(np.float32)
-        return normalized
-
-
-@target_encoder_registry.register("linear_bins")
-class LinearBinsTargetEncoder(BinnedTargetEncoder):
-    """A continuous value split between the two bin centres that bracket it.
-
-    The encoding behind Distribution Focal Loss: two bins carry mass in linear proportion,
-    so the expectation reproduces the value exactly inside the centre range — exactness for
-    no smooth mass around the value. The range is padded by half a bin so edge values sit on
-    centres rather than clamp.
-
-    Parameters:
-        bins (int): Number of bins the value is spread over.
-        low (float | None): Smallest value to represent; learned when omitted.
-        high (float | None): Largest value to represent; learned when omitted.
-    """
-
-    @override
-    def _padding(self, low: float, high: float) -> float:
-        # Half a bin: it puts the first and last centres exactly on low and high.
-        return (high - low) / (2.0 * (self._bins - 1))
-
-    def encode(self, value: Any) -> np.ndarray:
-        centers = self._require_centers()
-        distribution = np.zeros(centers.size, dtype=np.float32)
-        clamped = float(np.clip(float(value), centers[0], centers[-1]))
-        upper = int(np.searchsorted(centers, clamped, side="left"))
-        if centers[upper] == clamped:
-            distribution[upper] = 1.0
-            return distribution
-        gap = centers[upper] - centers[upper - 1]
-        distribution[upper - 1] = (centers[upper] - clamped) / gap
-        distribution[upper] = (clamped - centers[upper - 1]) / gap
-        return distribution
+        return (density / total).to(torch.float32)

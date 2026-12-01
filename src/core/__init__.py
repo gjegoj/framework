@@ -1,64 +1,101 @@
-"""The framework-agnostic centre: entities, ports and taxonomy, on torch and stdlib only.
-
-What every capability package builds on and none may reshape: the values a run is made of
-(``Sample``, ``Batch``, ``Instances``, ``Features``, ``Loss``, ``Prediction``, ``StepResult``,
-the facts the data revealed), the ports a model and a backbone answer to, the closed
-vocabularies (``Stage``, ``Stream``, ``Geometry``, ``Modality``, ``OutputTopology``), the
-log-key grammar and the registry every package catalogues its names in. ``Backbone`` and
-``Criterion`` type their ``__call__`` because they are called that way and
-``nn.Module.__call__`` returns ``Any``; a head is any ``nn.Module``.
-"""
+"""Shared values and the registry; the standard library and PyTorch only."""
 
 from __future__ import annotations
 
-from src.core import log_keys
-from src.core.choices import one_of
 from src.core.entities import (
+    CELLS,
+    ERROR,
+    OVERLAP,
+    SEGMENT,
+    Bars,
     Batch,
-    DatasetFacts,
-    Features,
-    Instances,
-    Loss,
-    Prediction,
+    ClassDistribution,
+    DatasetInfo,
+    DatasetStatistics,
+    Distribution,
+    InputInfo,
+    LossOutput,
+    Matrix,
+    ModelOutput,
+    Normalization,
     Sample,
-    StepResult,
-    TaskFacts,
-    TaskOutput,
+    StepOutput,
+    TargetInfo,
+    ValueDistribution,
+    as_children,
+    class_name,
+    submodule_at,
+    validate_classes,
+    validate_name,
+)
+from src.core.refusals import naming
+from src.core.registry import Registry
+from src.core.taxonomy import (
+    SPATIAL,
+    Axis,
+    Geometry,
+    Modality,
+    Representation,
+    Role,
+    Semantics,
+    Stage,
+    Stream,
+)
+from src.core.types import (
+    BYTES_PER_GIB,
+    DRAWN_AXIS,
+    FEATURE_AXIS,
+    ShapeTree,
+    TensorShape,
+    TensorTree,
+    drop_feature_axis,
+    require_named_tensors,
     require_tensor,
 )
-from src.core.ports import (
-    Backbone,
-    Criterion,
-    GeometryAware,
-    Model,
-    SampleTransform,
-)
-from src.core.registry import Registry
-from src.core.taxonomy import Geometry, Modality, OutputTopology, Stage, Stream
 
 __all__ = [
-    "Backbone",
+    "BYTES_PER_GIB",
+    "CELLS",
+    "DRAWN_AXIS",
+    "ERROR",
+    "FEATURE_AXIS",
+    "OVERLAP",
+    "SEGMENT",
+    "SPATIAL",
+    "Axis",
+    "Bars",
     "Batch",
-    "Criterion",
-    "DatasetFacts",
-    "Features",
+    "ClassDistribution",
+    "DatasetInfo",
+    "DatasetStatistics",
+    "Distribution",
     "Geometry",
-    "GeometryAware",
-    "Instances",
-    "Loss",
+    "InputInfo",
+    "LossOutput",
+    "Matrix",
     "Modality",
-    "Model",
-    "OutputTopology",
-    "Prediction",
+    "ModelOutput",
+    "Normalization",
     "Registry",
+    "Representation",
+    "Role",
     "Sample",
-    "SampleTransform",
+    "Semantics",
+    "ShapeTree",
     "Stage",
-    "StepResult",
+    "StepOutput",
     "Stream",
-    "TaskFacts",
-    "TaskOutput",
-    "log_keys",
-    "one_of",
+    "TargetInfo",
+    "TensorShape",
+    "TensorTree",
+    "ValueDistribution",
+    "as_children",
+    "class_name",
+    "drop_feature_axis",
+    "naming",
+    "require_named_tensors",
     "require_tensor",
+    "submodule_at",
+    "validate_classes",
+    "validate_name",
 ]

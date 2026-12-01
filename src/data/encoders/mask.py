@@ -1,80 +1,86 @@
-"""Per-pixel targets read from mask files."""
+"""Dense class indices: a mask file becomes an index plane before augmentation, a long tensor after."""
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, override
+from typing import ClassVar
 
 import numpy as np
+import torch
+from torch import Tensor
 
-from src.core.taxonomy import Geometry
-from src.data.cache import cached
-from src.data.encoders.base import FileTargetEncoder, VocabularyTargetEncoder
-from src.data.loaders import ImageLoader
+from src.console import track
+from src.core import ClassDistribution, Distribution, Geometry, class_name
+from src.data.encoders.files import FileEncoder
+from src.data.encoders.image import read_image
+from src.data.encoders.label import VocabularyEncoder
 from src.data.registry import target_encoder_registry
-from src.data.statistics import ClassDistribution, Distribution
-
-if TYPE_CHECKING:
-    from src.data.cache import LoaderCache
-    from src.data.loaders import InputLoader
-
-log = logging.getLogger(__name__)
 
 
 @target_encoder_registry.register("mask")
-class MaskTargetEncoder(VocabularyTargetEncoder, FileTargetEncoder):
-    """Segmentation masks: an image file of class indices into an ``[H, W]`` array.
+class MaskEncoder(FileEncoder, VocabularyEncoder):
+    """A mask the model learns: every pixel indexes one of the task's declared classes.
 
-    Reading is delegated to a grayscale ``ImageLoader``, so masks get the same root handling
-    and diagnostics as image inputs. The vocabulary sizes the index map: background
-    included, as the mask files number it.
-
-    Parameters:
-        classes (Mapping[int, str]): The vocabulary, index to name.
-        root (str | Path | None): Prefix for the mask paths stored in the table.
+    The pixel pipeline resizes the plane with its image (nearest neighbour, never normalized) and hands it
+    back as an integer tensor of a width of its own choosing; ``encode`` settles the dtype a loss expects.
     """
 
     geometry: ClassVar[Geometry] = Geometry.MASK
 
-    def __init__(self, classes: Mapping[int, str], root: str | Path | None = None) -> None:
-        super().__init__(classes)
-        # The mask is read through a loader this encoder owns, so a cache has to be
-        # handed in afterwards (``use_cache``): there is nothing on the outside to wrap.
-        self._read: InputLoader = ImageLoader(root=root, grayscale=True)
+    def __init__(self, *, classes: Mapping[int, str], root: str | Path | None = None) -> None:
+        FileEncoder.__init__(self, root)
+        VocabularyEncoder.__init__(self, classes=classes)
 
-    @override
-    def use_cache(self, cache: LoaderCache) -> None:
-        self._read = cached(self._read, cache)
+    def load(self, value: object) -> np.ndarray:
+        """The plane as the file decoded to, which for a grayscale read is one byte a pixel.
 
-    @override
-    def load(self, value: Any) -> np.ndarray:
-        """The mask file as an ``[H, W]`` index map — pixels, so geometry can move them."""
-        mask: np.ndarray = self._read(value).astype(np.int64)
-        return mask
-
-    def encode(self, value: Any) -> np.ndarray:
-        """Already its training form: ``load`` did the reading, the transform the geometry."""
-        return np.asarray(value)
-
-    @override
-    def distribution(self, values: Iterable[Any]) -> Distribution | None:
-        """Pixels per class, read from every mask — the class imbalance a loss will fight.
-
-        Counted in full. Measured: 0.88 ms per mask, so 3.3 s for 3680 masks, once; with a cache
-        the reads are the ones training is about to warm. A pixel outside the declared vocabulary
-        is refused here rather than as a shape error at the loss. Reads through ``load``, which
-        is what reading a cell is.
+        Widened to ``int64`` before, for a width no mask can reach: ``cv2.IMREAD_GRAYSCALE`` answers
+        with eight bits whatever the file holds — measured, a 16-bit PNG comes back scaled into that
+        range — so a vocabulary this encoder could ever read fits in the dtype it is already handed.
+        What the eight bytes bought was arena: measured over 1000 Oxford-IIIT Pet masks, 1400.6 MiB
+        held against 175.1 MiB for the same pixels, and a cache holds exactly what this returns.
+        Nothing downstream wanted them either — albumentations narrows the plane to ``int32`` on its
+        way through, and ``encode`` settles the ``long`` a dense loss reads.
         """
-        totals = np.zeros(len(self._names), dtype=np.int64)
-        for value in values:
-            counts = np.bincount(self.load(value).reshape(-1), minlength=len(self._names))
-            if counts.size > len(self._names):
+        return read_image(self.path_of(value), grayscale=True)
+
+    def encode(self, value: object) -> Tensor:
+        return torch.as_tensor(value, dtype=torch.long)
+
+    def distribution(self, values: Iterable[object]) -> Distribution | None:
+        """Pixels per class, read from every mask — the imbalance a dense loss spends the run fighting.
+
+        This is the one description that costs a pass over the data: measured at 1.2 ms a mask, which
+        is 9 seconds for Oxford-IIIT Pet and around two minutes for a hundred thousand of them. That is
+        why the summary asking for it is declared rather than given to every run.
+        """
+        counts = self._pixels_per_class(values, "counting mask pixels")
+        return ClassDistribution(
+            counts={class_name(self.classes, index): int(total) for index, total in enumerate(counts)}
+        )
+
+    def validate(self, values: Iterable[object]) -> None:
+        """Every pixel indexes a declared class; a stray index is named here, not inside a loss an hour on.
+
+        The check is the count: reading a mask is what costs, and the same read answers both questions.
+        """
+        self._pixels_per_class(values, "checking masks")
+
+    def _pixels_per_class(self, values: Iterable[object], description: str) -> np.ndarray:
+        """Read every mask once, refusing an index the task never declared.
+
+        Behind a bar, because this reads the whole split: a pause with a count on it is a wait, and a
+        silent one is a hang.
+        """
+        totals = np.zeros(len(self.classes), dtype=np.int64)
+        for value in track(list(values), description=description):
+            counts = np.bincount(self.load(value).reshape(-1), minlength=totals.size)
+            if counts.size > totals.size:
                 raise ValueError(
-                    f"Mask '{value}' holds class index {counts.size - 1}, but this task declares "
-                    f"{len(self._names)} classes (0..{len(self._names) - 1}). Declare the missing "
-                    f"classes, or remap the mask."
+                    f"Mask {value!r} holds class index {counts.size - 1}, but the task declares "
+                    f"{totals.size} classes (0..{totals.size - 1}). Declare the missing classes, or "
+                    "remap the mask."
                 )
             totals += counts
-        return ClassDistribution(counts={name: int(total) for name, total in zip(self._names, totals, strict=True)})
+        return totals

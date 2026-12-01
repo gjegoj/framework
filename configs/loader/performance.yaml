@@ -1,5 +1,4 @@
 # GPU preset: saturate the input pipeline and speed up host-to-device copies.
-batch_size: "${batch_size}"
 num_workers: 8
 pin_memory: true
 persistent_workers: true

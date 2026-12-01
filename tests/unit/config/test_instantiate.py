@@ -1,141 +1,165 @@
-"""The one grammar in action: registry names, import paths, recursion, loud failures."""
+"""A declaration becomes an object in one place; derived facts arrive from the caller, never from config."""
 
 from __future__ import annotations
-
-from typing import Any
 
 import pytest
 
 from src.config import ComponentConfig
-from src.config.instantiate import instantiate, resolve_target
+from src.config.instantiate import fill_signature, instantiate, instantiate_offering, resolve_factory
 from src.core import Registry
+from tests.unit.config.conftest import Widget
 
 
-class Greeter:
-    """A stand-in component with one plain and one flag argument."""
+class TestResolveTarget:
+    def test_a_name_resolves_through_the_registry(self, registry: Registry[Widget]) -> None:
+        assert resolve_factory(ComponentConfig.model_validate("widget"), registry) is Widget
 
-    def __init__(self, name: str = "world", loud: bool = False) -> None:
-        self.name = name
-        self.loud = loud
-
-
-class Pipeline:
-    """A component whose parameter is itself a list of components."""
-
-    def __init__(self, operations: list[object]) -> None:
-        self.operations = operations
-
-
-@pytest.fixture
-def greeters() -> Registry[Greeter]:
-    registry: Registry[Greeter] = Registry("greeter")
-    registry.register("plain")(Greeter)
-    return registry
-
-
-def component(raw: object) -> ComponentConfig:
-    return ComponentConfig.model_validate(raw)
-
-
-def test_a_bare_name_builds_from_the_registry(greeters: Registry[Greeter]) -> None:
-    assert isinstance(instantiate(component("plain"), greeters), Greeter)
-
-
-def test_name_form_forwards_params(greeters: Registry[Greeter]) -> None:
-    built = instantiate(component({"name": "plain", "loud": True}), greeters)
-
-    assert built.loud is True
-
-
-def test_target_form_imports_and_builds() -> None:
-    built = instantiate(component({"_target_": "decimal.Decimal", "value": "1.5"}))
-
-    assert str(built) == "1.5"
-
-
-def test_dotted_paths_walk_submodules() -> None:
-    resolved = resolve_target(component({"_target_": "torch.optim.lr_scheduler.StepLR"}))
-
-    assert resolved.__name__ == "StepLR"
-
-
-def test_resolve_target_does_not_build(greeters: Registry[Greeter]) -> None:
-    """Some components must stay uninstantiated — an optimizer needs parameters later."""
-    assert resolve_target(component("plain"), greeters) is Greeter
-
-
-def test_nested_components_are_built_recursively() -> None:
-    built = instantiate(
-        component(
-            {
-                "_target_": f"{__name__}.Pipeline",
-                "operations": [{"_target_": "decimal.Decimal", "value": "2"}],
-            }
+    def test_an_import_path_resolves_without_a_registry(self) -> None:
+        assert (
+            resolve_factory(ComponentConfig.model_validate({"_target_": "tests.unit.config.conftest.Widget"})) is Widget
         )
+
+    def test_a_name_without_a_registry_is_refused_naming_the_alternative(self) -> None:
+        with pytest.raises(LookupError, match="_target_"):
+            resolve_factory(ComponentConfig.model_validate("widget"))
+
+    @pytest.mark.parametrize(
+        "target", ["tests.unit.config.conftest.Missing", "no_such_module.Thing", "tests.unit.config.conftest"]
     )
-
-    assert [str(item) for item in built.operations] == ["2"]
-
-
-def test_nested_components_work_under_the_registry_form_too(greeters: Registry[Greeter]) -> None:
-    """Both forms take the same path, so recursion cannot differ between them."""
-    registry: Registry[Pipeline] = Registry("pipeline")
-    registry.register("pipeline")(Pipeline)
-
-    built = instantiate(
-        component({"name": "pipeline", "operations": [{"_target_": "decimal.Decimal", "value": "3"}]}),
-        registry,
-    )
-
-    assert [str(item) for item in built.operations] == ["3"]
+    def test_a_path_that_is_not_a_constructor_is_refused_by_name(self, target: str) -> None:
+        with pytest.raises((LookupError, TypeError), match=target.rsplit(".", 1)[-1]):
+            resolve_factory(ComponentConfig.model_validate({"_target_": target}))
 
 
-def test_a_mapping_of_components_builds_each_by_target() -> None:
-    """``encoders: {image: {_target_: ...}, text: {_target_: ...}}`` — components keyed by name, as a dual encoder declares them."""
-    built = instantiate(
-        component(
-            {
-                "_target_": f"{__name__}.Pipeline",
-                "operations": {"two": {"_target_": "decimal.Decimal", "value": "2"}, "plain": 5},
-            }
-        )
-    )
+class TestInstantiate:
+    def test_builds_with_the_declared_arguments(self, registry: Registry[Widget]) -> None:
+        widget = instantiate(ComponentConfig.model_validate({"name": "widget", "size": 3}), registry)
 
-    assert str(built.operations["two"]) == "2"
-    assert built.operations["plain"] == 5
+        assert (widget.size, widget.tag) == (3, "")
+
+    def test_facts_from_the_caller_reach_the_constructor(self, registry: Registry[Widget]) -> None:
+        widget = instantiate(ComponentConfig.model_validate("widget"), registry, size=7)
+
+        assert widget.size == 7
+
+    def test_a_fact_restated_in_config_is_refused_by_name(self, registry: Registry[Widget]) -> None:
+        with pytest.raises(ValueError, match=r"widget.*size"):
+            instantiate(ComponentConfig.model_validate({"name": "widget", "size": 3}), registry, size=7)
+
+    def test_a_nested_import_path_is_built_first(self, registry: Registry[Widget]) -> None:
+        declared = {"name": "widget", "inner": {"_target_": "tests.unit.config.conftest.Widget", "tag": "inner"}}
+
+        widget = instantiate(ComponentConfig.model_validate(declared), registry)
+
+        assert isinstance(widget.inner, Widget) and widget.inner.tag == "inner"
+
+    def test_nested_values_without_a_target_stay_plain(self, registry: Registry[Widget]) -> None:
+        declared = {"name": "widget", "inner": {"a": [1, {"b": 2}]}}
+
+        assert instantiate(ComponentConfig.model_validate(declared), registry).inner == {"a": [1, {"b": 2}]}
+
+    def test_a_nested_name_is_refused_rather_than_handed_over_as_a_plain_mapping(
+        self, registry: Registry[Widget]
+    ) -> None:
+        """The outer grammar teaches `name`, and one level down the same spelling means something else.
+
+        A registry serves the position a section names and nothing below it, so a nested `name` reaches
+        the constructor as the two-key mapping it literally is — which no constructor expects and none
+        says anything about. Refused naming the spelling that does work there.
+        """
+        declared = {"name": "widget", "inner": {"name": "widget"}}
+
+        with pytest.raises(ValueError, match="_target_"):
+            instantiate(ComponentConfig.model_validate(declared), registry)
 
 
-def test_a_nested_mapping_without_target_is_data_not_a_component() -> None:
-    """Recursion triggers on ``_target_`` only: ``name`` means nothing without a registry."""
-    registry: Registry[Pipeline] = Registry("pipeline")
-    registry.register("pipeline")(Pipeline)
+class TestWhatAConstructorWillTake:
+    """A declaration meets the constructor it names: what is written has to be something that takes it."""
 
-    built = instantiate(component({"name": "pipeline", "operations": [{"name": "just a value"}]}), registry)
+    @pytest.mark.parametrize("build", [instantiate, instantiate_offering], ids=["imposed", "offered"])
+    def test_a_knob_the_constructor_does_not_take_is_refused_by_name(
+        self, build: object, registry: Registry[Widget]
+    ) -> None:
+        """A knob one letter from a real one is refused the same way through either door.
 
-    assert built.operations == [{"name": "just a value"}]
+        Both doors reach a constructor, and until now they answered differently: one let Python's own
+        `TypeError` out with no declaration in it, the other read the same error as a fact the run had
+        failed to settle and sent the reader off to declare one.
+        """
+        declared = ComponentConfig.model_validate({"name": "widget", "sizes": 3})
+
+        with pytest.raises(ValueError, match="takes no sizes"):
+            build(declared, registry)  # type: ignore[operator]
+
+    def test_the_refusal_says_what_the_constructor_does_take(self, registry: Registry[Widget]) -> None:
+        """Naming the alternatives is the whole of the fix: the reader is one word away and cannot see it."""
+        with pytest.raises(ValueError, match="inner, size, tag"):
+            instantiate(ComponentConfig.model_validate({"name": "widget", "sizes": 3}), registry)
+
+    def test_a_fact_the_framework_imposes_is_refused_when_nothing_can_receive_it(
+        self, registry: Registry[Widget]
+    ) -> None:
+        """An imposed fact is not the declaration's to write, so its absence is not the reader's to guess.
+
+        A network of one's own reached by import path is handed its heads by the composition root; one
+        whose constructor names no such parameter used to die in Python's words, which say what was
+        passed and never that the framework is what passed it.
+        """
+        with pytest.raises(ValueError, match=r"hands .*model="):
+            instantiate(ComponentConfig.model_validate("widget"), registry, model=object())
+
+    def test_a_constructor_that_forwards_everything_is_taken_at_its_word(self) -> None:
+        """Measured: torchmetrics, `smp.create_model` and an albumentations chain all forward what they are
+        handed, and each refuses its own unknown knobs in its own words. Second-guessing them here would
+        refuse declarations those libraries accept."""
+        declared = {"_target_": "tests.unit.config.conftest.Anything", "whatever": 1}
+
+        assert instantiate(ComponentConfig.model_validate(declared)).options == {"whatever": 1}
+
+    def test_a_constructor_wanting_a_fact_no_run_settles_still_says_that(self) -> None:
+        """The branch the misspelling used to be read as, left holding only what it is actually about."""
+        declared = ComponentConfig.model_validate({"_target_": "tests.unit.config.conftest.Wanting"})
+
+        with pytest.raises(ValueError, match="needs more"):
+            instantiate_offering(declared, size=1)
+
+    def test_a_derived_fact_is_refused_however_the_constructor_would_have_taken_it(self) -> None:
+        """What the framework derives is not a declaration's to write, whether or not the constructor names it.
+
+        A constructor forwarding everything takes the written copy and never sees the derived one, so the
+        copy wins in silence — which is the whole of what this refusal exists to prevent. Filtering the
+        facts by the signature before asking left exactly that case unasked.
+        """
+        declared = ComponentConfig.model_validate({"_target_": "tests.unit.config.conftest.Anything", "size": 3})
+
+        with pytest.raises(ValueError, match="which the framework derives"):
+            instantiate_offering(declared, size=7)
+
+    def test_a_restated_fact_is_still_refused_as_restated_rather_than_as_unknown(
+        self, registry: Registry[Widget]
+    ) -> None:
+        """Two refusals meet on one declaration, and the one naming the cause has to come first."""
+        with pytest.raises(ValueError, match="which the framework derives"):
+            instantiate(ComponentConfig.model_validate({"name": "widget", "size": 3}), registry, size=7)
+
+    def test_a_constructor_whose_signature_cannot_be_read_is_left_to_answer_for_itself(self) -> None:
+        """Not every callable says what it takes: measured, `inspect.signature` refuses `dict`, `max`
+        and `zip` with `no signature found for builtin`. Reading one to check a declaration against it
+        would refuse a declaration the constructor accepts, in the words of the reading rather than of
+        the run — so where there is nothing to read, there is nothing to check.
+        """
+        built = instantiate(ComponentConfig.model_validate({"_target_": "builtins.dict", "size": 3}))
+
+        assert built == {"size": 3}
 
 
-def test_unknown_registry_key_lists_the_registered_ones(greeters: Registry[Greeter]) -> None:
-    with pytest.raises(LookupError, match="plain"):
-        instantiate(component("typo"), greeters)
+class TestFillSignature:
+    def test_hands_a_foreign_constructor_only_the_facts_it_names(self) -> None:
+        def metric(num_classes: int, average: str = "macro") -> None: ...
 
+        assert fill_signature(metric, num_classes=3, task="multiclass") == {"num_classes": 3}
 
-def test_a_name_without_a_registry_is_refused() -> None:
-    with pytest.raises(LookupError, match="_target_"):
-        instantiate(component("plain"))
+    def test_never_reaches_a_constructor_that_forwards_everything(self) -> None:
+        def anything(**kwargs: object) -> None: ...
 
-
-def test_an_unimportable_target_names_the_path() -> None:
-    # Hydra's own ImportError: `_target_` is Hydra's semantics, so is its diagnosis.
-    with pytest.raises(ImportError, match="nope.Missing"):
-        instantiate(component({"_target_": "nope.Missing"}))
-
-
-def test_a_declaration_is_the_whole_of_what_reaches_the_constructor() -> None:
-    """No value travels beside the declaration: a derived fact is passed by the caller, explicitly."""
-    registry: Registry[Any] = Registry("takers")
-    registry.register("takes")(lambda class_values=None: {"got": class_values})
-
-    with pytest.raises(TypeError):
-        instantiate(ComponentConfig(name="takes"), registry, class_values=[1.0])  # type: ignore[call-arg]
-    assert instantiate(ComponentConfig(name="takes"), registry)["got"] is None
+        assert fill_signature(anything, num_classes=3) == {}

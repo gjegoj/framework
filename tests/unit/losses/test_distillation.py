@@ -1,83 +1,85 @@
-"""Distillation KL: the student follows the teacher's distribution, softened by T."""
+"""Learning from a second network: what the objective compares, and what a bounded answer needs first."""
 
 from __future__ import annotations
 
 import pytest
 import torch
-from torch.nn import functional
 
-from src.losses import KLDivergenceCriterion
-from src.losses.distillation import KLDivergenceLoss
-from src.losses.registry import criterion_registry
+from src.core import Representation
+from src.losses.distillation import KullbackLeibler
 
-STUDENT = torch.tensor([[2.0, 0.5, 0.1], [0.2, 1.5, 0.3]])
-TEACHER = torch.tensor([[1.8, 0.6, 0.2], [0.1, 1.2, 0.9]])
+TEACHER = torch.tensor([[0.0027, 0.4077, 0.0303, 0.0326, 0.9063, 0.1389, 0.0157, 0.4251]])
+"""One real answer of an eight-class ``cosine`` head trained under ``arcface``, cosines as they ship."""
 
-
-def manual_kl(temperature: float) -> float:
-    student = functional.log_softmax(STUDENT / temperature, dim=1)
-    teacher = functional.softmax(TEACHER / temperature, dim=1)
-    return float(functional.kl_div(student, teacher, reduction="none").sum(1).mean() * temperature**2)
+STUDENT = torch.tensor([[0.1100, 0.3200, 0.0800, 0.0500, 0.7400, 0.2000, 0.0400, 0.3900]])
+"""An answer beside it that agrees about the class and not about the rest — which is what is learned."""
 
 
-@pytest.mark.parametrize("temperature", [1.0, 4.0])
-def test_the_value_is_temperature_scaled_kl(temperature: float) -> None:
-    """T² is not decoration: it keeps soft gradients on the scale of hard ones."""
-    loss = KLDivergenceLoss(temperature=temperature)(STUDENT, TEACHER)
-
-    assert loss.item() == pytest.approx(manual_kl(temperature), abs=1e-6)
+def divergence_of(temperature: float = 4.0, scale: float | None = None) -> float:
+    """How far the student above is from the teacher above, as this objective scores it."""
+    return float(KullbackLeibler(temperature=temperature, scale=scale)(STUDENT, TEACHER).total)
 
 
-def test_a_matching_student_costs_nothing() -> None:
-    loss = KLDivergenceLoss(temperature=2.0)(STUDENT, STUDENT.clone())
+@pytest.mark.parametrize(
+    ("scale", "reads"),
+    [
+        pytest.param(None, Representation.PROJECTED, id="a head whose answer is already a logit"),
+        pytest.param(16.0, Representation.COSINES, id="a head answering in angles"),
+        pytest.param(1.0, Representation.COSINES, id="a conversion by one is still a conversion"),
+    ],
+)
+def test_what_this_objective_reads_is_settled_by_whether_a_scale_was_declared(
+    scale: float | None, reads: Representation
+) -> None:
+    """A scale turns cosines into logits and nothing else needs one, so declaring it declares the reading.
 
-    assert loss.item() == pytest.approx(0.0, abs=1e-6)
-
-
-def test_gradients_reach_the_student_only() -> None:
-    """The teacher is a target, not a participant — it must stay frozen through this loss."""
-    student = STUDENT.clone().requires_grad_()
-    teacher = TEACHER.clone().requires_grad_()
-
-    KLDivergenceLoss()(student, teacher).backward()
-
-    assert student.grad is not None and torch.isfinite(student.grad).all()
-    assert teacher.grad is None
-
-
-def test_one_module_serves_dense_shapes() -> None:
-    """The class dim is dim 1 and the pixels ride along — feature maps distill too."""
-    loss = KLDivergenceLoss(temperature=2.0)(torch.randn(2, 3, 4, 4), torch.randn(2, 3, 4, 4))
-
-    assert loss.shape == ()
-    assert torch.isfinite(loss)
+    Written this way rather than as a third knob repeating what the head already says: the pair is
+    checked where a run is assembled, so a scale over a projection and a projection under no scale are
+    both refused by name there. A knob restating the head would be a second statement free to disagree.
+    """
+    assert KullbackLeibler(scale=scale).reads == reads
 
 
-def test_an_annealed_temperature_acts_on_the_next_step() -> None:
-    """Read per forward, so the `anneal` callback can cool it over the run."""
-    criterion = KLDivergenceLoss(temperature=1.0)
-    before = criterion(STUDENT, TEACHER)
+@pytest.mark.parametrize(
+    ("temperature", "scale", "divergence"),
+    [
+        pytest.param(4.0, None, 0.0036518, id="an answer already a logit, softened as the default softens"),
+        pytest.param(4.0, 1.0, 0.0036518, id="the same arithmetic, declared as a conversion by one"),
+        pytest.param(1.0, 4.0, 0.0528893, id="angles made logits, unsoftened"),
+        pytest.param(2.0, 8.0, 0.2115573, id="the same comparison, softened twice as far"),
+        pytest.param(4.0, 16.0, 0.8462291, id="the same comparison again, softened four times as far"),
+    ],
+)
+def test_what_is_compared_is_the_ratio_and_what_it_weighs_is_the_square_of_the_temperature(
+    temperature: float, scale: float | None, divergence: float
+) -> None:
+    """The two knobs do two jobs, and the table is where both are visible at once.
 
-    criterion.temperature = 4.0
-    after = criterion(STUDENT, TEACHER)
+    ``softmax(scale * cos / temperature)`` holds one degree of freedom, so the last three rows soften
+    the two answers identically — measured, all three put the teacher's winning class at 0.6924 — and
+    differ only by the factor that keeps a share of the objective meaning the same at any temperature:
+    1, 4, 16, which is the temperature squared. That is also why a bounded answer gets a scale rather
+    than a temperature below one: the knob that would sharpen it is the knob that throws it away.
 
-    assert after.item() != pytest.approx(before.item())
-
-
-def test_a_class_label_target_is_refused_with_directions() -> None:
-    """Feeding the data-layer label would crash obscurely inside softmax; say what belongs here."""
-    with pytest.raises(ValueError, match="teacher"):
-        KLDivergenceLoss()(STUDENT, torch.tensor([0, 1]))
-
-
-def test_a_non_positive_temperature_is_refused() -> None:
-    with pytest.raises(ValueError, match="temperature"):
-        KLDivergenceLoss(temperature=0.0)
+    The first two rows are the same arithmetic under two readings, and they have to stay the same
+    arithmetic: a conversion by one converts nothing, and what it declares is which space the answer is
+    in, which only the head it is held against can settle.
+    """
+    assert divergence_of(temperature=temperature, scale=scale) == pytest.approx(divergence, rel=1e-4)
 
 
-def test_it_logs_under_its_own_name() -> None:
-    assert set(KLDivergenceCriterion()(STUDENT, TEACHER).parts) == {"kl"}
-
-
-def test_it_is_reachable_from_config_by_name() -> None:
-    assert isinstance(criterion_registry.create("kl_divergence", temperature=4.0), KLDivergenceCriterion)
+@pytest.mark.parametrize(
+    ("declared", "refused"),
+    [
+        pytest.param({"temperature": 0.0}, "temperature", id="a temperature that divides by nothing"),
+        pytest.param({"temperature": -1.0}, "temperature", id="a temperature below zero"),
+        pytest.param({"scale": 0.0}, "scale", id="a scale that flattens every answer to one"),
+        pytest.param({"scale": -2.0}, "scale", id="a scale that turns the answer inside out"),
+    ],
+)
+def test_a_declaration_that_would_compare_nothing_is_refused_where_it_is_written(
+    declared: dict[str, float], refused: str
+) -> None:
+    """Both numbers divide or multiply an answer before it is a distribution, so both are positive."""
+    with pytest.raises(ValueError, match=refused):
+        KullbackLeibler(**declared)
