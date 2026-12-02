@@ -10,7 +10,7 @@ from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints, 
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from mlfw.config.introspect import read_parameters
+from mlfw.config.introspect import read_parameters, unwrap_callable
 from mlfw.core.errors import ConfigError, RegistryError
 from mlfw.core.registry import CATALOG, Registry, TypeCoercer
 
@@ -29,11 +29,6 @@ class ComponentConfig(BaseModel):
         if not cleaned:
             raise ValueError("Component '_target_' cannot be empty or whitespace.")
         return cleaned
-
-    @property
-    def label(self) -> str:
-        """Human-readable identifier of the declared component."""
-        return self.target
 
     def params(self) -> dict[str, Any]:
         """Keyword parameters declared alongside `_target_`."""
@@ -133,7 +128,8 @@ def _coerce_typed_args(
     if not coercers or not kwargs:
         return kwargs
 
-    callable_obj = target.__init__ if inspect.isclass(target) else target
+    unwrapped = unwrap_callable(target)
+    callable_obj = unwrapped.__init__ if inspect.isclass(unwrapped) else unwrapped
     try:
         hints = get_type_hints(callable_obj)
     except (NameError, TypeError, AttributeError):
@@ -157,6 +153,13 @@ def _coerce_typed_args(
     return result
 
 
+def _parse_nested_component(value: dict[str, Any], *, prefix: str = "") -> ComponentConfig:
+    try:
+        return ComponentConfig.model_validate(value)
+    except ValidationError as exc:
+        raise ConfigError(f"{prefix}Invalid nested component config: {exc}") from exc
+
+
 def _resolve_nested(
     value: Any,
     registry: Registry[Any] | None,
@@ -166,11 +169,7 @@ def _resolve_nested(
         return instantiate(value, registry, coercers=coercers)
     if isinstance(value, dict):
         if "_target_" in value:
-            try:
-                nested_cfg = ComponentConfig.model_validate(value)
-            except ValidationError as exc:
-                raise ConfigError(f"Invalid nested component config: {exc}") from exc
-            return instantiate(nested_cfg, registry, coercers=coercers)
+            return instantiate(_parse_nested_component(value), registry, coercers=coercers)
         return {k: _resolve_nested(v, registry, coercers) for k, v in value.items()}
     if isinstance(value, list):
         return [_resolve_nested(item, registry, coercers) for item in value]
@@ -187,17 +186,17 @@ def _call_factory(
     coercers: Mapping[type, TypeCoercer],
 ) -> Any:
     resolved_user_kwargs = {key: _resolve_nested(val, registry, coercers) for key, val in config.params().items()}
-    _validate_user_kwargs(params_map, config.label, resolved_user_kwargs, injected=extra_kwargs)
+    _validate_user_kwargs(params_map, config.target, resolved_user_kwargs, injected=extra_kwargs)
     collisions = sorted(set(resolved_user_kwargs) & set(extra_kwargs))
     if collisions:
         raise ConfigError(
-            f"Component '{config.label}' received conflicting framework-injected parameter(s): {collisions}.",
+            f"Component '{config.target}' received conflicting framework-injected parameter(s): {collisions}.",
         )
-    call_kwargs = _coerce_typed_args(factory, {**resolved_user_kwargs, **extra_kwargs}, coercers, label=config.label)
+    call_kwargs = _coerce_typed_args(factory, {**resolved_user_kwargs, **extra_kwargs}, coercers, label=config.target)
     try:
         return factory(**call_kwargs)
     except TypeError as exc:
-        raise ConfigError(f"Failed to instantiate '{config.label}' with {sorted(call_kwargs)}: {exc}") from exc
+        raise ConfigError(f"Failed to instantiate '{config.target}' with {sorted(call_kwargs)}: {exc}") from exc
 
 
 def _validate_nested_value(
@@ -211,11 +210,7 @@ def _validate_nested_value(
     elif isinstance(value, dict):
         if "_target_" in value:
             prefix = f"[{section}] " if section else ""
-            try:
-                nested_cfg = ComponentConfig.model_validate(value)
-            except ValidationError as exc:
-                raise ConfigError(f"{prefix}Invalid nested component config: {exc}") from exc
-            validate_component(nested_cfg, registry, section=section)
+            validate_component(_parse_nested_component(value, prefix=prefix), registry, section=section)
         else:
             for item in value.values():
                 _validate_nested_value(item, registry, section=section)
@@ -236,7 +231,7 @@ def validate_component(
     try:
         factory = resolve_callable(config, registry)
         params_map = read_parameters(factory)
-        _validate_user_kwargs(params_map, config.label, config.params(), injected=injected)
+        _validate_user_kwargs(params_map, config.target, config.params(), injected=injected)
     except (ConfigError, RegistryError) as exc:
         msg = str(exc)
         if prefix and not msg.startswith(prefix):

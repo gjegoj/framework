@@ -11,8 +11,8 @@ import yaml
 from rich.console import Console
 from rich.table import Table
 
-from mlfw.config import generate_json_schema, inspect_callable, load_config, validate_experiment_components
-from mlfw.core import CATALOG, ComponentCatalog, ConfigError, FrameworkError, RegistryError
+from mlfw.config import ExperimentConfig, inspect_callable, load_config, validate_experiment_components
+from mlfw.core import CATALOG, ComponentCatalog, FrameworkError, RegistryError
 from mlfw.pipeline import load_builtin_packages, run_experiment
 
 
@@ -23,13 +23,18 @@ def _resolve_catalog(catalog: ComponentCatalog | None) -> ComponentCatalog:
     return CATALOG
 
 
+def _require_category(catalog: ComponentCatalog, category: str, console: Console) -> None:
+    categories = catalog.categories()
+    if category not in categories:
+        available = ", ".join(categories) or "<none>"
+        console.print(f"[red]Unknown category '{category}'.[/red] Available: {available}")
+        raise typer.Exit(code=1)
+
+
 def _render_component_list(catalog: ComponentCatalog, category: str | None, console: Console) -> None:
     categories = catalog.categories()
     if category is not None:
-        if category not in categories:
-            available = ", ".join(categories) or "<none>"
-            console.print(f"[red]Unknown category '{category}'.[/red] Available: {available}")
-            raise typer.Exit(code=1)
+        _require_category(catalog, category, console)
         categories = [category]
 
     if not categories:
@@ -52,10 +57,7 @@ def _render_component_list(catalog: ComponentCatalog, category: str | None, cons
 
 
 def _render_component_inspect(catalog: ComponentCatalog, category: str, name: str, console: Console) -> None:
-    if category not in catalog.categories():
-        available = ", ".join(catalog.categories()) or "<none>"
-        console.print(f"[red]Unknown category '{category}'.[/red] Available: {available}")
-        raise typer.Exit(code=1)
+    _require_category(catalog, category, console)
 
     try:
         target = catalog.registry(category).get(name)
@@ -91,7 +93,7 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
         try:
             cfg = load_config(config, overrides=overrides)
             validate_experiment_components(cfg, _resolve_catalog(catalog))
-        except ConfigError as exc:
+        except FrameworkError as exc:
             console.print(f"[red]Config error:[/red] {exc}")
             raise typer.Exit(code=1) from exc
 
@@ -118,8 +120,8 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
     def schema(
         output: Annotated[Path | None, typer.Option("--output", "-o", help="Write schema JSON to file.")] = None,
     ) -> None:
-        """Generate JSON Schema for IDE autocompletion and component docs."""
-        payload = json.dumps(generate_json_schema(_resolve_catalog(catalog)), indent=2, ensure_ascii=False)
+        """Generate ExperimentConfig JSON Schema for IDE autocompletion."""
+        payload = json.dumps(ExperimentConfig.model_json_schema(), indent=2, ensure_ascii=False)
         if output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(payload + "\n", encoding="utf-8")

@@ -1,3 +1,5 @@
 """Metric component registrations."""
 
-from mlfw.metrics import registry as registry
+from mlfw.metrics.registry import metric_registry
+
+__all__ = ["metric_registry"]

@@ -1,12 +1,13 @@
 """Unit tests for ComponentConfig, signature-validated instantiate, and type coercers."""
 
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from mlfw.config import ComponentConfig, instantiate, instantiate_with_context, validate_component
+from mlfw.config import ComponentConfig, inspect_callable, instantiate, instantiate_with_context, validate_component
 from mlfw.core import ConfigError, Registry
 
 
@@ -185,3 +186,20 @@ def test_instantiate_wraps_coercer_errors_with_component_and_parameter() -> None
             coercers={Path: _reject_path},
         )
     assert isinstance(error.value.__cause__, ValueError)
+
+
+def _make_path_pair(location: Path, tag: str = "default") -> tuple[Path, str]:
+    """Create a path and tag pair."""
+    return location, tag
+
+
+def test_inspect_and_instantiate_unwrap_functools_partial() -> None:
+    factory = partial(_make_path_pair, tag="fixed")
+    reg: Registry[tuple[Path, str]] = Registry("paths")
+    reg.register("pair")(factory)
+
+    summary = inspect_callable(factory)
+    assert summary.description == "Create a path and tag pair."
+
+    built = instantiate(ComponentConfig(target="pair", location="data/a.csv"), reg, coercers={Path: Path})
+    assert built == (Path("data/a.csv"), "fixed")

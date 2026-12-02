@@ -44,6 +44,23 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
 TOKEN_PATTERN = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
 FORBIDDEN_IDENTIFIER_TOKENS: set[str] = {"spec", "binding", "bindings"}
 
+SPOKEN_EVERYWHERE: set[str] = {"torch", "numpy"}
+THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
+    "pydantic": {"config"},
+    "pydantic_core": {"config"},
+    "omegaconf": {"config"},
+    "yaml": {"config", "cli"},
+    "typer": {"cli"},
+    "rich": {"cli", "pipeline"},
+    "albumentations": {"transforms"},
+    "timm": {"models"},
+    "torchmetrics": {"metrics", "training"},
+    "pandas": {"data"},
+    "sklearn": {"data"},
+    "PIL": {"data"},
+    "lightning": {"data", "training", "callbacks", "pipeline"},
+}
+
 
 def _iter_src_files() -> list[Path]:
     return sorted(SRC_ROOT.rglob("*.py"))
@@ -173,4 +190,24 @@ def test_no_forbidden_tokens_in_src_identifiers() -> None:
                 and _has_forbidden_token(node.target.id)
             ):
                 violations.append(f"{rel}:{node.lineno}: forbidden attribute '{node.target.id}'")
+    assert not violations, "\n".join(violations)
+
+
+def test_third_party_libraries_are_quarantined() -> None:
+    stdlib = set(sys.stdlib_module_names) | {"mlfw", "__future__"}
+    violations: list[str] = []
+    for path in _iter_src_files():
+        rel = path.relative_to(SRC_ROOT)
+        pkg = _top_package(path)
+        for mod in _extract_imports(path):
+            root = mod.split(".")[0]
+            if root in stdlib or root in SPOKEN_EVERYWHERE:
+                continue
+            allowed_pkgs = THIRD_PARTY_QUARANTINE.get(root)
+            if allowed_pkgs is None:
+                violations.append(f"{rel}: unquarantined third-party import '{mod}' in '{pkg}'")
+            elif pkg not in allowed_pkgs:
+                violations.append(
+                    f"{rel}: third-party import '{mod}' is not allowed in '{pkg}' (allowed: {sorted(allowed_pkgs)})",
+                )
     assert not violations, "\n".join(violations)

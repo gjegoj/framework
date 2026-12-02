@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from mlfw.core import BackboneOutput, ConfigError, Model
+from mlfw.core import BackboneOutput, ConfigError, Model, ModelOutput
 from mlfw.models import CompositeModel
 
 
@@ -28,16 +28,19 @@ def test_composite_model_routes_one_input_through_independent_heads() -> None:
     )
 
     features = model.extract_features({"photo": torch.arange(8, dtype=torch.float32).reshape(2, 1, 2, 2)})
-    outputs = model({"photo": torch.arange(8, dtype=torch.float32).reshape(2, 1, 2, 2)})
+    result = model({"photo": torch.arange(8, dtype=torch.float32).reshape(2, 1, 2, 2)})
 
     assert isinstance(model, Model)
     assert isinstance(features, BackboneOutput)
+    assert isinstance(result, ModelOutput)
+    assert result.features.embedding is not None
+    assert result.features.embedding.shape == (2, 4)
     assert features.embedding is not None
-    assert features.embedding.shape == (2, 4)
+    assert torch.equal(result.features.embedding, features.embedding)
     assert features.feature_maps is None
-    assert set(outputs) == {"breed", "age"}
-    assert outputs["breed"].shape == (2, 3)
-    assert outputs["age"].shape == (2, 1)
+    assert set(result.outputs) == {"breed", "age"}
+    assert result.outputs["breed"].shape == (2, 3)
+    assert result.outputs["age"].shape == (2, 1)
     assert model.heads["breed"] is not model.heads["age"]
 
 
@@ -57,3 +60,9 @@ def test_composite_model_refuses_unpooled_backbone_output() -> None:
 
     with pytest.raises(ConfigError, match="pooled Tensor"):
         model.extract_features({"image": torch.zeros(1, 1, 2, 2)})
+
+
+@pytest.mark.parametrize("bad_name", ["type", "eval", "train", "modules", "to"])
+def test_composite_model_rejects_reserved_torch_module_head_names(bad_name: str) -> None:
+    with pytest.raises(ConfigError, match=bad_name):
+        CompositeModel(_TinyBackbone(), {bad_name: nn.Linear(4, 2)})

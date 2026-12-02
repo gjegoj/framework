@@ -9,7 +9,14 @@ import pandas as pd
 import torch
 
 from mlfw.core import ConfigError, DataError, TargetInfo
-from mlfw.data.encoders.base import TargetEncoder, is_missing, read_required_cell, require_columns, target_registry
+from mlfw.data.encoders.base import (
+    TargetEncoder,
+    is_missing,
+    normalize_explicit_classes,
+    read_required_cell,
+    require_columns,
+    target_registry,
+)
 
 
 def _parse_delimited_cell(raw: Any, *, delimiter: str) -> list[str]:
@@ -36,11 +43,7 @@ class MultilabelEncoder(TargetEncoder):
             raise ConfigError(f"MultilabelEncoder '{name}': 'delimiter' cannot be empty.")
         self.name = name
         self.delimiter = delimiter
-        self._explicit_classes = tuple(str(c) for c in classes) if classes is not None else None
-        if self._explicit_classes is not None and not self._explicit_classes:
-            raise ConfigError(f"MultilabelEncoder '{name}': explicit classes cannot be empty.")
-        if self._explicit_classes is not None and len(set(self._explicit_classes)) != len(self._explicit_classes):
-            raise ConfigError(f"MultilabelEncoder '{name}': explicit classes contain duplicates.")
+        self._explicit_classes = normalize_explicit_classes(classes, context=f"MultilabelEncoder '{name}'")
 
         if isinstance(column, str):
             self._single_column: str | None = column

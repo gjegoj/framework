@@ -1,5 +1,6 @@
 """Tests for experiment run orchestration."""
 
+import logging
 import math
 from pathlib import Path
 
@@ -27,3 +28,27 @@ def test_run_with_test_split_uses_fitted_weights_when_checkpoint_saves_nothing(t
 
     assert result.best_checkpoint is None
     assert math.isfinite(result.metrics["test/loss"])
+
+
+def test_run_experiment_resets_logging_handlers_after_completion(tmp_path: Path) -> None:
+    before = list(logging.getLogger().handlers)
+
+    run_experiment(make_config(tmp_path))
+
+    assert list(logging.getLogger().handlers) == before
+
+
+def test_run_experiment_allows_overriding_trainer_defaults_and_gradient_clip_val(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.training = config.training.model_validate(
+        {
+            **config.training.model_dump(by_alias=True),
+            "gradient_clip_val": 1.0,
+            "enable_progress_bar": False,
+            "enable_model_summary": False,
+        },
+    )
+
+    result = run_experiment(config)
+
+    assert math.isfinite(result.metrics["train/loss"])

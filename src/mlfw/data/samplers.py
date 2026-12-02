@@ -9,7 +9,7 @@ from collections.abc import Mapping
 import pandas as pd
 from torch.utils.data import Sampler, WeightedRandomSampler
 
-from mlfw.core import CATALOG, ConfigError, Registry
+from mlfw.core import CATALOG, Category, ConfigError, Registry
 from mlfw.data.encoders import ClassIndexedTarget, TargetEncoder
 
 
@@ -25,7 +25,7 @@ class TrainSampler(ABC):
         """Construct a sampler aligned with positional rows of `train_frame`."""
 
 
-sampler_registry: Registry[TrainSampler] = CATALOG.registry("samplers")
+sampler_registry: Registry[TrainSampler] = CATALOG.registry(Category.SAMPLERS)
 
 
 @sampler_registry.register("weighted")

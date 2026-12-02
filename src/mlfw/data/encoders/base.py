@@ -1,8 +1,7 @@
-"""Shared contracts, validation, file loading, and tensor helpers for data encoders."""
+"""Shared validation, file loading, tensor helpers, and encoder registries."""
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -12,7 +11,15 @@ import pandas as pd
 import torch
 from PIL import Image
 
-from mlfw.core import CATALOG, ConfigError, DataError, Geometry, InputEncoder, Registry, TargetInfo
+from mlfw.core import (
+    CATALOG,
+    Category,
+    ConfigError,
+    DataError,
+    InputEncoder,
+    Registry,
+    TargetEncoder,
+)
 
 
 def is_missing(value: Any) -> bool:
@@ -22,6 +29,18 @@ def is_missing(value: Any) -> bool:
     if isinstance(value, (list, tuple, dict, set, np.ndarray)):
         return False
     return bool(pd.isna(value))
+
+
+def normalize_explicit_classes(classes: Sequence[str] | None, *, context: str) -> tuple[str, ...] | None:
+    """Validate and stringify an explicit class list, rejecting empty or duplicate vocabularies."""
+    if classes is None:
+        return None
+    normalized = tuple(str(c) for c in classes)
+    if not normalized:
+        raise ConfigError(f"{context}: explicit classes cannot be empty.")
+    if len(set(normalized)) != len(normalized):
+        raise ConfigError(f"{context}: explicit classes contain duplicates.")
+    return normalized
 
 
 def require_columns(frame: pd.DataFrame, columns: Sequence[str], *, context: str) -> None:
@@ -74,35 +93,5 @@ class ClassIndexedTarget(Protocol):
     def class_indices(self, frame: pd.DataFrame) -> list[int]: ...
 
 
-class TargetEncoder(ABC):
-    """Encodes one task target across fit (train-only) -> load (pre-transform) -> encode (tensor)."""
-
-    @property
-    def geometry(self) -> Geometry:
-        """How raw values participate in spatial transforms before encoding."""
-        return Geometry.NONE
-
-    @property
-    def image_input(self) -> str | None:
-        """Optional explicit image input name when the dataset defines multiple image streams."""
-        return None
-
-    def prepare_split(self, frame: pd.DataFrame) -> None:
-        """Optional hook run on non-train splits after `fit(train)` before DataLoader workers spawn."""
-        del frame
-
-    @abstractmethod
-    def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
-        """Infer metadata and encoding tables strictly from `train_frame`."""
-
-    @abstractmethod
-    def load(self, row: Mapping[str, Any]) -> Any:
-        """Extract or decode the raw target value from `row` before sample transforms run."""
-
-    @abstractmethod
-    def encode(self, value: Any) -> torch.Tensor:
-        """Finalize the post-transform target value into a training tensor."""
-
-
-input_registry: Registry[InputEncoder] = CATALOG.registry("inputs")
-target_registry: Registry[TargetEncoder] = CATALOG.registry("targets")
+input_registry: Registry[InputEncoder] = CATALOG.registry(Category.INPUTS)
+target_registry: Registry[TargetEncoder] = CATALOG.registry(Category.TARGETS, injected_params=("name",))

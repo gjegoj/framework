@@ -7,16 +7,17 @@ from typing import Any
 from torch import nn
 from torch.nn.modules.loss import _Loss
 
-from mlfw.core import CATALOG, Registry
+from mlfw.core import CATALOG, Category, Registry
 
 
-def _is_torch_loss(obj: Any) -> bool:
-    return isinstance(obj, type) and issubclass(obj, _Loss)
+def is_torch_loss(obj: Any) -> bool:
+    """Return True when `obj` is a concrete `torch.nn` loss class."""
+    return isinstance(obj, type) and issubclass(obj, _Loss) and obj is not _Loss
 
 
 loss_registry: Registry[nn.Module] = CATALOG.registry(
-    "losses",
+    Category.LOSSES,
     fallback_modules=("torch.nn",),
-    fallback_filter=_is_torch_loss,
+    fallback_filter=is_torch_loss,
 )
 loss_registry.register("cross_entropy")(nn.CrossEntropyLoss)

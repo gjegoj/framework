@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch import nn
 
+from mlfw.core import ConfigError
 from mlfw.losses import FocalLoss
 
 
@@ -47,5 +48,5 @@ def test_focal_loss_handles_all_ignored_targets_without_nan() -> None:
 
 @pytest.mark.parametrize("bad_gamma", [-1.0, -0.01])
 def test_focal_loss_rejects_negative_gamma(bad_gamma: float) -> None:
-    with pytest.raises(ValueError, match=r"gamma must be >= 0\.0"):
+    with pytest.raises(ConfigError, match=r"gamma must be >= 0\.0"):
         FocalLoss(gamma=bad_gamma)

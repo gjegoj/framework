@@ -1,7 +1,9 @@
 """Explicit construction of an experiment from validated configuration."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, cast
 
 from lightning.pytorch.callbacks import Callback
@@ -10,10 +12,11 @@ from torch.optim import Optimizer
 from torch.optim.optimizer import ParamsT
 
 from mlfw.config import ComponentConfig, ExperimentConfig, instantiate, instantiate_with_context
-from mlfw.core import CATALOG, ComponentCatalog, ConfigError, Stage
-from mlfw.data import LoaderOptions, TableDataModule
+from mlfw.core import CATALOG, Category, ComponentCatalog, ConfigError, DatasetInfo, Geometry, SampleTransform, Stage
+from mlfw.data import TableDataModule
 from mlfw.models import CompositeModel
 from mlfw.pipeline.bootstrap import load_builtin_packages
+from mlfw.tasks import Objective
 from mlfw.training import TrainingModule
 from mlfw.transforms import AlbumentationsPipeline
 
@@ -39,31 +42,32 @@ def _reject_unsupported(config: ExperimentConfig) -> None:
 
 
 def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> TableDataModule:
-    coercers = catalog.type_coercers()
-    build = partial(instantiate, coercers=coercers)
-    source = build(config.data.source, catalog.registry("sources"))
-    inputs = {name: build(encoder, catalog.registry("inputs")) for name, encoder in config.data.inputs.items()}
+    source = instantiate(config.data.source, catalog.registry(Category.SOURCES))
+    inputs = {
+        name: instantiate(encoder, catalog.registry(Category.INPUTS)) for name, encoder in config.data.inputs.items()
+    }
     targets = {
-        name: build(task.target_encoder, catalog.registry("targets"), name=name)
+        name: instantiate(task.target_encoder, catalog.registry(Category.TARGETS), name=name)
         for name, task in config.tasks.items()
         if task.target_encoder is not None
     }
-    split = build(config.data.split, catalog.registry("splits")) if config.data.split is not None else None
+    split = instantiate(config.data.split, catalog.registry(Category.SPLITS)) if config.data.split is not None else None
     sampler = (
-        build(config.data.loader.sampler, catalog.registry("samplers"))
+        instantiate(config.data.loader.sampler, catalog.registry(Category.SAMPLERS))
         if config.data.loader.sampler is not None
         else None
     )
 
-    transforms: dict[str, dict[str, AlbumentationsPipeline]] = {}
+    transforms: dict[str, dict[str, SampleTransform | Sequence[SampleTransform]]] = {}
     for input_name, transform_config in config.transforms.items():
-        stage_transforms: dict[str, AlbumentationsPipeline] = {}
+        stage_transforms: dict[str, SampleTransform | Sequence[SampleTransform]] = {}
+        is_image = inputs[input_name].geometry is Geometry.IMAGE
         for stage in Stage:
             declarations = getattr(transform_config, stage.value)
             if declarations is None:
                 continue
-            steps = [build(step, catalog.registry("transforms")) for step in declarations]
-            stage_transforms[stage.value] = AlbumentationsPipeline(steps, seed=config.run.seed)
+            steps = [instantiate(step, catalog.registry(Category.TRANSFORMS)) for step in declarations]
+            stage_transforms[stage.value] = AlbumentationsPipeline(steps) if is_image else steps
         transforms[input_name] = stage_transforms
 
     loader = config.data.loader
@@ -73,103 +77,114 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> TableDat
         targets=targets,
         split=split,
         transforms=transforms,
-        loader=LoaderOptions(
-            batch_size=loader.batch_size,
-            num_workers=loader.num_workers,
-            pin_memory=loader.pin_memory,
-            persistent_workers=loader.persistent_workers,
-        ),
+        batch_size=loader.batch_size,
+        loader_kwargs=loader.dataloader_kwargs(),
         sampler=sampler,
         max_samples=config.data.max_samples,
     )
 
 
+def _build_backbone(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[nn.Module, int]:
+    backbone = instantiate(config.model.backbone, catalog.registry(Category.BACKBONES))
+    num_features = getattr(backbone, "num_features", None)
+    if isinstance(num_features, bool) or not isinstance(num_features, int) or num_features <= 0:
+        raise ConfigError("Model backbone must expose a positive integer 'num_features'.")
+    return backbone, num_features
+
+
+def _build_tasks_and_heads(
+    config: ExperimentConfig,
+    catalog: ComponentCatalog,
+    dataset_info: DatasetInfo,
+    num_features: int,
+) -> tuple[dict[str, Objective], dict[str, nn.Module], dict[str, dict[str, Any]]]:
+    objectives: dict[str, Objective] = {}
+    heads: dict[str, nn.Module] = {}
+    metrics: dict[str, dict[str, Any]] = {}
+
+    for task_name, task_config in config.tasks.items():
+        if task_name not in dataset_info.targets:
+            raise ConfigError(f"Task '{task_name}' requires a target_encoder for this pipeline.")
+        target_info = dataset_info.targets[task_name]
+        loss = (
+            instantiate(task_config.loss, catalog.registry(Category.LOSSES)) if task_config.loss is not None else None
+        )
+        objective = cast(
+            Objective,
+            instantiate_with_context(
+                task_config,
+                catalog.registry(Category.TASKS),
+                name=task_name,
+                weight=task_config.weight,
+                loss=loss,
+            ),
+        )
+        objectives[task_name] = objective
+        out_features = objective.out_features(target_info)
+        head_config = task_config.head or ComponentConfig(target=objective.default_head_target())
+        heads[task_name] = instantiate_with_context(
+            head_config,
+            catalog.registry(Category.HEADS),
+            in_features=num_features,
+            out_features=out_features,
+        )
+        metric_ctx = objective.metric_context(target_info)
+        if task_config.metrics:
+            metrics[task_name] = {
+                metric_name: instantiate_with_context(
+                    metric_config,
+                    catalog.registry(Category.METRICS),
+                    **metric_ctx,
+                )
+                for metric_name, metric_config in task_config.metrics.items()
+            }
+
+    return objectives, heads, metrics
+
+
+def _build_optimization(
+    config: ExperimentConfig,
+    catalog: ComponentCatalog,
+) -> tuple[Callable[[ParamsT], Optimizer], Callable[[Optimizer], Any] | None]:
+    def optimizer_factory(params: ParamsT) -> Optimizer:
+        return cast(
+            Optimizer,
+            instantiate(config.training.optimizer, catalog.registry(Category.OPTIMIZERS), params=params),
+        )
+
+    scheduler_config = config.training.scheduler
+    if scheduler_config is None:
+        return optimizer_factory, None
+
+    def scheduler_factory(optimizer: Optimizer) -> dict[str, Any]:
+        policy: dict[str, Any] = {
+            "scheduler": instantiate(scheduler_config, catalog.registry(Category.SCHEDULERS), optimizer=optimizer),
+            "interval": scheduler_config.interval,
+        }
+        if scheduler_config.monitor is not None:
+            policy["monitor"] = scheduler_config.monitor
+        return policy
+
+    return optimizer_factory, scheduler_factory
+
+
 def _build_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> list[Callback]:
-    return [
-        instantiate(callback, catalog.registry("callbacks"), coercers=catalog.type_coercers())
-        for callback in config.callbacks.values()
-    ]
+    return [instantiate(callback, catalog.registry(Category.CALLBACKS)) for callback in config.callbacks.values()]
 
 
 def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CATALOG) -> BuiltExperiment:
     """Build data, model, objectives, metrics, optimization factories, and callbacks."""
     _reject_unsupported(config)
     load_builtin_packages(catalog)
-    coercers = catalog.type_coercers()
 
     data = _build_data(config, catalog)
     dataset_info = data.prepare()
-    backbone = instantiate(config.model.backbone, catalog.registry("backbones"), coercers=coercers)
-    num_features = getattr(backbone, "num_features", None)
-    if isinstance(num_features, bool) or not isinstance(num_features, int) or num_features <= 0:
-        raise ConfigError("Model backbone must expose a positive integer 'num_features'.")
+    backbone, num_features = _build_backbone(config, catalog)
+    objectives, heads, metrics = _build_tasks_and_heads(config, catalog, dataset_info, num_features)
 
-    objectives: dict[str, Any] = {}
-    heads: dict[str, nn.Module] = {}
-    metrics: dict[Stage, dict[str, dict[str, Any]]] = {stage: {} for stage in Stage}
     input_name = next(iter(config.data.inputs))
-    for task_name, task_config in config.tasks.items():
-        if task_name not in dataset_info.targets:
-            raise ConfigError(f"Task '{task_name}' requires a target_encoder for this pipeline.")
-        target_info = dataset_info.targets[task_name]
-        loss = (
-            instantiate(task_config.loss, catalog.registry("losses"), coercers=coercers)
-            if task_config.loss is not None
-            else None
-        )
-        objective = instantiate_with_context(
-            task_config,
-            catalog.registry("tasks"),
-            coercers=coercers,
-            name=task_name,
-            weight=task_config.weight,
-            loss=loss,
-        )
-        objectives[task_name] = objective
-        out_features = objective.out_features(target_info)
-        head_config = task_config.head or ComponentConfig(target="linear")
-        heads[task_name] = instantiate_with_context(
-            head_config,
-            catalog.registry("heads"),
-            coercers=coercers,
-            in_features=num_features,
-            out_features=out_features,
-        )
-        for stage in Stage:
-            metrics[stage][task_name] = {
-                metric_name: instantiate_with_context(
-                    metric_config,
-                    catalog.registry("metrics"),
-                    coercers=coercers,
-                    num_classes=target_info.num_classes,
-                )
-                for metric_name, metric_config in task_config.metrics.items()
-            }
-
     model = CompositeModel(backbone, heads, input_name=input_name)
-
-    def optimizer_factory(params: ParamsT) -> Optimizer:
-        return cast(
-            Optimizer,
-            instantiate(
-                config.training.optimizer,
-                catalog.registry("optimizers"),
-                coercers=coercers,
-                params=params,
-            ),
-        )
-
-    scheduler_config = config.training.scheduler
-    scheduler_factory = None
-    if scheduler_config is not None:
-
-        def scheduler_factory(optimizer: Optimizer) -> Any:
-            return instantiate(
-                scheduler_config,
-                catalog.registry("schedulers"),
-                coercers=coercers,
-                optimizer=optimizer,
-            )
+    optimizer_factory, scheduler_factory = _build_optimization(config, catalog)
 
     training_module = TrainingModule(
         model=model,
@@ -177,7 +192,5 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CA
         metrics=metrics,
         optimizer_factory=optimizer_factory,
         scheduler_factory=scheduler_factory,
-        scheduler_interval=scheduler_config.interval if scheduler_config is not None else "epoch",
-        scheduler_monitor=scheduler_config.monitor if scheduler_config is not None else None,
     )
     return BuiltExperiment(data=data, training_module=training_module, callbacks=_build_callbacks(config, catalog))

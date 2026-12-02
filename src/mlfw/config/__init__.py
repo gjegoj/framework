@@ -9,12 +9,12 @@ from mlfw.config.instantiate import (
     validate_component,
 )
 from mlfw.config.introspect import CallableSummary, ParamSummary, inspect_callable, read_parameters
-from mlfw.config.json_schema import generate_json_schema
 from mlfw.config.loader import load_raw_config
 from mlfw.config.schema import (
     PRUNE_NULL_SECTIONS,
     DataConfig,
     ExperimentConfig,
+    ForwardSection,
     InputTransformsConfig,
     LoaderConfig,
     LogLevel,
@@ -33,6 +33,7 @@ __all__ = [
     "ComponentConfig",
     "DataConfig",
     "ExperimentConfig",
+    "ForwardSection",
     "InputTransformsConfig",
     "LoaderConfig",
     "LogLevel",
@@ -42,7 +43,6 @@ __all__ = [
     "SchedulerConfig",
     "TaskConfig",
     "TrainingConfig",
-    "generate_json_schema",
     "inspect_callable",
     "instantiate",
     "instantiate_with_context",

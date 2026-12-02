@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from mlfw.core import CATALOG, Batch, ConfigError, Stage, TargetInfo
+from mlfw.core import CATALOG, BackboneOutput, Batch, ConfigError, ModelOutput, Stage, TargetInfo
 from mlfw.tasks import ClassificationObjective
 
 
@@ -33,3 +33,19 @@ def test_classification_objective_reads_its_named_output_and_target() -> None:
 
     assert torch.allclose(result.loss, nn.CrossEntropyLoss()(outputs["breed"], torch.tensor([1])))
     assert CATALOG.registry("tasks").get("classification") is ClassificationObjective
+
+
+def test_classification_objective_exposes_default_head_and_metric_hooks() -> None:
+    objective = ClassificationObjective(name="breed")
+    info = TargetInfo(name="breed", num_classes=3)
+    logits = torch.tensor([[1.0, 2.0, 3.0]])
+    targets = torch.tensor([2])
+    model_output = ModelOutput(outputs={"breed": logits}, features=BackboneOutput())
+    batch = Batch(inputs={}, targets={"breed": targets}, batch_size=1)
+
+    assert objective.default_head_target() == "linear"
+    assert objective.metric_context(info) == {"num_classes": 3}
+    pair = objective.metric_inputs(model_output, batch)
+    assert pair is not None
+    assert torch.equal(pair[0], logits)
+    assert torch.equal(pair[1], targets)

@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from mlfw.config import LogLevel, RunConfig
+from mlfw.core import ConfigError
 from mlfw.pipeline import configure_logging, reset_logging
 
 
@@ -30,7 +31,7 @@ def test_configure_logging_writes_to_file_without_duplicating_on_reconfigure(tmp
 
 
 def test_configure_logging_rejects_unknown_level() -> None:
-    with pytest.raises(ValueError, match="Unsupported logging level"):
+    with pytest.raises(ConfigError, match="Unsupported logging level"):
         configure_logging("VERBOSE")
 
 

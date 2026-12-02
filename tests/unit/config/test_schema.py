@@ -10,12 +10,13 @@ from pydantic import ValidationError
 from mlfw.config import (
     ComponentConfig,
     ExperimentConfig,
+    LoaderConfig,
     SchedulerConfig,
-    generate_json_schema,
+    TrainingConfig,
     load_config,
     validate_experiment_components,
 )
-from mlfw.core import ComponentCatalog, ConfigError
+from mlfw.core import Category, ComponentCatalog, ConfigError
 
 
 @dataclass
@@ -38,16 +39,17 @@ class _TargetStub:
 def _validation_catalog() -> ComponentCatalog:
     catalog = ComponentCatalog()
     for category, name in (
-        ("sources", "table"),
-        ("splits", "random"),
-        ("inputs", "image"),
-        ("backbones", "timm"),
-        ("tasks", "classification"),
+        (Category.SOURCES, "table"),
+        (Category.SPLITS, "random"),
+        (Category.INPUTS, "image"),
+        (Category.BACKBONES, "timm"),
+        (Category.TASKS, "classification"),
     ):
         catalog.registry(category).register(name)(_FlexibleComponent)
-    catalog.registry("splits").register("stratified")(_FlexibleComponent)
-    catalog.registry("targets").register("label")(_TargetStub)
-    catalog.registry("optimizers").register("sgd")(_StubComponent)
+    catalog.registry(Category.SPLITS).register("stratified")(_FlexibleComponent)
+    catalog.registry(Category.TARGETS, injected_params=("name",)).register("label")(_TargetStub)
+    catalog.registry(Category.OPTIMIZERS, injected_params=("params",)).register("sgd")(_StubComponent)
+    catalog.registry(Category.SCHEDULERS, injected_params=("optimizer",))
     return catalog
 
 
@@ -161,15 +163,6 @@ training:
     validate_experiment_components(config, _validation_catalog())
 
 
-def test_task_config_rejects_legacy_target_column(write_yaml: Callable[[str, str], Path]) -> None:
-    path = write_yaml(
-        "legacy_target.yaml",
-        _experiment_yaml().replace("target_encoder: { _target_: label, column: label }", "target_column: label"),
-    )
-    with pytest.raises(ConfigError, match="target_encoder"):
-        load_config(path)
-
-
 def test_load_config_rejects_unknown_transform_input_key(
     write_yaml: Callable[[str, str], Path],
 ) -> None:
@@ -217,11 +210,58 @@ def test_validate_experiment_components_rejects_invalid_components(
         validate_experiment_components(load_config(cfg_path), catalog)
 
 
-def test_generate_json_schema_introspects_registered_classes_and_fallbacks() -> None:
-    catalog = ComponentCatalog()
-    catalog.registry("optimizers", fallback_modules=("torch.optim",)).register("sgd")(_StubComponent)
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("precision", "bf16"),
+        ("precision", "fp8"),
+        ("accelerator", "quantum"),
+    ],
+)
+def test_training_config_rejects_invalid_precision_and_accelerator(field_name: str, bad_value: str) -> None:
+    payload: dict[str, object] = {"optimizer": {"_target_": "AdamW"}, field_name: bad_value}
+    with pytest.raises(ValidationError):
+        TrainingConfig.model_validate(payload)
 
-    schema = generate_json_schema(catalog)
-    opt_meta = schema["x-components"]["optimizers"]
-    assert opt_meta["fallback_modules"] == ["torch.optim"]
-    assert "lr" in opt_meta["registered"]["sgd"]["parameters"]
+
+def test_validate_experiment_components_honors_registry_injected_params(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
+    class _CustomHead:
+        def __init__(self, custom_ctx: int, hidden: int = 16) -> None:
+            self.custom_ctx = custom_ctx
+            self.hidden = hidden
+
+    catalog = _validation_catalog()
+    catalog.registry(Category.HEADS, injected_params=("custom_ctx",)).register("custom")(_CustomHead)
+
+    yaml_text = _experiment_yaml().replace(
+        "    loss: {",
+        "    head: { _target_: custom, hidden: 32 }\n    loss: {",
+    )
+    validate_experiment_components(load_config(write_yaml("custom_head.yaml", yaml_text)), catalog)
+
+
+def test_loader_and_training_configs_forward_extra_kwargs_and_refuse_owned_or_settled() -> None:
+    loader = LoaderConfig.model_validate({"batch_size": 16, "drop_last": True, "prefetch_factor": 2})
+    assert loader.params() == {"drop_last": True, "prefetch_factor": 2}
+
+    training = TrainingConfig.model_validate(
+        {
+            "optimizer": {"_target_": "AdamW"},
+            "gradient_clip_val": 1.0,
+            "limit_train_batches": 0.5,
+            "enable_progress_bar": True,
+        },
+    )
+    assert training.params() == {"limit_train_batches": 0.5, "enable_progress_bar": True}
+    assert training.trainer_kwargs()["gradient_clip_val"] == 1.0
+    assert training.trainer_kwargs()["enable_progress_bar"] is True
+    assert training.trainer_kwargs()["enable_model_summary"] is False
+
+    with pytest.raises(ValidationError, match="shuffle"):
+        LoaderConfig.model_validate({"shuffle": True})
+    with pytest.raises(ValidationError, match="callbacks"):
+        TrainingConfig.model_validate({"optimizer": {"_target_": "AdamW"}, "callbacks": []})
+    with pytest.raises(ValidationError, match="default_root_dir"):
+        TrainingConfig.model_validate({"optimizer": {"_target_": "AdamW"}, "default_root_dir": "out"})

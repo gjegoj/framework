@@ -1,4 +1,6 @@
-"""Lightning orchestration for composite models and objectives."""
+"""Lightning orchestration for composite models, objectives, and per-stage MetricCollections."""
+
+from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from typing import Any, cast
@@ -7,68 +9,80 @@ import lightning
 from torch import Tensor, nn
 from torch.optim import Optimizer
 from torch.optim.optimizer import ParamsT
-from torchmetrics import Metric
+from torchmetrics import Metric, MetricCollection
 
-from mlfw.core import Batch, Stage
+from mlfw.core import Batch, ConfigError, ModelOutput, Stage
+from mlfw.models import as_module_dict
 from mlfw.tasks import Objective
 
 
+def _to_metric_collection(declared: MetricCollection | Mapping[str, Metric]) -> MetricCollection:
+    if isinstance(declared, MetricCollection):
+        return declared
+    as_module_dict(declared, label="metric")
+    return MetricCollection(dict(declared))
+
+
 class TrainingModule(lightning.LightningModule):
-    """Computes weighted losses and independent per-stage metrics."""
+    """Computes weighted losses and independent per-stage MetricCollections."""
 
     def __init__(
         self,
         *,
         model: nn.Module,
         objectives: Mapping[str, Objective],
-        metrics: Mapping[Stage, Mapping[str, Mapping[str, Metric]]],
         optimizer_factory: Callable[[ParamsT], Optimizer],
         scheduler_factory: Callable[[Optimizer], Any] | None = None,
-        scheduler_interval: str = "epoch",
-        scheduler_monitor: str | None = None,
+        metrics: Mapping[str, MetricCollection | Mapping[str, Metric]] | None = None,
     ) -> None:
         super().__init__()
+        if not objectives:
+            raise ConfigError("TrainingModule requires at least one objective.")
         self.model = model
-        self.objectives = nn.ModuleDict(objectives)
-        self._metric_modules = nn.ModuleDict(
-            {
-                f"stage_{stage.value}": nn.ModuleDict(
-                    {task_name: nn.ModuleDict(task_metrics) for task_name, task_metrics in stage_metrics.items()},
-                )
-                for stage, stage_metrics in metrics.items()
-            },
+        self.objectives = as_module_dict(objectives, label="task")
+
+        declared = dict(metrics or {})
+        unknown_tasks = sorted(set(declared) - set(objectives))
+        if unknown_tasks:
+            raise ConfigError(
+                f"Metrics declared for unknown task(s) {unknown_tasks}; objectives: {sorted(objectives)}.",
+            )
+        base_collections = {task: _to_metric_collection(task_metrics) for task, task_metrics in declared.items()}
+        self.metrics: dict[Stage, dict[str, MetricCollection]] = {
+            stage: {task: collection.clone() for task, collection in base_collections.items()} for stage in Stage
+        }
+        self._metric_modules = nn.ModuleList(
+            collection for stage_map in self.metrics.values() for collection in stage_map.values()
         )
+
         self.optimizer_factory = optimizer_factory
         self.scheduler_factory = scheduler_factory
-        self.scheduler_interval = scheduler_interval
-        self.scheduler_monitor = scheduler_monitor
-
-    @property
-    def metrics(self) -> dict[Stage, dict[str, dict[str, Metric]]]:
-        """Expose metric groups by domain stage without shadowing Module.train."""
-        modules = {
-            stage: self._metric_modules[f"stage_{stage.value}"]
-            for stage in Stage
-            if f"stage_{stage.value}" in self._metric_modules
-        }
-        return cast(dict[Stage, dict[str, dict[str, Metric]]], modules)
 
     def _shared_step(self, batch: Batch, stage: Stage) -> Tensor:
-        outputs = self.model(batch.inputs)
+        model_output = cast(ModelOutput, self.model(batch.inputs))
+        log_kwargs: dict[str, Any] = {"on_step": False, "on_epoch": True}
+        if batch.batch_size is not None:
+            log_kwargs["batch_size"] = len(batch)
+
         total: Tensor | None = None
         for name, module in self.objectives.items():
             objective = cast(Objective, module)
-            result = objective.compute(outputs, batch, stage)
-            weighted_loss = result.loss * objective.weight
-            total = weighted_loss if total is None else total + weighted_loss
-            self.log(f"{stage}/{name}/loss", result.loss, on_step=False, on_epoch=True)
-            if stage in self.metrics and name in self.metrics[stage]:
-                for metric in self.metrics[stage][name].values():
-                    metric.update(outputs[name], batch.targets[name])
+            result = objective.compute(model_output.outputs, batch, stage, features=model_output.features)
+            weighted = result.loss * objective.weight
+            total = weighted if total is None else total + weighted
+
+            self.log(f"{stage}/{name}/loss", result.loss, **log_kwargs)
+            for metric_name, metric_value in result.metrics.items():
+                self.log(f"{stage}/{name}/{metric_name}", metric_value, **log_kwargs)
+            collection = self.metrics[stage].get(name)
+            if collection:
+                pair = objective.metric_inputs(model_output, batch)
+                if pair is not None:
+                    collection.update(*pair)
 
         if total is None:
-            raise ValueError("TrainingModule requires at least one objective.")
-        self.log(f"{stage}/loss", total, prog_bar=stage is not Stage.TRAIN, on_step=False, on_epoch=True)
+            raise ConfigError("TrainingModule requires at least one objective.")
+        self.log(f"{stage}/loss", total, prog_bar=stage is not Stage.TRAIN, **log_kwargs)
         return total
 
     def training_step(self, batch: Batch, batch_idx: int) -> Tensor:
@@ -81,12 +95,12 @@ class TrainingModule(lightning.LightningModule):
         self._shared_step(batch, Stage.TEST)
 
     def _log_epoch_metrics(self, stage: Stage) -> None:
-        if stage not in self.metrics:
-            return
-        for task_name, task_metrics in self.metrics[stage].items():
-            for metric_name, metric in task_metrics.items():
-                self.log(f"{stage}/{task_name}/{metric_name}", metric.compute(), prog_bar=False)
-                metric.reset()
+        for task_name, collection in self.metrics[stage].items():
+            if not collection:
+                continue
+            for metric_name, value in collection.compute().items():
+                self.log(f"{stage}/{task_name}/{metric_name}", value, prog_bar=False)
+            collection.reset()
 
     def on_train_epoch_end(self) -> None:
         self._log_epoch_metrics(Stage.TRAIN)
@@ -100,12 +114,5 @@ class TrainingModule(lightning.LightningModule):
     def configure_optimizers(self) -> Any:
         optimizer = self.optimizer_factory(self.parameters())
         if self.scheduler_factory is None:
-            return {"optimizer": optimizer}
-
-        scheduler_config: dict[str, Any] = {
-            "scheduler": self.scheduler_factory(optimizer),
-            "interval": self.scheduler_interval,
-        }
-        if self.scheduler_monitor is not None:
-            scheduler_config["monitor"] = self.scheduler_monitor
-        return {"optimizer": optimizer, "lr_scheduler": scheduler_config}
+            return optimizer
+        return {"optimizer": optimizer, "lr_scheduler": self.scheduler_factory(optimizer)}

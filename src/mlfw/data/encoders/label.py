@@ -9,7 +9,13 @@ import pandas as pd
 import torch
 
 from mlfw.core import ConfigError, DataError, TargetInfo
-from mlfw.data.encoders.base import TargetEncoder, is_missing, require_columns, target_registry
+from mlfw.data.encoders.base import (
+    TargetEncoder,
+    is_missing,
+    normalize_explicit_classes,
+    require_columns,
+    target_registry,
+)
 
 
 @target_registry.register("label")
@@ -33,12 +39,7 @@ class LabelEncoder(TargetEncoder):
         self.column = column
         self.ignore_index = ignore_index
         self.open_set = open_set
-        self._explicit_classes = tuple(str(c) for c in classes) if classes is not None else None
-        if self._explicit_classes is not None:
-            if not self._explicit_classes:
-                raise ConfigError(f"LabelEncoder '{name}': explicit classes list cannot be empty.")
-            if len(set(self._explicit_classes)) != len(self._explicit_classes):
-                raise ConfigError(f"LabelEncoder '{name}': explicit classes contain duplicates.")
+        self._explicit_classes = normalize_explicit_classes(classes, context=f"LabelEncoder '{name}'")
         self._classes: tuple[str, ...] = ()
         self._class_to_idx: dict[str, int] = {}
         self._eval_to_idx: dict[str, int] = {}

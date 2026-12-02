@@ -1,0 +1,88 @@
+"""Unit tests for isolated ComponentCatalog bootstrap and fallback filters."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from mlfw.config import inspect_callable
+from mlfw.core import Category, ComponentCatalog, RegistryError
+from mlfw.pipeline.bootstrap import load_builtin_packages
+
+
+def test_load_builtin_packages_populates_fresh_isolated_catalog() -> None:
+    catalog = ComponentCatalog()
+
+    load_builtin_packages(catalog)
+
+    expected_categories = {
+        Category.SOURCES,
+        Category.SPLITS,
+        Category.INPUTS,
+        Category.TARGETS,
+        Category.SAMPLERS,
+        Category.TRANSFORMS,
+        Category.BACKBONES,
+        Category.HEADS,
+        Category.TASKS,
+        Category.LOSSES,
+        Category.METRICS,
+        Category.OPTIMIZERS,
+        Category.SCHEDULERS,
+        Category.CALLBACKS,
+    }
+    assert expected_categories <= set(catalog.categories())
+    assert torch.Tensor in catalog.type_coercers()
+
+    assert catalog.registry(Category.SOURCES).get("table") is not None
+    assert catalog.registry(Category.TARGETS).get("label") is not None
+    assert catalog.registry(Category.BACKBONES).get("timm") is not None
+    assert catalog.registry(Category.HEADS).get("linear") is not None
+    assert catalog.registry(Category.TASKS).get("classification") is not None
+    assert catalog.registry(Category.LOSSES).get("focal") is not None
+    assert catalog.registry(Category.METRICS).get("MulticlassAccuracy") is not None
+    assert catalog.registry(Category.OPTIMIZERS).get("AdamW") is not None
+    assert catalog.registry(Category.SCHEDULERS).get("CosineAnnealingLR") is not None
+    assert catalog.registry(Category.CALLBACKS).get("ModelCheckpoint") is not None
+    assert catalog.registry(Category.TRANSFORMS).get("OneOf") is not None
+
+
+def test_load_builtin_packages_is_idempotent_on_isolated_catalog() -> None:
+    catalog = ComponentCatalog()
+    load_builtin_packages(catalog)
+    load_builtin_packages(catalog)
+    assert catalog.registry(Category.TASKS).names() == ["classification"]
+
+    catalog.clear()
+    assert catalog.categories() == []
+
+    load_builtin_packages(catalog)
+    assert catalog.registry(Category.TASKS).names() == ["classification"]
+
+
+@pytest.mark.parametrize(
+    ("category", "invalid_name"),
+    [
+        (Category.TRANSFORMS, "save"),
+        (Category.LOSSES, "Linear"),
+        (Category.METRICS, "functional"),
+        (Category.OPTIMIZERS, "Optimizer"),
+        (Category.SCHEDULERS, "LRScheduler"),
+        (Category.CALLBACKS, "Callback"),
+    ],
+)
+def test_fallback_filters_reject_non_component_symbols(category: Category, invalid_name: str) -> None:
+    catalog = ComponentCatalog()
+    load_builtin_packages(catalog)
+
+    with pytest.raises(RegistryError):
+        catalog.registry(category).get(invalid_name)
+
+
+def test_timm_backbone_introspection_does_not_leak_partial_docstring() -> None:
+    catalog = ComponentCatalog()
+    load_builtin_packages(catalog)
+
+    summary = inspect_callable(catalog.registry(Category.BACKBONES).get("timm"))
+    assert summary.description
+    assert not summary.description.startswith("partial(")

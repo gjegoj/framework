@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
+from mlfw.core import ConfigError
 from mlfw.losses.registry import loss_registry
 
 
@@ -31,7 +32,7 @@ class FocalLoss(nn.Module):
     ) -> None:
         super().__init__()
         if gamma < 0.0:
-            raise ValueError(f"gamma must be >= 0.0, got {gamma}.")
+            raise ConfigError(f"FocalLoss: gamma must be >= 0.0, got {gamma}.")
         self.gamma = gamma
         self.ignore_index = ignore_index
         self.register_buffer(

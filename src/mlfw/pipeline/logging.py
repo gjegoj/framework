@@ -8,6 +8,8 @@ from pathlib import Path
 
 from rich.logging import RichHandler
 
+from mlfw.core import ConfigError
+
 _DEFAULT_NOISY_LOGGERS: tuple[str, ...] = ("PIL", "urllib3", "matplotlib")
 _OWNED_HANDLERS: list[logging.Handler] = []
 
@@ -31,7 +33,7 @@ def configure_logging(
     """Configure root logging with Rich console output and optional plain-text run.log."""
     resolved_level = logging.getLevelNamesMapping().get(level.upper())
     if resolved_level is None:
-        raise ValueError(f"Unsupported logging level: '{level}'")
+        raise ConfigError(f"Unsupported logging level: '{level}'")
 
     reset_logging()
     root = logging.getLogger()

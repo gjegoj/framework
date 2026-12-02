@@ -40,7 +40,7 @@ def isolated_cli() -> typer.Typer:
         catalog.registry(category).register(name)(_FlexibleComponent)
     catalog.registry("targets").register("label")(_FlexibleComponent)
     catalog.registry("transforms", fallback_modules=("albumentations",))
-    reg = catalog.registry("optimizers", fallback_modules=("torch.optim",))
+    reg = catalog.registry("optimizers", fallback_modules=("torch.optim",), injected_params=("params",))
     reg.register("adamw")(_SampleAdamW)
     return create_app(catalog)
 
@@ -149,7 +149,9 @@ def test_cli_schema_writes_json_file(isolated_cli: typer.Typer, tmp_path: Path) 
     out_file = tmp_path / "schema.json"
     res = runner.invoke(isolated_cli, ["schema", "--output", str(out_file)])
     assert res.exit_code == 0
-    assert "optimizers" in json.loads(out_file.read_text(encoding="utf-8"))["x-components"]
+    written = json.loads(out_file.read_text(encoding="utf-8"))
+    assert "tasks" in written["properties"]
+    assert "training" in written["properties"]
 
 
 def test_cli_unimplemented_export_exits_with_code_2(isolated_cli: typer.Typer, tmp_path: Path) -> None:

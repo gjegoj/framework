@@ -8,9 +8,9 @@ from typing import Any
 import pandas as pd
 from sklearn.model_selection import GroupShuffleSplit, train_test_split
 
-from mlfw.core import CATALOG, ConfigError, DataError, Registry, SplitStrategy, Stage
+from mlfw.core import CATALOG, Category, ConfigError, DataError, Registry, SplitStrategy, Stage
 
-split_registry: Registry[SplitStrategy] = CATALOG.registry("splits")
+split_registry: Registry[SplitStrategy] = CATALOG.registry(Category.SPLITS)
 
 
 def _validate_ratios(val_size: float, test_size: float) -> None:

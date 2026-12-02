@@ -1,11 +1,25 @@
-"""Single-input backbone and named prediction heads."""
+"""Single-input backbone, named prediction heads, and safe ModuleDict construction."""
+
+from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
 
 from torch import Tensor, nn
 
-from mlfw.core import BackboneOutput, ConfigError
+from mlfw.core import BackboneOutput, ConfigError, ModelOutput
+
+_RESERVED_MODULE_ATTRS: frozenset[str] = frozenset(dir(nn.Module)) | frozenset(vars(nn.Module()))
+
+
+def as_module_dict(modules: Mapping[str, nn.Module], *, label: str) -> nn.ModuleDict:
+    """Wrap named submodules in `nn.ModuleDict`, refusing names reserved by `nn.Module`."""
+    reserved = sorted(name for name in modules if name in _RESERVED_MODULE_ATTRS)
+    if reserved:
+        raise ConfigError(
+            f"Reserved PyTorch nn.Module attribute name(s) {reserved} cannot be used as {label} name(s); rename them.",
+        )
+    return nn.ModuleDict(modules)
 
 
 class CompositeModel(nn.Module):
@@ -14,7 +28,7 @@ class CompositeModel(nn.Module):
     def __init__(self, backbone: nn.Module, heads: Mapping[str, nn.Module], input_name: str = "image") -> None:
         super().__init__()
         self.backbone = backbone
-        self.heads = nn.ModuleDict(heads)
+        self.heads = as_module_dict(heads, label="task")
         self.input_name = input_name
 
     def extract_features(self, inputs: dict[str, Any]) -> BackboneOutput:
@@ -32,9 +46,11 @@ class CompositeModel(nn.Module):
             raise ConfigError("CompositeModel backbone must return a pooled Tensor with shape [batch, features].")
         return BackboneOutput(embedding=features)
 
-    def forward(self, inputs: dict[str, Any]) -> dict[str, Tensor]:
-        """Compute logits for every configured task."""
-        features = self.extract_features(inputs).embedding
+    def forward(self, inputs: dict[str, Any]) -> ModelOutput:
+        """Compute task outputs alongside backbone features in a single pass."""
+        backbone_output = self.extract_features(inputs)
+        features = backbone_output.embedding
         if features is None:
-            raise RuntimeError("CompositeModel feature extraction returned no embedding.")
-        return {name: head(features) for name, head in self.heads.items()}
+            raise ConfigError("CompositeModel feature extraction returned no embedding.")
+        outputs = {name: head(features) for name, head in self.heads.items()}
+        return ModelOutput(outputs=outputs, features=backbone_output)

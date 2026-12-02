@@ -1,21 +1,28 @@
 """Unit tests for core domain entities, taxonomy enums, ABCs, and Protocol ports."""
 
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
 
 from mlfw.core import (
     Batch,
+    Category,
+    ConfigError,
+    DataError,
     DatasetInfo,
     ExperimentTracker,
     Geometry,
     InputInfo,
     Modality,
-    PreprocessInfo,
     RunResult,
+    Sample,
     SampleTransform,
+    SpatialMaskTarget,
+    SplitAwareTarget,
     SplitStrategy,
     Stage,
+    TargetEncoder,
     TargetInfo,
     TaskContext,
 )
@@ -28,6 +35,25 @@ def test_taxonomy_enums_work_as_strings_and_closed_sets() -> None:
     assert set(Modality) == {Modality.IMAGE, Modality.TEXT}
     assert Geometry.MASK == "mask"
     assert set(Geometry) == {Geometry.NONE, Geometry.IMAGE, Geometry.MASK}
+    assert Category.TASKS == "tasks"
+    assert {
+        Category.SOURCES,
+        Category.SPLITS,
+        Category.INPUTS,
+        Category.TARGETS,
+        Category.SAMPLERS,
+        Category.TRANSFORMS,
+        Category.BACKBONES,
+        Category.HEADS,
+        Category.TASKS,
+        Category.LOSSES,
+        Category.METRICS,
+        Category.OPTIMIZERS,
+        Category.SCHEDULERS,
+        Category.CALLBACKS,
+        Category.TRACKING,
+        Category.EXPORT,
+    } == set(Category)
 
 
 def test_target_info_derives_num_classes_and_validates_invariants() -> None:
@@ -36,10 +62,10 @@ def test_target_info_derives_num_classes_and_validates_invariants() -> None:
     assert info.geometry is Geometry.NONE
     assert info.open_set is False
 
-    with pytest.raises(ValueError, match="does not match"):
+    with pytest.raises(ConfigError, match="does not match"):
         TargetInfo(name="species", num_classes=2, class_names=("cat", "dog", "fox"))
 
-    with pytest.raises(ValueError, match="open_set=True"):
+    with pytest.raises(ConfigError, match="open_set=True"):
         TargetInfo(name="identity", open_set=True)
 
 
@@ -50,17 +76,15 @@ def test_dataset_task_and_run_entities_defaults() -> None:
             "species": TargetInfo(
                 name="species",
                 num_classes=3,
-                metadata={"source_column": "label"},
             ),
         },
-        preprocess={"image": PreprocessInfo(image_size=(224, 224), mean=(0.5,), std=(0.5,))},
         split_sizes={Stage.TRAIN: 80, Stage.VAL: 20},
     )
     ctx = TaskContext(task_name="species", target_info=info.targets["species"], in_features=512)
     batch = Batch(inputs={"image": "placeholder"})
     result = RunResult(run_dir=Path("outputs/exp"))
 
-    assert info.targets["species"].metadata == {"source_column": "label"}
+    assert info.targets["species"].num_classes == 3
     assert ctx.feature_channels is None
     assert batch.targets == {}
     assert result.best_checkpoint is None
@@ -79,16 +103,63 @@ def test_split_strategy_abc_accepts_concrete_subclass() -> None:
 
 def test_sample_transform_protocol_accepts_structural_implementation() -> None:
     class CustomTransform:
-        def __call__(self, sample: dict[str, object]) -> dict[str, object]:
+        def __call__(self, sample: Sample) -> Sample:
             return sample
 
     assert isinstance(CustomTransform(), SampleTransform)
 
 
-@pytest.mark.parametrize("abstract_cls", [SplitStrategy, ExperimentTracker])
+@pytest.mark.parametrize("abstract_cls", [SplitStrategy, ExperimentTracker, TargetEncoder])
 def test_incomplete_abc_extension_point_refuses_instantiation(abstract_cls: type[object]) -> None:
     class Incomplete(abstract_cls):  # type: ignore[valid-type, misc]
         pass
 
     with pytest.raises(TypeError, match="abstract method"):
         Incomplete()
+
+
+def test_batch_is_frozen_and_tracks_batch_size() -> None:
+    explicit = Batch(inputs={"text": ["a", "b", "c"]}, batch_size=3)
+    assert len(explicit) == 3
+
+    inferred = Batch(inputs={"text": ["a", "b"]})
+    assert len(inferred) == 2
+
+    unknown = Batch(inputs={"scalar": 1})
+    with pytest.raises(DataError, match="batch_size"):
+        len(unknown)
+
+    with pytest.raises(ConfigError, match="positive integer"):
+        Batch(inputs={}, batch_size=0)
+
+    with pytest.raises(FrozenInstanceError):
+        explicit.inputs = {}  # type: ignore[misc]
+
+    class _Movable:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def to(self, device: str) -> "_Movable":
+            return _Movable(f"{self.tag}@{device}")
+
+    moved = Batch(inputs={"x": _Movable("a"), "text": ["hi"]}, meta={"id": [1]}, batch_size=1).to("cpu")
+    assert moved.inputs["x"].tag == "a@cpu"
+    assert moved.inputs["text"] == ["hi"]
+    assert len(moved) == 1
+
+
+def test_target_encoder_isp_keeps_optional_protocols_separate() -> None:
+    assert not hasattr(TargetEncoder, "image_input")
+    assert not hasattr(TargetEncoder, "prepare_split")
+
+    class _MaskLike:
+        @property
+        def image_input(self) -> str | None:
+            return "photo"
+
+    class _SplitAwareLike:
+        def prepare_split(self, frame: object) -> None:
+            del frame
+
+    assert isinstance(_MaskLike(), SpatialMaskTarget)
+    assert isinstance(_SplitAwareLike(), SplitAwareTarget)

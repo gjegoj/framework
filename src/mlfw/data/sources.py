@@ -8,53 +8,29 @@ from typing import Any
 
 import pandas as pd
 
-from mlfw.core import CATALOG, ConfigError, DataError, DataSource, Registry
+from mlfw.core import CATALOG, Category, ConfigError, DataError, DataSource, Registry
 
-source_registry: Registry[DataSource] = CATALOG.registry("sources")
+source_registry: Registry[DataSource] = CATALOG.registry(Category.SOURCES)
 
 CAP_SEED = 42
 type PathLike = str | Path
+type _TableReader = Callable[[Path, dict[str, Any]], pd.DataFrame]
 
 
-def _read_csv(file_path: Path, *, sep: str | None, kwargs: dict[str, Any]) -> pd.DataFrame:
-    if sep is not None:
-        kwargs.setdefault("sep", sep)
-    return pd.read_csv(file_path, **kwargs)
-
-
-def _read_tsv(file_path: Path, *, sep: str | None, kwargs: dict[str, Any]) -> pd.DataFrame:
-    kwargs.setdefault("sep", sep if sep is not None else "\t")
-    return pd.read_csv(file_path, **kwargs)
-
-
-def _read_parquet(file_path: Path, *, sep: str | None, kwargs: dict[str, Any]) -> pd.DataFrame:
-    del sep
+def _read_parquet(file_path: Path, kwargs: dict[str, Any]) -> pd.DataFrame:
     try:
         return pd.read_parquet(file_path, **kwargs)
     except ImportError as exc:
         raise ConfigError(f"Reading parquet file '{file_path}' requires 'pyarrow' or 'fastparquet'.") from exc
 
 
-def _read_json(file_path: Path, *, sep: str | None, kwargs: dict[str, Any]) -> pd.DataFrame:
-    del sep
-    return pd.read_json(file_path, **kwargs)
-
-
-def _read_jsonl(file_path: Path, *, sep: str | None, kwargs: dict[str, Any]) -> pd.DataFrame:
-    del sep
-    kwargs.setdefault("lines", True)
-    return pd.read_json(file_path, **kwargs)
-
-
-type _TableReader = Callable[..., pd.DataFrame]
-
 _FORMAT_READERS: dict[str, _TableReader] = {
-    ".csv": _read_csv,
-    ".tsv": _read_tsv,
+    ".csv": lambda path, kw: pd.read_csv(path, **kw),
+    ".tsv": lambda path, kw: pd.read_csv(path, **{**{"sep": "\t"}, **kw}),
     ".parquet": _read_parquet,
-    ".json": _read_json,
-    ".jsonl": _read_jsonl,
-    ".ndjson": _read_jsonl,
+    ".json": lambda path, kw: pd.read_json(path, **kw),
+    ".jsonl": lambda path, kw: pd.read_json(path, **{**{"lines": True}, **kw}),
+    ".ndjson": lambda path, kw: pd.read_json(path, **{**{"lines": True}, **kw}),
 }
 
 
@@ -127,4 +103,7 @@ class TableSource(DataSource):
             raise ConfigError(
                 f"Unsupported table file extension '{suffix}' for '{file_path}'; supported: {known}.",
             )
-        return reader(file_path, sep=self._sep, kwargs=dict(self._read_kwargs))
+        kwargs = dict(self._read_kwargs)
+        if self._sep is not None and suffix in {".csv", ".tsv"}:
+            kwargs.setdefault("sep", self._sep)
+        return reader(file_path, kwargs)

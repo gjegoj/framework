@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from mlfw.core.entities import BackboneOutput, InputInfo
+from mlfw.core.entities import BackboneOutput, InputInfo, ModelOutput, Sample, TargetInfo
 from mlfw.core.taxonomy import Geometry
 
 if TYPE_CHECKING:
@@ -43,6 +43,42 @@ class InputEncoder(ABC):
         return value
 
 
+class TargetEncoder(ABC):
+    """Encodes one task target across fit (train-only) -> load (pre-transform) -> encode (tensor)."""
+
+    @property
+    def geometry(self) -> Geometry:
+        """How raw values participate in spatial transforms before encoding."""
+        return Geometry.NONE
+
+    @abstractmethod
+    def fit(self, train_frame: Any) -> TargetInfo:
+        """Infer metadata and encoding tables strictly from `train_frame`."""
+
+    @abstractmethod
+    def load(self, row: Mapping[str, Any]) -> Any:
+        """Extract or decode the raw target value from `row` before sample transforms run."""
+
+    @abstractmethod
+    def encode(self, value: Any) -> Tensor:
+        """Finalize the post-transform target value into a training tensor."""
+
+
+@runtime_checkable
+class SpatialMaskTarget(Protocol):
+    """Target encoder that can explicitly bind to one named image input stream."""
+
+    @property
+    def image_input(self) -> str | None: ...
+
+
+@runtime_checkable
+class SplitAwareTarget(Protocol):
+    """Target encoder that needs a pre-worker pass over non-train splits after fitting."""
+
+    def prepare_split(self, frame: Any) -> None: ...
+
+
 class SplitStrategy(ABC):
     """Splits row indices into named subsets such as train, val, and test."""
 
@@ -53,16 +89,16 @@ class SplitStrategy(ABC):
 
 @runtime_checkable
 class SampleTransform(Protocol):
-    """Transforms a single sample."""
+    """Transforms a single decoded `Sample`."""
 
-    def __call__(self, sample: dict[str, Any]) -> dict[str, Any]: ...
+    def __call__(self, sample: Sample) -> Sample: ...
 
 
 @runtime_checkable
 class Model(Protocol):
     """Contract for trainable composite models."""
 
-    def forward(self, inputs: dict[str, Any]) -> dict[str, Tensor]: ...
+    def forward(self, inputs: dict[str, Any]) -> ModelOutput: ...
 
     def extract_features(self, inputs: dict[str, Any]) -> BackboneOutput: ...
 

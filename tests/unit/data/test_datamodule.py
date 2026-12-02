@@ -9,11 +9,10 @@ import pandas as pd
 import pytest
 from PIL import Image
 
-from mlfw.core import CATALOG, Batch, ConfigError, DataError, Geometry, Modality, Stage
+from mlfw.core import CATALOG, Batch, ConfigError, DataError, Geometry, Modality, Sample, Stage
 from mlfw.data import (
     ImageEncoder,
     LabelEncoder,
-    LoaderOptions,
     MaskEncoder,
     RandomSplit,
     TableDataModule,
@@ -68,7 +67,7 @@ def test_datamodule_prepare_discovers_metadata_and_serves_batches(
         },
         split=RandomSplit(val_size=0.2, test_size=0.2, seed=42),
         transforms={"image": {Stage.TRAIN: val_transform, Stage.VAL: val_transform}},
-        loader=LoaderOptions(batch_size=2),
+        batch_size=2,
         meta_columns=("id",),
     )
 
@@ -77,7 +76,6 @@ def test_datamodule_prepare_discovers_metadata_and_serves_batches(
     assert info.targets["species"].class_names == ("cat", "dog")
     assert info.targets["species"].num_classes == 2
     assert info.targets["seg"].geometry is Geometry.MASK
-    assert info.preprocess["image"].image_size == (4, 4)
     assert info.split_sizes == {Stage.TRAIN: 3, Stage.VAL: 1, Stage.TEST: 2}
 
     train_batch = next(iter(dm.train_dataloader()))
@@ -188,7 +186,7 @@ def test_datamodule_builds_weighted_sampler_for_imbalanced_classes(
         TableSource({Stage.TRAIN: csv_path}),
         inputs={"image": ImageEncoder("img", root_dir=root)},
         targets={"y": LabelEncoder("y", "label")},
-        loader=LoaderOptions(batch_size=4),
+        batch_size=4,
         sampler=WeightedClassSampler(target="y", num_samples=4),
     )
     batch = next(iter(dm.train_dataloader()))
@@ -212,18 +210,18 @@ def test_datamodule_aligns_canonical_transforms_for_custom_image_and_mask_names(
         inputs={"photo": ImageEncoder("photo_col", root_dir=tmp_path)},
         targets={"vessel": MaskEncoder("vessel", "seg_col", root_dir=tmp_path)},
         transforms={"photo": {Stage.TRAIN: flip_only}},
-        loader=LoaderOptions(batch_size=1),
+        batch_size=1,
     )
     batch = next(iter(dm.train_dataloader()))
     assert batch.inputs["photo"][0, :, -1, 0].tolist() == [255, 255]
     assert batch.targets["vessel"][0, :, -1].tolist() == [1, 1]
 
 
-def _identity_transform(sample: dict[str, object]) -> dict[str, object]:
+def _identity_transform(sample: Sample) -> Sample:
     return sample
 
 
-def test_datamodule_accepts_plain_callable_without_preprocess_metadata(
+def test_datamodule_accepts_plain_callable_transform(
     make_image_dataset: Callable[[list[str]], tuple[Path, Path]],
 ) -> None:
     csv_path, root = make_image_dataset(["a", "a", "b", "b"])
@@ -235,7 +233,7 @@ def test_datamodule_accepts_plain_callable_without_preprocess_metadata(
         transforms={"image": {Stage.TRAIN: _identity_transform}},
     )
 
-    assert dm.prepare().preprocess == {}
+    dm.prepare()
     assert next(iter(dm.train_dataloader())).targets["y"].shape == (2,)
 
 

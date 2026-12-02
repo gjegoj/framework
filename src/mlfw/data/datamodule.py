@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 import lightning
 import pandas as pd
+import torch
 from torch.utils.data import DataLoader, Sampler
 
 from mlfw.core import (
@@ -17,31 +17,19 @@ from mlfw.core import (
     DataSource,
     Geometry,
     InputEncoder,
-    PreprocessInfo,
+    Sample,
     SampleTransform,
+    SpatialMaskTarget,
+    SplitAwareTarget,
     SplitStrategy,
     Stage,
+    TargetEncoder,
 )
 from mlfw.data.dataset import TableDataset, collate_batch
-from mlfw.data.encoders import TargetEncoder
 from mlfw.data.samplers import TrainSampler
 from mlfw.data.sources import cap_frame
 
-
-@dataclass(frozen=True, slots=True)
-class LoaderOptions:
-    """PyTorch DataLoader runtime configuration."""
-
-    batch_size: int = 32
-    num_workers: int = 0
-    pin_memory: bool = False
-    persistent_workers: bool = False
-
-    def __post_init__(self) -> None:
-        if self.batch_size < 1:
-            raise ConfigError(f"LoaderOptions: batch_size must be >= 1, got {self.batch_size}.")
-        if self.num_workers < 0:
-            raise ConfigError(f"LoaderOptions: num_workers must be >= 0, got {self.num_workers}.")
+_RESERVED_LOADER_KEYS: frozenset[str] = frozenset({"dataset", "batch_size", "shuffle", "sampler", "collate_fn"})
 
 
 def _group_masks_by_image_input(
@@ -54,7 +42,7 @@ def _group_masks_by_image_input(
     for target_name, encoder in targets.items():
         if encoder.geometry is not Geometry.MASK:
             continue
-        target_image = encoder.image_input
+        target_image = encoder.image_input if isinstance(encoder, SpatialMaskTarget) else None
         if target_image is None:
             if len(image_inputs) != 1:
                 raise ConfigError(
@@ -82,8 +70,9 @@ class TableDataModule(lightning.LightningDataModule):
         inputs: Mapping[str, InputEncoder],
         targets: Mapping[str, TargetEncoder],
         split: SplitStrategy | None = None,
-        transforms: Mapping[str, Mapping[str, SampleTransform]] | None = None,
-        loader: LoaderOptions = LoaderOptions(),
+        transforms: Mapping[str, Mapping[str, SampleTransform | Sequence[SampleTransform]]] | None = None,
+        batch_size: int = 32,
+        loader_kwargs: Mapping[str, Any] | None = None,
         sampler: TrainSampler | None = None,
         max_samples: int | None = None,
         meta_columns: Sequence[str] = (),
@@ -91,8 +80,17 @@ class TableDataModule(lightning.LightningDataModule):
         super().__init__()
         if not inputs:
             raise ConfigError("TableDataModule requires at least one declared input encoder.")
+        if batch_size < 1:
+            raise ConfigError(f"TableDataModule: batch_size must be >= 1, got {batch_size}.")
         if max_samples is not None and max_samples < 1:
             raise ConfigError(f"TableDataModule: max_samples must be >= 1, got {max_samples}.")
+        extra_loader = dict(loader_kwargs or {})
+        forbidden_loader = sorted(_RESERVED_LOADER_KEYS & set(extra_loader))
+        if forbidden_loader:
+            raise ConfigError(f"TableDataModule: loader_kwargs cannot override {forbidden_loader}.")
+        num_workers = extra_loader.get("num_workers", 0)
+        if not isinstance(num_workers, int) or isinstance(num_workers, bool) or num_workers < 0:
+            raise ConfigError(f"TableDataModule: num_workers must be >= 0, got {num_workers!r}.")
         unknown_inputs = sorted(set(transforms or {}) - set(inputs))
         if unknown_inputs:
             raise ConfigError(f"Unknown transform inputs {unknown_inputs}; declared inputs: {sorted(inputs)}.")
@@ -108,7 +106,9 @@ class TableDataModule(lightning.LightningDataModule):
         self._targets = dict(targets)
         self._split = split
         self._transforms = {inp: dict(split_map) for inp, split_map in (transforms or {}).items()}
-        self._loader = loader
+        self._batch_size = batch_size
+        self._drop_last = bool(extra_loader.pop("drop_last", False))
+        self._loader_kwargs = extra_loader
         self._sampler = sampler
         self._max_samples = max_samples
         self._meta_columns = tuple(meta_columns)
@@ -145,10 +145,10 @@ class TableDataModule(lightning.LightningDataModule):
         for split_name, frame in split_frames.items():
             if split_name != Stage.TRAIN:
                 for encoder in self._targets.values():
-                    encoder.prepare_split(frame)
+                    if isinstance(encoder, SplitAwareTarget):
+                        encoder.prepare_split(frame)
 
         image_mask_targets = _group_masks_by_image_input(self._inputs, self._targets)
-        preprocess_infos = self._extract_preprocess_infos()
 
         if self._sampler is not None:
             self._train_sampler = self._sampler.build(train_frame, self._targets)
@@ -158,8 +158,7 @@ class TableDataModule(lightning.LightningDataModule):
                 frame,
                 inputs=self._inputs,
                 targets=self._targets,
-                transforms=self._transforms_for_split(split_name),
-                image_mask_targets=image_mask_targets,
+                transforms=self._transforms_for_split(split_name, image_mask_targets),
                 meta_columns=self._meta_columns,
             )
             for split_name, frame in split_frames.items()
@@ -169,7 +168,6 @@ class TableDataModule(lightning.LightningDataModule):
         self._dataset_info = DatasetInfo(
             inputs=input_infos,
             targets=target_infos,
-            preprocess=preprocess_infos,
             split_sizes={name: len(frame) for name, frame in split_frames.items()},
         )
         return self._dataset_info
@@ -178,21 +176,22 @@ class TableDataModule(lightning.LightningDataModule):
         """Ensure dataset preparation has completed when invoked by Lightning Trainer."""
         self.prepare()
 
-    def train_dataloader(self) -> DataLoader[dict[str, Any]]:
-        """Build the training DataLoader, applying custom sampler when configured."""
+    def train_dataloader(self) -> DataLoader[Sample]:
+        """Build the training DataLoader, applying custom sampler and `drop_last` when configured."""
         return self._make_loader(
             self._require_dataset(Stage.TRAIN),
             shuffle=self._train_sampler is None,
             sampler=self._train_sampler,
+            drop_last=self._drop_last,
         )
 
-    def val_dataloader(self) -> DataLoader[dict[str, Any]]:
+    def val_dataloader(self) -> DataLoader[Sample]:
         """Build the validation DataLoader."""
-        return self._make_loader(self._require_dataset(Stage.VAL), shuffle=False)
+        return self._make_loader(self._require_dataset(Stage.VAL), shuffle=False, drop_last=False)
 
-    def test_dataloader(self) -> DataLoader[dict[str, Any]]:
+    def test_dataloader(self) -> DataLoader[Sample]:
         """Build the test DataLoader."""
-        return self._make_loader(self._require_dataset(Stage.TEST), shuffle=False)
+        return self._make_loader(self._require_dataset(Stage.TEST), shuffle=False, drop_last=False)
 
     def _load_split_frames(self) -> dict[str, pd.DataFrame]:
         loaded = self._source.load()
@@ -211,28 +210,23 @@ class TableDataModule(lightning.LightningDataModule):
         split_indices = self._split.split(loaded)
         return {name: loaded.iloc[indices].reset_index(drop=True) for name, indices in split_indices.items()}
 
-    def _extract_preprocess_infos(self) -> dict[str, PreprocessInfo]:
-        infos: dict[str, PreprocessInfo] = {}
+    def _transforms_for_split(
+        self,
+        split_name: str,
+        image_mask_targets: Mapping[str, tuple[str, ...]],
+    ) -> list[SampleTransform]:
+        resolved: list[SampleTransform] = []
         for input_name, split_map in self._transforms.items():
-            ref = split_map.get(Stage.VAL) or split_map.get(Stage.TRAIN)
-            if ref is None:
+            entry = split_map.get(split_name)
+            if entry is None and split_name == Stage.TEST:
+                entry = split_map.get(Stage.VAL)
+            if entry is None:
                 continue
-            preprocess_info = getattr(ref, "preprocess_info", None)
-            if preprocess_info is None:
-                continue
-            pre = preprocess_info()
-            if pre is not None:
-                infos[input_name] = pre
-        return infos
-
-    def _transforms_for_split(self, split_name: str) -> dict[str, SampleTransform]:
-        resolved: dict[str, SampleTransform] = {}
-        for input_name, split_map in self._transforms.items():
-            transform = split_map.get(split_name)
-            if transform is None and split_name == Stage.TEST:
-                transform = split_map.get(Stage.VAL)
-            if transform is not None:
-                resolved[input_name] = transform
+            items: Sequence[SampleTransform] = entry if isinstance(entry, Sequence) else (entry,)
+            mask_names = image_mask_targets.get(input_name, ())
+            for transform in items:
+                bind = getattr(transform, "bind", None)
+                resolved.append(bind(input_name, mask_names) if callable(bind) else transform)
         return resolved
 
     def _require_dataset(self, split_name: str) -> TableDataset:
@@ -249,15 +243,22 @@ class TableDataModule(lightning.LightningDataModule):
         dataset: TableDataset,
         *,
         shuffle: bool,
+        drop_last: bool,
         sampler: Sampler[int] | None = None,
-    ) -> DataLoader[dict[str, Any]]:
-        return DataLoader(
-            dataset,
-            batch_size=self._loader.batch_size,
-            shuffle=shuffle,
-            sampler=sampler,
-            num_workers=self._loader.num_workers,
-            pin_memory=self._loader.pin_memory,
-            persistent_workers=self._loader.persistent_workers and self._loader.num_workers > 0,
-            collate_fn=collate_batch,
-        )
+    ) -> DataLoader[Sample]:
+        options = dict(self._loader_kwargs)
+        num_workers = int(options.get("num_workers", 0))
+        options["pin_memory"] = bool(options.get("pin_memory", False)) and torch.cuda.is_available()
+        options["persistent_workers"] = bool(options.get("persistent_workers", False)) and num_workers > 0
+        try:
+            return DataLoader(
+                dataset,
+                batch_size=self._batch_size,
+                shuffle=shuffle,
+                sampler=sampler,
+                drop_last=drop_last,
+                collate_fn=collate_batch,
+                **options,
+            )
+        except TypeError as exc:
+            raise ConfigError(f"Invalid DataLoader option in loader_kwargs: {exc}") from exc

@@ -95,3 +95,11 @@ def test_component_catalog_manages_registries_coercers_and_clear() -> None:
     catalog.clear()
     assert catalog.categories() == []
     assert catalog.type_coercers() == {}
+
+
+def test_registry_tracks_injected_params_idempotently() -> None:
+    catalog = ComponentCatalog()
+    reg = catalog.registry("heads", injected_params=("in_features",))
+    catalog.registry("heads", injected_params=("out_features", "in_features"))
+
+    assert reg.injected_params == frozenset({"in_features", "out_features"})

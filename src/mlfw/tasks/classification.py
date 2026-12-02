@@ -1,14 +1,16 @@
 """Single-label classification objective."""
 
 from collections.abc import Mapping
+from typing import Any
 
 from torch import Tensor, nn
 
-from mlfw.core import CATALOG, BackboneOutput, Batch, ConfigError, Stage, TargetInfo
+from mlfw.core import BackboneOutput, Batch, ConfigError, Stage, TargetInfo
 from mlfw.tasks.base import Objective, ObjectiveResult
+from mlfw.tasks.registry import task_registry
 
 
-@CATALOG.registry("tasks").register("classification")
+@task_registry.register("classification")
 class ClassificationObjective(Objective):
     """Cross-entropy over the output and target named by this objective."""
 
@@ -20,6 +22,9 @@ class ClassificationObjective(Objective):
         if target.num_classes is None:
             raise ConfigError(f"Classification objective '{self.name}' requires TargetInfo.num_classes.")
         return target.num_classes
+
+    def metric_context(self, target: TargetInfo) -> dict[str, Any]:
+        return {"num_classes": target.num_classes}
 
     def compute(
         self,

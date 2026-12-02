@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -39,9 +40,17 @@ def read_parameters(target: Callable[..., Any]) -> Mapping[str, inspect.Paramete
     }
 
 
+def unwrap_callable(target: Callable[..., Any]) -> Callable[..., Any]:
+    """Unwrap nested `functools.partial` wrappers to the underlying callable."""
+    current: Any = target
+    while isinstance(current, functools.partial):
+        current = current.func
+    return current  # type: ignore[no-any-return]
+
+
 def inspect_callable(target: Callable[..., Any]) -> CallableSummary:
     """Extract first-line docstring and constructor parameter table from any callable."""
-    doc = inspect.getdoc(target) or ""
+    doc = inspect.getdoc(unwrap_callable(target)) or ""
     first_line = doc.splitlines()[0].strip() if doc else ""
     params_map = read_parameters(target) or {}
     summaries: list[ParamSummary] = []

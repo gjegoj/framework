@@ -1,7 +1,9 @@
 """Prediction head component registrations."""
 
+from __future__ import annotations
+
 from torch import nn
 
-from mlfw.core import CATALOG
+from mlfw.models.registry import head_registry
 
-CATALOG.registry("heads").register("linear")(nn.Linear)
+head_registry.register("linear")(nn.Linear)

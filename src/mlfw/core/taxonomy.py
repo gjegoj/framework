@@ -26,3 +26,24 @@ class Geometry(StrEnum):
     NONE = "none"
     IMAGE = "image"
     MASK = "mask"
+
+
+class Category(StrEnum):
+    """Canonical component registry categories shared across config, capabilities, and pipeline."""
+
+    SOURCES = "sources"
+    SPLITS = "splits"
+    INPUTS = "inputs"
+    TARGETS = "targets"
+    SAMPLERS = "samplers"
+    TRANSFORMS = "transforms"
+    BACKBONES = "backbones"
+    HEADS = "heads"
+    TASKS = "tasks"
+    LOSSES = "losses"
+    METRICS = "metrics"
+    OPTIMIZERS = "optimizers"
+    SCHEDULERS = "schedulers"
+    CALLBACKS = "callbacks"
+    TRACKING = "tracking"
+    EXPORT = "export"
