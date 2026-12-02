@@ -1,13 +1,14 @@
-"""Structural Protocol ports decoupling framework layers and external libraries."""
+"""Framework ABC extension points and structural Protocol ports."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from src.core.entities import BackboneOutput, Batch, PreprocessInfo
+from mlfw.core.entities import BackboneOutput, Batch, PreprocessInfo
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -21,11 +22,12 @@ class ObjectiveResult:
     metrics: dict[str, float] = field(default_factory=dict)
 
 
-@runtime_checkable
-class SplitStrategy(Protocol):
+class SplitStrategy(ABC):
     """Splits row indices into named subsets such as train, val, and test."""
 
-    def split(self, frame: Any) -> dict[str, list[int]]: ...
+    @abstractmethod
+    def split(self, frame: Any) -> dict[str, list[int]]:
+        """Partition `frame` rows into subset name -> index list."""
 
 
 @runtime_checkable
@@ -35,13 +37,6 @@ class SampleTransform(Protocol):
     def __call__(self, sample: dict[str, Any]) -> dict[str, Any]: ...
 
     def preprocess_info(self) -> PreprocessInfo | None: ...
-
-
-@runtime_checkable
-class BatchTransform(Protocol):
-    """Transforms a collated batch (e.g., MixUp or CutMix)."""
-
-    def __call__(self, batch: Batch) -> Batch: ...
 
 
 @runtime_checkable
@@ -68,23 +63,25 @@ class Objective(Protocol):
     ) -> ObjectiveResult: ...
 
 
-@runtime_checkable
-class ExperimentTracker(Protocol):
+class ExperimentTracker(ABC):
     """Experiment logging destination (local CSV, ClearML, etc.)."""
 
-    def log_params(self, params: Mapping[str, Any]) -> None: ...
+    @abstractmethod
+    def log_params(self, params: Mapping[str, Any]) -> None:
+        """Record experiment configuration parameters."""
 
-    def log_metrics(self, metrics: Mapping[str, float], step: int | None = None) -> None: ...
+    @abstractmethod
+    def log_metrics(self, metrics: Mapping[str, float], step: int | None = None) -> None:
+        """Record scalar metrics at the given training step."""
 
-    def log_artifact(self, path: Path, name: str | None = None) -> None: ...
+    @abstractmethod
+    def log_artifact(self, path: Path, name: str | None = None) -> None:
+        """Upload or store a file artifact."""
 
-    def log_image(self, name: str, image_bytes: bytes, step: int | None = None) -> None: ...
+    @abstractmethod
+    def log_image(self, name: str, image_bytes: bytes, step: int | None = None) -> None:
+        """Log a rendered image buffer."""
 
-    def finish(self) -> None: ...
-
-
-@runtime_checkable
-class SampleVisualizer(Protocol):
-    """Port for rendering visual inspection artifacts without framework coupling."""
-
-    def render(self, samples: Sequence[Any], predictions: Sequence[Any] | None = None) -> list[Any]: ...
+    @abstractmethod
+    def finish(self) -> None:
+        """Flush pending logs and close the tracking session."""

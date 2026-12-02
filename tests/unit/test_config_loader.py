@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from src.config import load_raw_config
-from src.core import ConfigError
+from mlfw.config import load_raw_config
+from mlfw.core import ConfigError
 
 
 def test_load_raw_config_extends_left_to_right_and_child_precedence(
@@ -96,6 +96,7 @@ export:
     loaded = load_raw_config(
         exp,
         overrides=["training.max_epochs=25", "callbacks.ema=null"],
+        prune_null_sections=("callbacks", "export"),
     )
     assert loaded["training"]["max_epochs"] == 25
     assert loaded["callbacks"] == {"checkpoint": {"monitor": "val/acc"}}

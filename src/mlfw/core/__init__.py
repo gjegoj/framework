@@ -1,6 +1,6 @@
 """Core domain entities, errors, ports, and unified registry."""
 
-from src.core.entities import (
+from mlfw.core.entities import (
     BackboneOutput,
     Batch,
     DatasetInfo,
@@ -12,24 +12,21 @@ from src.core.entities import (
     TargetKind,
     TaskContext,
 )
-from src.core.errors import ConfigError, FrameworkError, RegistryError
-from src.core.ports import (
-    BatchTransform,
+from mlfw.core.errors import ConfigError, FrameworkError, RegistryError
+from mlfw.core.ports import (
     ExperimentTracker,
     Model,
     Objective,
     ObjectiveResult,
     SampleTransform,
-    SampleVisualizer,
     SplitStrategy,
 )
-from src.core.registry import CATALOG, ComponentCatalog, Registry, RegistryEntry
+from mlfw.core.registry import CATALOG, ComponentCatalog, Registry, TypeCoercer
 
 __all__ = [
     "CATALOG",
     "BackboneOutput",
     "Batch",
-    "BatchTransform",
     "ComponentCatalog",
     "ConfigError",
     "DatasetInfo",
@@ -42,13 +39,12 @@ __all__ = [
     "ObjectiveResult",
     "PreprocessInfo",
     "Registry",
-    "RegistryEntry",
     "RegistryError",
     "RunResult",
     "SampleTransform",
-    "SampleVisualizer",
     "SplitStrategy",
     "TargetInfo",
     "TargetKind",
     "TaskContext",
+    "TypeCoercer",
 ]

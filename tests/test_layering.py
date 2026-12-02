@@ -7,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 
-SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
+SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "mlfw"
 
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "core": set(),
@@ -95,7 +95,7 @@ def test_internal_dependency_graph() -> None:
             violations.append(f"Unclassified top-level module/package '{pkg}' ({rel})")
             continue
         for mod in _extract_imports(path):
-            if not mod.startswith("src."):
+            if not mod.startswith("mlfw."):
                 continue
             target_pkg = mod.split(".")[1]
             if target_pkg != pkg and target_pkg not in allowed:
@@ -104,13 +104,37 @@ def test_internal_dependency_graph() -> None:
 
 
 def test_core_has_no_runtime_heavy_imports() -> None:
-    allowed_roots = set(sys.stdlib_module_names) | {"src", "pydantic", "__future__"}
+    allowed_roots = set(sys.stdlib_module_names) | {"mlfw", "__future__"}
     violations: list[str] = []
     for path in sorted((SRC_ROOT / "core").rglob("*.py")):
         for mod in _extract_imports(path, include_type_checking=False):
             root = mod.split(".")[0]
             if root not in allowed_roots:
                 violations.append(f"{path.relative_to(SRC_ROOT)}: unexpected core runtime import '{mod}'")
+    assert not violations, "\n".join(violations)
+
+
+def test_pydantic_is_quarantined_to_config() -> None:
+    violations: list[str] = []
+    for path in _iter_src_files():
+        pkg = _top_package(path)
+        if pkg == "config":
+            continue
+        for mod in _extract_imports(path):
+            root = mod.split(".")[0]
+            if root in {"pydantic", "pydantic_core"}:
+                violations.append(f"{path.relative_to(SRC_ROOT)}: pydantic leaked outside src/mlfw/config ('{mod}')")
+    assert not violations, "\n".join(violations)
+
+
+def test_config_is_independent_of_ml_frameworks() -> None:
+    forbidden = {"torch", "lightning", "torchmetrics", "timm", "albumentations", "pandas", "sklearn", "PIL", "numpy"}
+    violations: list[str] = []
+    for path in sorted((SRC_ROOT / "config").rglob("*.py")):
+        for mod in _extract_imports(path):
+            root = mod.split(".")[0]
+            if root in forbidden:
+                violations.append(f"{path.relative_to(SRC_ROOT)}: ML framework leaked into src/mlfw/config ('{mod}')")
     assert not violations, "\n".join(violations)
 
 
@@ -122,7 +146,7 @@ def test_visualization_is_isolated_to_stdlib_and_numpy() -> None:
     violations: list[str] = []
     for path in sorted(viz_dir.rglob("*.py")):
         for mod in _extract_imports(path):
-            if mod == "src.visualization" or mod.startswith("src.visualization."):
+            if mod == "mlfw.visualization" or mod.startswith("mlfw.visualization."):
                 continue
             root = mod.split(".")[0]
             if root not in allowed_roots:

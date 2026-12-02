@@ -2,9 +2,12 @@
 
 from pathlib import Path
 
-from src.core import (
+import pytest
+
+from mlfw.core import (
     Batch,
     DatasetInfo,
+    ExperimentTracker,
     InputInfo,
     Modality,
     PreprocessInfo,
@@ -49,10 +52,16 @@ def test_dataset_task_and_run_entities_defaults() -> None:
     assert result.exported == {}
 
 
-def test_runtime_checkable_protocols_accept_structural_implementations() -> None:
-    class CustomSplit:
+def test_runtime_checkable_protocols_and_abc_extension_points() -> None:
+    class CustomSplit(SplitStrategy):
         def split(self, frame: object) -> dict[str, list[int]]:
             return {"train": [0], "val": [1]}
+
+    class IncompleteSplit(SplitStrategy):
+        pass
+
+    class IncompleteTracker(ExperimentTracker):
+        pass
 
     class CustomTransform:
         def __call__(self, sample: dict[str, object]) -> dict[str, object]:
@@ -63,3 +72,7 @@ def test_runtime_checkable_protocols_accept_structural_implementations() -> None
 
     assert isinstance(CustomSplit(), SplitStrategy)
     assert isinstance(CustomTransform(), SampleTransform)
+    with pytest.raises(TypeError, match="abstract method"):
+        IncompleteSplit()  # type: ignore[abstract]
+    with pytest.raises(TypeError, match="abstract method"):
+        IncompleteTracker()  # type: ignore[abstract]

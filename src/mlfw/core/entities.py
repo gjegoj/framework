@@ -59,7 +59,7 @@ class PreprocessInfo:
     image_size: tuple[int, int] | None = None
     mean: tuple[float, ...] | None = None
     std: tuple[float, ...] | None = None
-    channels: int = 3
+    channels: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

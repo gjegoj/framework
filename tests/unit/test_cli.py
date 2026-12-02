@@ -1,114 +1,122 @@
-"""Unit tests for the `mlfw` Typer CLI."""
+"""Unit tests for the `mlfw` Typer CLI with explicit ComponentCatalog DI."""
 
 import json
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel, Field
+import typer
 from typer.testing import CliRunner
 
-import src.cli as cli_module
-from src.core import ComponentCatalog
+from mlfw.cli import app, create_app
+from mlfw.core import ComponentCatalog
 
 runner = CliRunner()
 
 
-class _SampleAdamWConfig(BaseModel):
-    lr: float = Field(default=3e-4, description="Learning rate")
-    weight_decay: float = Field(default=0.01, description="Weight decay coefficient")
+class _SampleAdamW:
+    """Decoupled weight decay Adam optimizer."""
+
+    def __init__(self, lr: float = 3e-4, weight_decay: float = 0.01) -> None:
+        self.lr = lr
+        self.weight_decay = weight_decay
 
 
 @pytest.fixture
-def populated_catalog(monkeypatch: pytest.MonkeyPatch) -> ComponentCatalog:
+def isolated_cli() -> typer.Typer:
     catalog = ComponentCatalog()
-    catalog.get_registry("optimizers").register(
-        "adamw",
-        _SampleAdamWConfig,
-        factory=lambda cfg: cfg,
-        description="Decoupled weight decay Adam",
-    )
-    monkeypatch.setattr(cli_module, "CATALOG", catalog)
-    return catalog
+    reg = catalog.registry("optimizers", fallback_modules=("torch.optim",))
+    reg.register("adamw")(_SampleAdamW)
+    return create_app(catalog)
 
 
-def test_cli_validate_success_and_overrides(write_yaml: Callable[[str, str], Path]) -> None:
+def test_cli_validate_success_and_invalid(
+    isolated_cli: typer.Typer,
+    write_yaml: Callable[[str, str], Path],
+) -> None:
     exp_path = write_yaml(
         "exp.yaml",
         """
 data:
-  source: { type: csv, path: train.csv }
-  split: { type: random }
-  inputs: { image: { type: image, column: path } }
-  targets: { y: { type: label, column: y } }
+  source: { _target_: csv, path: train.csv }
+  split: { _target_: random }
+  inputs: { image: { _target_: image, column: path } }
 model:
-  backbone: { type: timm, name: resnet18 }
+  backbone: { _target_: timm, name: resnet18 }
 tasks:
-  y: { type: classification }
+  y: { _target_: classification }
 training:
-  optimizer: { type: adamw, lr: 0.001 }
+  optimizer: { _target_: AdamW, lr: 0.001 }
 """,
     )
-
-    result = runner.invoke(cli_module.app, ["validate", str(exp_path), "training.max_epochs=7"])
-    assert result.exit_code == 0
-    assert "Configuration is valid." in result.stdout
-    assert "max_epochs: 7" in result.stdout
-
-
-def test_cli_validate_invalid_returns_exit_1(write_yaml: Callable[[str, str], Path]) -> None:
-    bad_path = write_yaml("bad.yaml", "unknown: true\n")
-    result = runner.invoke(cli_module.app, ["validate", str(bad_path)])
-    assert result.exit_code == 1
-    assert "Config error:" in result.stdout
-
-
-def test_cli_list_all_single_and_unknown_category(populated_catalog: ComponentCatalog) -> None:
-    del populated_catalog
-    all_res = runner.invoke(cli_module.app, ["list"])
-    assert all_res.exit_code == 0
-    assert "optimizers" in all_res.stdout
-    assert "adamw" in all_res.stdout
-
-    cat_res = runner.invoke(cli_module.app, ["list", "optimizers"])
-    assert cat_res.exit_code == 0
-    assert "Decoupled weight decay Adam" in cat_res.stdout
-
-    err_res = runner.invoke(cli_module.app, ["list", "missing_cat"])
-    assert err_res.exit_code == 1
-    assert "Unknown category" in err_res.stdout
-
-
-def test_cli_inspect_shows_fields_and_handles_missing(populated_catalog: ComponentCatalog) -> None:
-    del populated_catalog
-    ok_res = runner.invoke(cli_module.app, ["inspect", "optimizers", "adamw"])
+    ok_res = runner.invoke(isolated_cli, ["validate", str(exp_path), "training.max_epochs=7"])
     assert ok_res.exit_code == 0
-    assert "weight_decay" in ok_res.stdout
-    assert "Learning rate" in ok_res.stdout
+    assert "_target_: AdamW" in ok_res.stdout
+    assert "max_epochs: 7" in ok_res.stdout
 
-    miss_res = runner.invoke(cli_module.app, ["inspect", "optimizers", "sgd"])
+    bad_path = write_yaml("bad.yaml", "unknown: true\n")
+    bad_res = runner.invoke(isolated_cli, ["validate", str(bad_path)])
+    assert bad_res.exit_code == 1
+
+    bad_component_path = write_yaml(
+        "bad_component.yaml",
+        """
+data:
+  source: { _target_: csv, path: train.csv }
+  split: { _target_: random }
+  inputs: { image: { _target_: image, column: path } }
+transforms:
+  image:
+    train:
+      - _target_: Resize
+        bad_height_param: 224
+        width: 224
+model:
+  backbone: { _target_: timm, name: resnet18 }
+tasks:
+  y:
+    _target_: classification
+    loss: { _target_: NotALoss }
+training:
+  optimizer: { _target_: AdamW, lr: 0.001 }
+""",
+    )
+    bad_comp_res = runner.invoke(app, ["validate", str(bad_component_path)])
+    assert bad_comp_res.exit_code == 1
+    assert "Resize" in bad_comp_res.stdout
+
+
+def test_cli_list_and_inspect_registered_and_fallback_classes(isolated_cli: typer.Typer) -> None:
+    list_res = runner.invoke(isolated_cli, ["list", "optimizers"])
+    assert list_res.exit_code == 0
+    assert "adamw" in list_res.stdout
+    assert "torch.optim.*" in list_res.stdout
+
+    reg_inspect = runner.invoke(isolated_cli, ["inspect", "optimizers", "adamw"])
+    assert reg_inspect.exit_code == 0
+    assert "weight_decay" in reg_inspect.stdout
+
+    fallback_inspect = runner.invoke(isolated_cli, ["inspect", "optimizers", "RMSprop"])
+    assert fallback_inspect.exit_code == 0
+    assert "alpha" in fallback_inspect.stdout
+
+    miss_res = runner.invoke(isolated_cli, ["inspect", "optimizers", "NoSuchOptim"])
     assert miss_res.exit_code == 1
-    assert "Unknown component" in miss_res.stdout
 
 
-def test_cli_schema_stdout_and_file_output(populated_catalog: ComponentCatalog, tmp_path: Path) -> None:
-    del populated_catalog
-    stdout_res = runner.invoke(cli_module.app, ["schema"])
-    assert stdout_res.exit_code == 0
-    parsed = json.loads(stdout_res.stdout)
-    assert "optimizers" in parsed["x-components"]
-
-    out_file = tmp_path / "schemas" / "schema.json"
-    file_res = runner.invoke(cli_module.app, ["schema", "--output", str(out_file)])
-    assert file_res.exit_code == 0
-    assert out_file.is_file()
-    assert json.loads(out_file.read_text(encoding="utf-8"))["title"] == parsed["title"]
+def test_cli_inspect_native_albumentations_transform() -> None:
+    res = runner.invoke(app, ["inspect", "transforms", "ColorJitter"])
+    assert res.exit_code == 0
+    assert "brightness_range" in res.stdout
 
 
-def test_cli_train_and_export_stubs_exit_2(tmp_path: Path) -> None:
+def test_cli_schema_and_stubs(isolated_cli: typer.Typer, tmp_path: Path) -> None:
+    out_file = tmp_path / "schema.json"
+    res = runner.invoke(isolated_cli, ["schema", "--output", str(out_file)])
+    assert res.exit_code == 0
+    assert "optimizers" in json.loads(out_file.read_text(encoding="utf-8"))["x-components"]
+
     cfg = tmp_path / "exp.yaml"
     ckpt = tmp_path / "best.ckpt"
-    train_res = runner.invoke(cli_module.app, ["train", str(cfg)])
-    export_res = runner.invoke(cli_module.app, ["export", "--checkpoint", str(ckpt), "--config", str(cfg)])
-    assert train_res.exit_code == 2
-    assert export_res.exit_code == 2
+    assert runner.invoke(isolated_cli, ["train", str(cfg)]).exit_code == 2
+    assert runner.invoke(isolated_cli, ["export", "--checkpoint", str(ckpt), "--config", str(cfg)]).exit_code == 2

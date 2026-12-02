@@ -11,9 +11,7 @@ import yaml
 from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 
-from src.core.errors import ConfigError
-
-PRUNE_NULL_SECTIONS: tuple[str, ...] = ("callbacks", "export", "tracking")
+from mlfw.core.errors import ConfigError
 
 
 def _ensure_resolvers() -> None:
@@ -71,14 +69,19 @@ def _load_merged_tree(path: Path, stack: tuple[Path, ...]) -> DictConfig:
     return merged
 
 
-def _prune_null_sections(data: dict[str, Any]) -> None:
-    for section in PRUNE_NULL_SECTIONS:
+def _prune_null_sections(data: dict[str, Any], sections: Sequence[str]) -> None:
+    for section in sections:
         block = data.get(section)
         if isinstance(block, dict):
             data[section] = {key: value for key, value in block.items() if value is not None}
 
 
-def load_raw_config(path: str | Path, overrides: Sequence[str] | None = None) -> dict[str, Any]:
+def load_raw_config(
+    path: str | Path,
+    overrides: Sequence[str] | None = None,
+    *,
+    prune_null_sections: Sequence[str] = (),
+) -> dict[str, Any]:
     """Load YAML with `extends:`, `vars:`, `${...}` interpolation, and CLI dotlist overrides."""
     _ensure_resolvers()
     merged = _load_merged_tree(Path(path), stack=())
@@ -102,5 +105,5 @@ def load_raw_config(path: str | Path, overrides: Sequence[str] | None = None) ->
         raise ConfigError("Resolved configuration root must be a mapping.")
 
     result: dict[str, Any] = {str(key): value for key, value in resolved.items() if key != "vars"}
-    _prune_null_sections(result)
+    _prune_null_sections(result, prune_null_sections)
     return result

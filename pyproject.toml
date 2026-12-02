@@ -5,15 +5,24 @@ description = "Clean, explicit, config-driven CV & multimodal training framework
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "albumentationsx[headless]>=2.6.9",
+    "lightning>=2.6.6",
+    "numpy>=2.5.5",
     "omegaconf>=2.4.0",
+    "pandas>=3.1.2",
+    "pillow>=13.0.0",
     "pydantic>=2.14.4",
     "pyyaml>=6.0.4",
     "rich>=15.0.0",
+    "scikit-learn>=1.9.1",
+    "timm>=1.0.31",
+    "torch>=2.15.0",
+    "torchmetrics>=1.9.0",
     "typer>=0.29.3",
 ]
 
 [project.scripts]
-mlfw = "src.cli:app"
+mlfw = "mlfw.cli:app"
 
 [dependency-groups]
 dev = [
@@ -30,14 +39,22 @@ default = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = ["src"]
+markers = [
+    "e2e: full end-to-end integration tests",
+    "slow: long-running tests excluded from pre-commit gate",
+]
+filterwarnings = [
+    "ignore:.*LeafSpec.*is deprecated.*",
+    "ignore:.*does not have many workers.*",
+]
 
 [tool.ruff]
 line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "SIM", "TRY", "RUF", "PL", "N"]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "TRY", "RUF", "PL", "N", "TID252"]
 ignore = [
     "TRY003",
     "PLR2004",
@@ -45,11 +62,16 @@ ignore = [
     "PLC0415",
 ]
 
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
 [tool.ruff.lint.isort]
-known-first-party = ["src", "tests"]
+known-first-party = ["mlfw", "tests"]
 
 [tool.mypy]
 python_version = "3.12"
+mypy_path = "src"
+explicit_package_bases = true
 plugins = ["pydantic.mypy"]
 ignore_missing_imports = true
 disallow_untyped_defs = true
