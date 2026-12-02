@@ -1,0 +1,104 @@
+"""Unit tests for dataset split strategies."""
+
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from mlfw.core import ConfigError, DataError
+from mlfw.data.splits import ColumnSplit, GroupSplit, RandomSplit, StratifiedSplit, split_registry
+
+
+def test_split_strategies_are_registered() -> None:
+    for name, cls in [
+        ("column", ColumnSplit),
+        ("random", RandomSplit),
+        ("stratified", StratifiedSplit),
+        ("group", GroupSplit),
+    ]:
+        assert split_registry.get(name) is cls
+
+
+def test_column_split_maps_labels_to_subsets() -> None:
+    frame = pd.DataFrame({"fold": ["tr", "tr", "va", "te"], "val": [1, 2, 3, 4]})
+    indices = ColumnSplit(column="fold", mapping={"tr": "train", "va": "val", "te": "test"}).split(frame)
+
+    assert indices == {"train": [0, 1], "val": [2], "test": [3]}
+
+
+@pytest.mark.parametrize(
+    ("strategy", "kwargs"),
+    [
+        (RandomSplit, {"val_size": 0.2, "test_size": 0.2, "seed": 7}),
+        (StratifiedSplit, {"column": "label", "val_size": 0.2, "test_size": 0.2, "seed": 7}),
+    ],
+)
+def test_random_and_stratified_splits_cover_all_rows_disjointly(
+    strategy: type[Any],
+    kwargs: dict[str, Any],
+) -> None:
+    frame = pd.DataFrame({"label": ["a"] * 10 + ["b"] * 10})
+    splits = strategy(**kwargs).split(frame)
+
+    assert set(splits) == {"train", "val", "test"}
+    combined = splits["train"] + splits["val"] + splits["test"]
+    assert len(combined) == len(frame)
+    assert set(combined) == set(range(len(frame)))
+
+
+def test_stratified_split_preserves_class_ratios() -> None:
+    frame = pd.DataFrame({"label": ["a"] * 20 + ["b"] * 10})
+    splits = StratifiedSplit(column="label", val_size=0.2, seed=42).split(frame)
+
+    val_labels = frame.iloc[splits["val"]]["label"].value_counts().to_dict()
+    assert val_labels == {"a": 4, "b": 2}
+
+
+def test_group_split_never_shares_groups_between_subsets() -> None:
+    groups = [f"patient_{g}" for g in range(10) for _ in range(3)]
+    frame = pd.DataFrame({"patient_id": groups})
+    splits = GroupSplit(column="patient_id", val_size=0.2, test_size=0.2, seed=11).split(frame)
+
+    train_groups = set(frame.iloc[splits["train"]]["patient_id"])
+    val_groups = set(frame.iloc[splits["val"]]["patient_id"])
+    test_groups = set(frame.iloc[splits["test"]]["patient_id"])
+
+    assert train_groups.isdisjoint(val_groups)
+    assert train_groups.isdisjoint(test_groups)
+    assert val_groups.isdisjoint(test_groups)
+
+
+@pytest.mark.parametrize(
+    ("val_size", "test_size"),
+    [
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (-0.1, 0.2),
+        (0.5, -0.1),
+        (0.6, 0.4),
+        (0.7, 0.5),
+    ],
+)
+def test_ratio_splits_reject_invalid_fractions(val_size: float, test_size: float) -> None:
+    with pytest.raises(ConfigError, match="Split"):
+        RandomSplit(val_size=val_size, test_size=test_size)
+
+
+@pytest.mark.parametrize(
+    ("splitter", "frame", "expected_exc", "msg_fragment"),
+    [
+        (RandomSplit(), pd.DataFrame({"a": []}), DataError, "empty"),
+        (ColumnSplit(column="missing"), pd.DataFrame({"a": [1, 2]}), ConfigError, "not found"),
+        (ColumnSplit(column="split"), pd.DataFrame({"split": ["val", "test"]}), DataError, "no 'train' rows"),
+        (StratifiedSplit(column="y"), pd.DataFrame({"y": ["a", None, "b", "b"]}), DataError, "missing values"),
+        (GroupSplit(column="g"), pd.DataFrame({"g": ["g1", "g1", "g1"]}), ConfigError, "failed"),
+    ],
+)
+def test_split_strategies_reject_invalid_frames(
+    splitter: Any,
+    frame: pd.DataFrame,
+    expected_exc: type[Exception],
+    msg_fragment: str,
+) -> None:
+    with pytest.raises(expected_exc, match=msg_fragment):
+        splitter.split(frame)

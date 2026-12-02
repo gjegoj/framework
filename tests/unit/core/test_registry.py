@@ -8,7 +8,7 @@ import pytest
 from mlfw.core import ComponentCatalog, Registry, RegistryError
 
 
-def test_registry_decorator_and_direct_alias_registration() -> None:
+def test_registry_decorator_and_alias_registration() -> None:
     reg: Registry[object] = Registry("optimizers")
 
     @reg.register("sgd")
@@ -25,10 +25,36 @@ def test_registry_decorator_and_direct_alias_registration() -> None:
     assert set(reg.entries().keys()) == {"sgd", "sgd_alias"}
 
 
-def test_registry_resolves_from_fallback_modules_and_skips_missing_optional_module(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("lookup_name", ["custom_loss", "  custom_loss  ", "\tcustom_loss\n"])
+def test_registry_get_strips_whitespace(lookup_name: str) -> None:
+    reg: Registry[object] = Registry("losses")
+
+    @reg.register("  custom_loss  ")
+    class _CustomLoss:
+        pass
+
+    assert reg.get(lookup_name) is _CustomLoss
+
+
+@pytest.mark.parametrize("bad_name", ["", "   ", "\t\n"])
+def test_registry_rejects_empty_name_on_register_and_get(bad_name: str) -> None:
+    reg: Registry[object] = Registry("losses")
+
+    with pytest.raises(RegistryError, match="cannot be empty"):
+        reg.register(bad_name)
+    with pytest.raises(RegistryError, match="cannot be empty"):
+        reg.get(bad_name)
+
+
+def test_registry_rejects_duplicate_registration_for_different_targets() -> None:
+    reg: Registry[object] = Registry("losses")
+    reg.register("ce")(lambda: 1)
+
+    with pytest.raises(RegistryError, match="already registered"):
+        reg.register("ce")(lambda: 2)
+
+
+def test_registry_resolves_fallback_and_skips_missing_optional_module() -> None:
     reg: Registry[float] = Registry("math_ops", fallback_modules=("not_installed_extra_pkg", "math"))
     assert reg.names() == []
     assert reg.fallback_modules == ("not_installed_extra_pkg", "math")
@@ -40,44 +66,21 @@ def test_registry_resolves_from_fallback_modules_and_skips_missing_optional_modu
     with pytest.raises(RegistryError, match=r"fallbacks: not_installed_extra_pkg, math"):
         reg.get("NotARealMathFunction")
 
+
+def test_registry_propagates_internal_module_not_found_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     broken_mod = tmp_path / "broken_fallback_mod.py"
     broken_mod.write_text("import nonexistent_inner_pkg_xyz\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
-    broken_reg: Registry[object] = Registry("broken", fallback_modules=("broken_fallback_mod",))
+
+    reg: Registry[object] = Registry("broken", fallback_modules=("broken_fallback_mod",))
     with pytest.raises(ModuleNotFoundError, match="nonexistent_inner_pkg_xyz"):
-        broken_reg.get("Anything")
+        reg.get("Anything")
 
 
-def test_registry_get_strips_whitespace_symmetrically() -> None:
-    reg: Registry[object] = Registry("losses")
-
-    @reg.register("  custom_loss  ")
-    class _Loss:
-        pass
-
-    assert reg.get("custom_loss") is _Loss
-    assert reg.get("  custom_loss  ") is _Loss
-
-    with pytest.raises(RegistryError, match="cannot be empty"):
-        reg.get("   ")
-
-
-@pytest.mark.parametrize("bad_name", ["", "   "])
-def test_registry_rejects_empty_name(bad_name: str) -> None:
-    reg: Registry[object] = Registry("losses")
-    with pytest.raises(RegistryError, match="cannot be empty"):
-        reg.register(bad_name)
-
-
-def test_registry_rejects_duplicate_registration_for_different_targets() -> None:
-    reg: Registry[object] = Registry("losses")
-    reg.register("ce")(lambda: 1)
-
-    with pytest.raises(RegistryError, match="already registered"):
-        reg.register("ce")(lambda: 2)
-
-
-def test_component_catalog_manages_registries_and_merges_fallbacks() -> None:
+def test_component_catalog_manages_registries_coercers_and_clear() -> None:
     catalog = ComponentCatalog()
     reg = catalog.registry("transforms")
     catalog.registry("transforms", fallback_modules="albumentations")

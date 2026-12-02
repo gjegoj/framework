@@ -3,32 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from mlfw.core.taxonomy import Geometry, Modality
+
 if TYPE_CHECKING:
     from torch import Tensor
-
-
-class Modality(StrEnum):
-    """Supported dataset input modalities."""
-
-    IMAGE = "image"
-    TEXT = "text"
-
-
-class TargetKind(StrEnum):
-    """Domain target types discovered from the dataset."""
-
-    MULTICLASS = "multiclass"
-    BINARY = "binary"
-    MULTILABEL = "multilabel"
-    HIERARCHICAL = "hierarchical"
-    MASK = "mask"
-    BINARY_MASK = "binary_mask"
-    CONTINUOUS = "continuous"
-    PAIR_ID = "pair_id"
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,15 +22,31 @@ class InputInfo:
 
 @dataclass(frozen=True, slots=True)
 class TargetInfo:
-    """Metadata describing a prediction target discovered from the dataset."""
+    """Objective dataset facts about a target discovered from the training split."""
 
     name: str
-    kind: TargetKind
     num_classes: int | None = None
     class_names: tuple[str, ...] | None = None
     num_outputs: int | None = None
     ignore_index: int | None = None
+    geometry: Geometry = Geometry.NONE
+    open_set: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.class_names is not None:
+            resolved = len(self.class_names)
+            if self.num_classes is None:
+                object.__setattr__(self, "num_classes", resolved)
+            elif self.num_classes != resolved:
+                raise ValueError(
+                    f"TargetInfo '{self.name}': num_classes ({self.num_classes}) does not match "
+                    f"len(class_names) ({resolved}).",
+                )
+        if self.open_set and self.num_classes is None:
+            raise ValueError(
+                f"TargetInfo '{self.name}': open_set=True requires known training num_classes or class_names.",
+            )
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,6 +6,7 @@ from collections.abc import Iterator, Sequence
 from typing import Any
 
 import albumentations
+import numpy as np
 
 from mlfw.core import PreprocessInfo
 
@@ -84,6 +85,7 @@ class AlbumentationsPipeline:
         self.steps = list(steps)
         self.image_key = image_key
         self.mask_keys = tuple(mask_keys)
+        self.seed = seed
 
         compose_kwargs: dict[str, Any] = {"telemetry": False}
         if len(self.mask_keys) > 1:
@@ -96,6 +98,17 @@ class AlbumentationsPipeline:
 
     def __call__(self, sample: dict[str, Any]) -> dict[str, Any]:
         payload: dict[str, Any] = {"image": sample[self.image_key]}
+        if self.mask_keys:
+            return self._call_named_masks(sample, payload)
+        if sample.get("masks"):
+            return self._call_canonical_masks(sample, payload)
+
+        transformed = self._compose(**payload)
+        result = dict(sample)
+        result[self.image_key] = transformed["image"]
+        return result
+
+    def _call_named_masks(self, sample: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         present_masks = [key for key in self.mask_keys if key in sample and sample[key] is not None]
         if present_masks:
             payload["mask"] = sample[present_masks[0]]
@@ -109,6 +122,23 @@ class AlbumentationsPipeline:
             result[present_masks[0]] = transformed["mask"]
             for extra_key in present_masks[1:]:
                 result[extra_key] = transformed[extra_key]
+        return result
+
+    def _call_canonical_masks(self, sample: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        masks = list(sample["masks"])
+        if len(masks) == 1:
+            payload["mask"] = masks[0]
+            transformed = self._compose(**payload)
+            result = dict(sample)
+            result[self.image_key] = transformed["image"]
+            result["masks"] = [transformed["mask"]]
+            return result
+
+        payload["masks"] = np.stack(masks, axis=0)
+        transformed = self._compose(**payload)
+        result = dict(sample)
+        result[self.image_key] = transformed["image"]
+        result["masks"] = [transformed["masks"][idx] for idx in range(len(masks))]
         return result
 
     def preprocess_info(self) -> PreprocessInfo | None:

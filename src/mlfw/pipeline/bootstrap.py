@@ -10,6 +10,7 @@ import torch
 from mlfw.core import CATALOG, ComponentCatalog
 
 _CAPABILITY_PACKAGES: tuple[str, ...] = (
+    "mlfw.data",
     "mlfw.transforms",
     "mlfw.losses",
 )

@@ -30,7 +30,7 @@ def isolated_cli() -> typer.Typer:
     return create_app(catalog)
 
 
-def test_cli_validate_success_and_invalid(
+def test_cli_validate_accepts_valid_config_with_overrides(
     isolated_cli: typer.Typer,
     write_yaml: Callable[[str, str], Path],
 ) -> None:
@@ -38,7 +38,7 @@ def test_cli_validate_success_and_invalid(
         "exp.yaml",
         """
 data:
-  source: { _target_: csv, path: train.csv }
+  source: { _target_: table, path: train.csv }
   split: { _target_: random }
   inputs: { image: { _target_: image, column: path } }
 model:
@@ -49,20 +49,29 @@ training:
   optimizer: { _target_: AdamW, lr: 0.001 }
 """,
     )
-    ok_res = runner.invoke(isolated_cli, ["validate", str(exp_path), "training.max_epochs=7"])
-    assert ok_res.exit_code == 0
-    assert "_target_: AdamW" in ok_res.stdout
-    assert "max_epochs: 7" in ok_res.stdout
+    res = runner.invoke(isolated_cli, ["validate", str(exp_path), "training.max_epochs=7"])
+    assert res.exit_code == 0
+    assert "_target_: AdamW" in res.stdout
+    assert "max_epochs: 7" in res.stdout
 
+
+def test_cli_validate_rejects_invalid_schema(
+    isolated_cli: typer.Typer,
+    write_yaml: Callable[[str, str], Path],
+) -> None:
     bad_path = write_yaml("bad.yaml", "unknown: true\n")
-    bad_res = runner.invoke(isolated_cli, ["validate", str(bad_path)])
-    assert bad_res.exit_code == 1
+    res = runner.invoke(isolated_cli, ["validate", str(bad_path)])
+    assert res.exit_code == 1
 
+
+def test_cli_validate_rejects_invalid_component_parameters(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
     bad_component_path = write_yaml(
         "bad_component.yaml",
         """
 data:
-  source: { _target_: csv, path: train.csv }
+  source: { _target_: table, path: train.csv }
   split: { _target_: random }
   inputs: { image: { _target_: image, column: path } }
 transforms:
@@ -81,27 +90,34 @@ training:
   optimizer: { _target_: AdamW, lr: 0.001 }
 """,
     )
-    bad_comp_res = runner.invoke(app, ["validate", str(bad_component_path)])
-    assert bad_comp_res.exit_code == 1
-    assert "Resize" in bad_comp_res.stdout
+    res = runner.invoke(app, ["validate", str(bad_component_path)])
+    assert res.exit_code == 1
+    assert "Resize" in res.stdout
 
 
-def test_cli_list_and_inspect_registered_and_fallback_classes(isolated_cli: typer.Typer) -> None:
-    list_res = runner.invoke(isolated_cli, ["list", "optimizers"])
-    assert list_res.exit_code == 0
-    assert "adamw" in list_res.stdout
-    assert "torch.optim.*" in list_res.stdout
+def test_cli_list_shows_registered_and_fallback_namespaces(isolated_cli: typer.Typer) -> None:
+    res = runner.invoke(isolated_cli, ["list", "optimizers"])
+    assert res.exit_code == 0
+    assert "adamw" in res.stdout
+    assert "torch.optim.*" in res.stdout
 
-    reg_inspect = runner.invoke(isolated_cli, ["inspect", "optimizers", "adamw"])
-    assert reg_inspect.exit_code == 0
-    assert "weight_decay" in reg_inspect.stdout
 
-    fallback_inspect = runner.invoke(isolated_cli, ["inspect", "optimizers", "RMSprop"])
-    assert fallback_inspect.exit_code == 0
-    assert "alpha" in fallback_inspect.stdout
+@pytest.mark.parametrize(
+    ("name", "expected_param"),
+    [
+        ("adamw", "weight_decay"),
+        ("RMSprop", "alpha"),
+    ],
+)
+def test_cli_inspect_shows_parameters(isolated_cli: typer.Typer, name: str, expected_param: str) -> None:
+    res = runner.invoke(isolated_cli, ["inspect", "optimizers", name])
+    assert res.exit_code == 0
+    assert expected_param in res.stdout
 
-    miss_res = runner.invoke(isolated_cli, ["inspect", "optimizers", "NoSuchOptim"])
-    assert miss_res.exit_code == 1
+
+def test_cli_inspect_rejects_unknown_component(isolated_cli: typer.Typer) -> None:
+    res = runner.invoke(isolated_cli, ["inspect", "optimizers", "NoSuchOptim"])
+    assert res.exit_code == 1
 
 
 def test_cli_inspect_native_albumentations_transform() -> None:
@@ -110,13 +126,29 @@ def test_cli_inspect_native_albumentations_transform() -> None:
     assert "brightness_range" in res.stdout
 
 
-def test_cli_schema_and_stubs(isolated_cli: typer.Typer, tmp_path: Path) -> None:
+def test_cli_schema_writes_json_file(isolated_cli: typer.Typer, tmp_path: Path) -> None:
     out_file = tmp_path / "schema.json"
     res = runner.invoke(isolated_cli, ["schema", "--output", str(out_file)])
     assert res.exit_code == 0
     assert "optimizers" in json.loads(out_file.read_text(encoding="utf-8"))["x-components"]
 
-    cfg = tmp_path / "exp.yaml"
-    ckpt = tmp_path / "best.ckpt"
-    assert runner.invoke(isolated_cli, ["train", str(cfg)]).exit_code == 2
-    assert runner.invoke(isolated_cli, ["export", "--checkpoint", str(ckpt), "--config", str(cfg)]).exit_code == 2
+
+@pytest.mark.parametrize(
+    "args_builder",
+    [
+        lambda tmp_path: ["train", str(tmp_path / "exp.yaml")],
+        lambda tmp_path: [
+            "export",
+            "--checkpoint",
+            str(tmp_path / "best.ckpt"),
+            "--config",
+            str(tmp_path / "exp.yaml"),
+        ],
+    ],
+)
+def test_cli_unimplemented_commands_exit_with_code_2(
+    isolated_cli: typer.Typer,
+    tmp_path: Path,
+    args_builder: Callable[[Path], list[str]],
+) -> None:
+    assert runner.invoke(isolated_cli, args_builder(tmp_path)).exit_code == 2

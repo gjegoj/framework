@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from mlfw.core.entities import BackboneOutput, Batch, PreprocessInfo
+from mlfw.core.entities import BackboneOutput, Batch, InputInfo, PreprocessInfo
+from mlfw.core.taxonomy import Geometry
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -20,6 +21,35 @@ class ObjectiveResult:
 
     loss: Tensor
     metrics: dict[str, float] = field(default_factory=dict)
+
+
+class DataSource(ABC):
+    """Dataset source returning a table or pre-split tables keyed by subset name."""
+
+    @abstractmethod
+    def load(self) -> Any:
+        """Load the raw dataset table or mapping of split name to table."""
+
+
+class InputEncoder(ABC):
+    """Decodes and validates one named input stream across load -> transform -> encode."""
+
+    @property
+    def geometry(self) -> Geometry:
+        """How raw values participate in spatial transforms before encoding."""
+        return Geometry.NONE
+
+    @abstractmethod
+    def describe(self, name: str) -> InputInfo:
+        """Return modality metadata for this input stream."""
+
+    @abstractmethod
+    def load(self, row: Mapping[str, Any]) -> Any:
+        """Load the raw sample value from `row` before sample transforms run."""
+
+    def encode(self, value: Any) -> Any:
+        """Finalize the post-transform input value ready for batch collation."""
+        return value
 
 
 class SplitStrategy(ABC):

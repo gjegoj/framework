@@ -5,16 +5,16 @@ from mlfw.core.entities import (
     Batch,
     DatasetInfo,
     InputInfo,
-    Modality,
     PreprocessInfo,
     RunResult,
     TargetInfo,
-    TargetKind,
     TaskContext,
 )
-from mlfw.core.errors import ConfigError, FrameworkError, RegistryError
+from mlfw.core.errors import ConfigError, DataError, FrameworkError, RegistryError
 from mlfw.core.ports import (
+    DataSource,
     ExperimentTracker,
+    InputEncoder,
     Model,
     Objective,
     ObjectiveResult,
@@ -22,6 +22,7 @@ from mlfw.core.ports import (
     SplitStrategy,
 )
 from mlfw.core.registry import CATALOG, ComponentCatalog, Registry, TypeCoercer
+from mlfw.core.taxonomy import Geometry, Modality, Stage
 
 __all__ = [
     "CATALOG",
@@ -29,9 +30,13 @@ __all__ = [
     "Batch",
     "ComponentCatalog",
     "ConfigError",
+    "DataError",
+    "DataSource",
     "DatasetInfo",
     "ExperimentTracker",
     "FrameworkError",
+    "Geometry",
+    "InputEncoder",
     "InputInfo",
     "Modality",
     "Model",
@@ -43,8 +48,8 @@ __all__ = [
     "RunResult",
     "SampleTransform",
     "SplitStrategy",
+    "Stage",
     "TargetInfo",
-    "TargetKind",
     "TaskContext",
     "TypeCoercer",
 ]

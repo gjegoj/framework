@@ -18,7 +18,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "transforms": {"core"},
     "models": {"core"},
     "tracking": {"core"},
-    "data": {"core", "transforms"},
+    "data": {"core"},
     "tasks": {"core", "losses", "metrics"},
     "training": {"core", "models", "tasks"},
     "export": {"core", "models"},
@@ -42,6 +42,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
 }
 
 TOKEN_PATTERN = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
+FORBIDDEN_IDENTIFIER_TOKENS: set[str] = {"spec", "binding", "bindings"}
 
 
 def _iter_src_files() -> list[Path]:
@@ -78,9 +79,9 @@ def _extract_imports(path: Path, *, include_type_checking: bool = True) -> list[
     return imports
 
 
-def _has_spec_token(identifier: str) -> bool:
+def _has_forbidden_token(identifier: str) -> bool:
     tokens = [token.lower() for token in TOKEN_PATTERN.findall(identifier)]
-    return "spec" in tokens
+    return any(token in FORBIDDEN_IDENTIFIER_TOKENS for token in tokens)
 
 
 def test_internal_dependency_graph() -> None:
@@ -154,22 +155,22 @@ def test_visualization_is_isolated_to_stdlib_and_numpy() -> None:
     assert not violations, "\n".join(violations)
 
 
-def test_no_spec_word_in_src_identifiers() -> None:
+def test_no_forbidden_tokens_in_src_identifiers() -> None:
     violations: list[str] = []
     for path in _iter_src_files():
         rel = path.relative_to(SRC_ROOT)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
-                if _has_spec_token(node.name):
+                if _has_forbidden_token(node.name):
                     violations.append(f"{rel}:{node.lineno}: forbidden identifier '{node.name}'")
             elif isinstance(node, ast.arg):
-                if _has_spec_token(node.arg):
+                if _has_forbidden_token(node.arg):
                     violations.append(f"{rel}:{node.lineno}: forbidden argument '{node.arg}'")
             elif (
                 isinstance(node, ast.AnnAssign)
                 and isinstance(node.target, ast.Name)
-                and _has_spec_token(node.target.id)
+                and _has_forbidden_token(node.target.id)
             ):
                 violations.append(f"{rel}:{node.lineno}: forbidden attribute '{node.target.id}'")
     assert not violations, "\n".join(violations)
