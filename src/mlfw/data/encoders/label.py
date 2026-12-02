@@ -9,9 +9,10 @@ import pandas as pd
 import torch
 
 from mlfw.core import ConfigError, DataError, TargetInfo
-from mlfw.data.encoders.base import TargetEncoder, is_missing, require_columns
+from mlfw.data.encoders.base import TargetEncoder, is_missing, require_columns, target_registry
 
 
+@target_registry.register("label")
 class LabelEncoder(TargetEncoder):
     """Encodes class labels into `int64` class indices (mapping missing cells to `ignore_index`).
 

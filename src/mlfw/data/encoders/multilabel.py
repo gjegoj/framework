@@ -9,7 +9,7 @@ import pandas as pd
 import torch
 
 from mlfw.core import ConfigError, DataError, TargetInfo
-from mlfw.data.encoders.base import TargetEncoder, is_missing, read_required_cell, require_columns
+from mlfw.data.encoders.base import TargetEncoder, is_missing, read_required_cell, require_columns, target_registry
 
 
 def _parse_delimited_cell(raw: Any, *, delimiter: str) -> list[str]:
@@ -20,6 +20,7 @@ def _parse_delimited_cell(raw: Any, *, delimiter: str) -> list[str]:
     return [part.strip() for part in str(raw).split(delimiter) if part.strip()]
 
 
+@target_registry.register("multilabel")
 class MultilabelEncoder(TargetEncoder):
     """Encodes multi-label annotations into `float32` multi-hot vectors of shape `(num_classes,)`."""
 
@@ -38,6 +39,8 @@ class MultilabelEncoder(TargetEncoder):
         self._explicit_classes = tuple(str(c) for c in classes) if classes is not None else None
         if self._explicit_classes is not None and not self._explicit_classes:
             raise ConfigError(f"MultilabelEncoder '{name}': explicit classes cannot be empty.")
+        if self._explicit_classes is not None and len(set(self._explicit_classes)) != len(self._explicit_classes):
+            raise ConfigError(f"MultilabelEncoder '{name}': explicit classes contain duplicates.")
 
         if isinstance(column, str):
             self._single_column: str | None = column
@@ -46,6 +49,8 @@ class MultilabelEncoder(TargetEncoder):
             cols = tuple(column)
             if not cols:
                 raise ConfigError(f"MultilabelEncoder '{name}': column sequence cannot be empty.")
+            if len(set(cols)) != len(cols):
+                raise ConfigError(f"MultilabelEncoder '{name}': indicator columns contain duplicates.")
             self._single_column = None
             self._indicator_columns = cols
 

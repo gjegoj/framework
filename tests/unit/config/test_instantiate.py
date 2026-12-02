@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from mlfw.config import ComponentConfig, instantiate, instantiate_with_context
+from mlfw.config import ComponentConfig, instantiate, instantiate_with_context, validate_component
 from mlfw.core import ConfigError, Registry
 
 
@@ -25,6 +25,24 @@ class _AcceptsDict:
 @dataclass
 class _NeedsPath:
     location: Path
+
+
+@dataclass
+class _NeedsValue:
+    value: int
+
+
+@dataclass
+class _NeedsPathList:
+    locations: list[Path]
+
+
+def _positional_only(value: int, /) -> int:
+    return value
+
+
+def _reject_path(value: object) -> Path:
+    raise ValueError(f"Cannot convert {value!r} to a path")
 
 
 _NOT_CALLABLE = 42
@@ -122,3 +140,48 @@ def test_instantiate_with_context_rejects_collision_with_yaml_param(
 def test_instantiate_target_error_cases(target: str, expected_msg: str) -> None:
     with pytest.raises(ConfigError, match=expected_msg):
         instantiate(ComponentConfig(target=target))
+
+
+def test_validate_component_rejects_short_target_without_registry() -> None:
+    with pytest.raises(ConfigError, match="where no registry is bound"):
+        validate_component(ComponentConfig(target="missing"), section="model.backbone")
+
+
+def test_validate_component_checks_required_arguments() -> None:
+    config = ComponentConfig(target=f"{__name__}._NeedsValue")
+    with pytest.raises(ConfigError, match=r"missing required.*value"):
+        validate_component(config, section="tasks.value")
+
+
+def test_validate_component_accepts_injected_required_arguments() -> None:
+    config = ComponentConfig(target=f"{__name__}._NeedsValue")
+    validate_component(config, injected={"value"})
+
+
+def test_validate_component_still_rejects_unknown_arguments_with_injected_context() -> None:
+    config = ComponentConfig(target=f"{__name__}._NeedsValue", typo=1)
+    with pytest.raises(ConfigError, match=r"does not accept.*typo"):
+        validate_component(config, injected={"value"})
+
+
+def test_validate_component_rejects_required_positional_only_arguments() -> None:
+    config = ComponentConfig(target=f"{__name__}._positional_only", value=1)
+    with pytest.raises(ConfigError, match="positional-only"):
+        validate_component(config)
+
+
+def test_instantiate_does_not_coerce_generic_container_as_scalar() -> None:
+    built = instantiate(
+        ComponentConfig(target=f"{__name__}._NeedsPathList", locations=["train", "val"]),
+        coercers={Path: Path},
+    )
+    assert built.locations == ["train", "val"]
+
+
+def test_instantiate_wraps_coercer_errors_with_component_and_parameter() -> None:
+    with pytest.raises(ConfigError, match=r"location.*_NeedsPath") as error:
+        instantiate(
+            ComponentConfig(target=f"{__name__}._NeedsPath", location="data/birds.csv"),
+            coercers={Path: _reject_path},
+        )
+    assert isinstance(error.value.__cause__, ValueError)

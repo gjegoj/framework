@@ -77,7 +77,7 @@ def _split_indices(
             stratify=strata,
         )
     except ValueError as exc:
-        raise ConfigError(f"Failed to split dataset: {exc}") from exc
+        raise DataError(f"Failed to split dataset: {exc}") from exc
 
     return {
         Stage.TRAIN: [int(i) for i in train_idx],
@@ -202,7 +202,7 @@ class GroupSplit(SplitStrategy):
             val_splitter = GroupShuffleSplit(n_splits=1, test_size=self.val_size, random_state=self.seed)
             tr_pos, val_pos = next(val_splitter.split(indices, groups=groups))
         except ValueError as exc:
-            raise ConfigError(f"GroupSplit failed for column '{self.column}': {exc}") from exc
+            raise DataError(f"GroupSplit failed for column '{self.column}': {exc}") from exc
 
         return {
             Stage.TRAIN: [int(indices[i]) for i in tr_pos],

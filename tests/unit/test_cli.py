@@ -22,9 +22,24 @@ class _SampleAdamW:
         self.weight_decay = weight_decay
 
 
+class _FlexibleComponent:
+    def __init__(self, **kwargs: object) -> None:
+        self.kwargs = kwargs
+
+
 @pytest.fixture
 def isolated_cli() -> typer.Typer:
     catalog = ComponentCatalog()
+    for category, name in (
+        ("sources", "table"),
+        ("splits", "random"),
+        ("inputs", "image"),
+        ("backbones", "timm"),
+        ("tasks", "classification"),
+    ):
+        catalog.registry(category).register(name)(_FlexibleComponent)
+    catalog.registry("targets").register("label")(_FlexibleComponent)
+    catalog.registry("transforms", fallback_modules=("albumentations",))
     reg = catalog.registry("optimizers", fallback_modules=("torch.optim",))
     reg.register("adamw")(_SampleAdamW)
     return create_app(catalog)
@@ -44,7 +59,9 @@ data:
 model:
   backbone: { _target_: timm, name: resnet18 }
 tasks:
-  y: { _target_: classification }
+  y:
+    _target_: classification
+    target_encoder: { _target_: label, column: label }
 training:
   optimizer: { _target_: AdamW, lr: 0.001 }
 """,
@@ -65,6 +82,7 @@ def test_cli_validate_rejects_invalid_schema(
 
 
 def test_cli_validate_rejects_invalid_component_parameters(
+    isolated_cli: typer.Typer,
     write_yaml: Callable[[str, str], Path],
 ) -> None:
     bad_component_path = write_yaml(
@@ -85,12 +103,13 @@ model:
 tasks:
   y:
     _target_: classification
+    target_encoder: { _target_: label, column: label }
     loss: { _target_: NotALoss }
 training:
   optimizer: { _target_: AdamW, lr: 0.001 }
 """,
     )
-    res = runner.invoke(app, ["validate", str(bad_component_path)])
+    res = runner.invoke(isolated_cli, ["validate", str(bad_component_path)])
     assert res.exit_code == 1
     assert "Resize" in res.stdout
 
@@ -133,22 +152,12 @@ def test_cli_schema_writes_json_file(isolated_cli: typer.Typer, tmp_path: Path) 
     assert "optimizers" in json.loads(out_file.read_text(encoding="utf-8"))["x-components"]
 
 
-@pytest.mark.parametrize(
-    "args_builder",
-    [
-        lambda tmp_path: ["train", str(tmp_path / "exp.yaml")],
-        lambda tmp_path: [
-            "export",
-            "--checkpoint",
-            str(tmp_path / "best.ckpt"),
-            "--config",
-            str(tmp_path / "exp.yaml"),
-        ],
-    ],
-)
-def test_cli_unimplemented_commands_exit_with_code_2(
-    isolated_cli: typer.Typer,
-    tmp_path: Path,
-    args_builder: Callable[[Path], list[str]],
-) -> None:
-    assert runner.invoke(isolated_cli, args_builder(tmp_path)).exit_code == 2
+def test_cli_unimplemented_export_exits_with_code_2(isolated_cli: typer.Typer, tmp_path: Path) -> None:
+    args = [
+        "export",
+        "--checkpoint",
+        str(tmp_path / "best.ckpt"),
+        "--config",
+        str(tmp_path / "exp.yaml"),
+    ]
+    assert runner.invoke(isolated_cli, args).exit_code == 2

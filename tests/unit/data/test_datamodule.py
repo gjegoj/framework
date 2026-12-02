@@ -217,3 +217,38 @@ def test_datamodule_aligns_canonical_transforms_for_custom_image_and_mask_names(
     batch = next(iter(dm.train_dataloader()))
     assert batch.inputs["photo"][0, :, -1, 0].tolist() == [255, 255]
     assert batch.targets["vessel"][0, :, -1].tolist() == [1, 1]
+
+
+def _identity_transform(sample: dict[str, object]) -> dict[str, object]:
+    return sample
+
+
+def test_datamodule_accepts_plain_callable_without_preprocess_metadata(
+    make_image_dataset: Callable[[list[str]], tuple[Path, Path]],
+) -> None:
+    csv_path, root = make_image_dataset(["a", "a", "b", "b"])
+    dm = TableDataModule(
+        TableSource(csv_path),
+        inputs={"image": ImageEncoder("img", root_dir=root)},
+        targets={"y": LabelEncoder("y", "label")},
+        split=RandomSplit(val_size=0.5, seed=0),
+        transforms={"image": {Stage.TRAIN: _identity_transform}},
+    )
+
+    assert dm.prepare().preprocess == {}
+    assert next(iter(dm.train_dataloader())).targets["y"].shape == (2,)
+
+
+def test_datamodule_rejects_unknown_transform_inputs_and_stages(tmp_path: Path) -> None:
+    csv_path = tmp_path / "data.csv"
+    pd.DataFrame({"img": ["a.png"], "label": ["a"]}).to_csv(csv_path, index=False)
+    source = TableSource(csv_path)
+    inputs = {"image": ImageEncoder("img", root_dir=tmp_path)}
+    targets = {"y": LabelEncoder("y", "label")}
+
+    with pytest.raises(ConfigError, match="transform inputs"):
+        TableDataModule(
+            source, inputs=inputs, targets=targets, transforms={"unknown": {Stage.TRAIN: _identity_transform}}
+        )
+    with pytest.raises(ConfigError, match="transform stages"):
+        TableDataModule(source, inputs=inputs, targets=targets, transforms={"image": {"training": _identity_transform}})

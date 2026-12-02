@@ -30,20 +30,22 @@ def test_albumentations_pipeline_applies_nested_containers_and_multiple_masks() 
         ComponentConfig(target="ToTensorV2"),
     ]
     steps = [instantiate(cfg, transform_registry) for cfg in declarations]
-    pipeline = AlbumentationsPipeline(steps, mask_keys=("pet_mask", "part_mask"), seed=42)
+    pipeline = AlbumentationsPipeline(steps, seed=42)
     assert isinstance(pipeline, SampleTransform)
 
     out = pipeline(
         {
             "image": np.zeros((32, 32, 3), dtype=np.uint8),
-            "pet_mask": np.ones((32, 32), dtype=np.uint8),
-            "part_mask": np.zeros((32, 32), dtype=np.uint8),
+            "masks": [
+                np.ones((32, 32), dtype=np.uint8),
+                np.zeros((32, 32), dtype=np.uint8),
+            ],
         },
     )
     assert isinstance(out["image"], torch.Tensor)
     assert out["image"].shape == (3, 20, 24)
-    assert out["pet_mask"].shape == (20, 24)
-    assert out["part_mask"].shape == (20, 24)
+    assert out["masks"][0].shape == (20, 24)
+    assert out["masks"][1].shape == (20, 24)
 
 
 def test_albumentations_pipeline_transforms_canonical_masks_list_and_tensors() -> None:
@@ -88,11 +90,75 @@ def test_albumentations_pipeline_transforms_canonical_masks_list_and_tensors() -
                 ComponentConfig(target="PadIfNeeded", min_height=32, min_width=40),
                 ComponentConfig(target="Normalize", mean=0.5, std=0.5),
             ],
-            PreprocessInfo(image_size=(32, 40), mean=(0.5,), std=(0.5,), channels=None),
+            PreprocessInfo(image_size=None, mean=(0.5,), std=(0.5,), channels=None),
         ),
         (
             [
                 ComponentConfig(target="OneOf", p=0.5, transforms=[{"_target_": "Resize", "height": 28, "width": 28}]),
+            ],
+            PreprocessInfo(image_size=None, mean=None, std=None, channels=None),
+        ),
+        (
+            [ComponentConfig(target="Resize", height=28, width=28, p=0.5)],
+            PreprocessInfo(image_size=None, mean=None, std=None, channels=None),
+        ),
+        (
+            [
+                ComponentConfig(target="Resize", height=28, width=28),
+                ComponentConfig(target="PadIfNeeded", min_height=32, min_width=40),
+            ],
+            PreprocessInfo(image_size=None, mean=None, std=None, channels=None),
+        ),
+        (
+            [
+                ComponentConfig(
+                    target="Compose",
+                    p=0.5,
+                    transforms=[{"_target_": "Resize", "height": 28, "width": 28}],
+                ),
+            ],
+            PreprocessInfo(image_size=None, mean=None, std=None, channels=None),
+        ),
+        (
+            [
+                ComponentConfig(target="Resize", height=20, width=20),
+                ComponentConfig(
+                    target="OneOf",
+                    p=1.0,
+                    transforms=[
+                        {"_target_": "Resize", "height": 28, "width": 28},
+                        {"_target_": "Resize", "height": 32, "width": 32},
+                    ],
+                ),
+            ],
+            PreprocessInfo(image_size=None, mean=None, std=None, channels=None),
+        ),
+        (
+            [
+                ComponentConfig(target="Resize", height=20, width=20),
+                ComponentConfig(
+                    target="Sequential",
+                    p=0.5,
+                    transforms=[{"_target_": "Resize", "height": 28, "width": 28}],
+                ),
+            ],
+            PreprocessInfo(image_size=None, mean=None, std=None, channels=None),
+        ),
+        (
+            [
+                ComponentConfig(target="Resize", height=20, width=20),
+                ComponentConfig(
+                    target="OneOf",
+                    p=1.0,
+                    transforms=[
+                        {
+                            "_target_": "Sequential",
+                            "p": 1.0,
+                            "transforms": [{"_target_": "Resize", "height": 28, "width": 28}],
+                        },
+                        {"_target_": "HorizontalFlip"},
+                    ],
+                ),
             ],
             PreprocessInfo(image_size=None, mean=None, std=None, channels=None),
         ),

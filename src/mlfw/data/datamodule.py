@@ -93,6 +93,15 @@ class TableDataModule(lightning.LightningDataModule):
             raise ConfigError("TableDataModule requires at least one declared input encoder.")
         if max_samples is not None and max_samples < 1:
             raise ConfigError(f"TableDataModule: max_samples must be >= 1, got {max_samples}.")
+        unknown_inputs = sorted(set(transforms or {}) - set(inputs))
+        if unknown_inputs:
+            raise ConfigError(f"Unknown transform inputs {unknown_inputs}; declared inputs: {sorted(inputs)}.")
+        stage_names = {stage.value for stage in Stage}
+        unknown_stages = sorted(
+            {stage for split_map in (transforms or {}).values() for stage in split_map} - stage_names,
+        )
+        if unknown_stages:
+            raise ConfigError(f"Unknown transform stages {unknown_stages}; expected {sorted(stage_names)}.")
 
         self._source = source
         self._inputs = dict(inputs)
@@ -208,7 +217,10 @@ class TableDataModule(lightning.LightningDataModule):
             ref = split_map.get(Stage.VAL) or split_map.get(Stage.TRAIN)
             if ref is None:
                 continue
-            pre = ref.preprocess_info()
+            preprocess_info = getattr(ref, "preprocess_info", None)
+            if preprocess_info is None:
+                continue
+            pre = preprocess_info()
             if pre is not None:
                 infos[input_name] = pre
         return infos

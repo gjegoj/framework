@@ -16,8 +16,6 @@ from mlfw.core.ports import (
     ExperimentTracker,
     InputEncoder,
     Model,
-    Objective,
-    ObjectiveResult,
     SampleTransform,
     SplitStrategy,
 )
@@ -40,8 +38,6 @@ __all__ = [
     "InputInfo",
     "Modality",
     "Model",
-    "Objective",
-    "ObjectiveResult",
     "PreprocessInfo",
     "Registry",
     "RegistryError",

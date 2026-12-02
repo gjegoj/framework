@@ -452,7 +452,7 @@ wheels = [
 [[package]]
 name = "framework"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "albumentationsx", extra = ["headless"] },
     { name = "lightning" },

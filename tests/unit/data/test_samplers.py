@@ -19,6 +19,15 @@ def test_weighted_class_sampler_is_registered_and_assigns_inverse_frequency_weig
     assert list(torch_sampler.weights.tolist()) == pytest.approx([0.25, 0.25, 0.25, 0.25, 0.5, 0.5])
 
 
+def test_weighted_class_sampler_rejects_oversubscription_without_replacement() -> None:
+    train_df = pd.DataFrame({"y": ["a", "b"]})
+    encoder = LabelEncoder(name="y", column="y")
+    encoder.fit(train_df)
+
+    with pytest.raises(ConfigError, match="without replacement"):
+        WeightedClassSampler(target="y", num_samples=3, replacement=False).build(train_df, {"y": encoder})
+
+
 def test_weighted_class_sampler_rejects_invalid_target_and_missing_labels() -> None:
     with pytest.raises(ConfigError, match="num_samples"):
         WeightedClassSampler(target="y", num_samples=0)

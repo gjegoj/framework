@@ -13,6 +13,11 @@ _CAPABILITY_PACKAGES: tuple[str, ...] = (
     "mlfw.data",
     "mlfw.transforms",
     "mlfw.losses",
+    "mlfw.models",
+    "mlfw.tasks",
+    "mlfw.metrics",
+    "mlfw.training",
+    "mlfw.callbacks",
 )
 
 

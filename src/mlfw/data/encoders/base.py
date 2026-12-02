@@ -105,3 +105,4 @@ class TargetEncoder(ABC):
 
 
 input_registry: Registry[InputEncoder] = CATALOG.registry("inputs")
+target_registry: Registry[TargetEncoder] = CATALOG.registry("targets")

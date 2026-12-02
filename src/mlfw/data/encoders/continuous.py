@@ -10,9 +10,10 @@ import pandas as pd
 import torch
 
 from mlfw.core import ConfigError, DataError, TargetInfo
-from mlfw.data.encoders.base import TargetEncoder, read_required_cell, require_columns
+from mlfw.data.encoders.base import TargetEncoder, read_required_cell, require_columns, target_registry
 
 
+@target_registry.register("continuous")
 class ContinuousEncoder(TargetEncoder):
     """Encodes single-column scalar or multi-column continuous targets as finite `float32` tensors."""
 

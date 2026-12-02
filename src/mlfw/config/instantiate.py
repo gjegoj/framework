@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from collections.abc import Callable, Mapping
-from typing import Any, get_args, get_type_hints, overload
+from collections.abc import Callable, Collection, Mapping
+from types import UnionType
+from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints, overload
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -74,19 +75,60 @@ def _validate_user_kwargs(
     params_map: Mapping[str, inspect.Parameter] | None,
     label: str,
     user_kwargs: Mapping[str, Any],
+    *,
+    injected: Collection[str] = (),
 ) -> None:
-    if params_map is None or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params_map.values()):
+    if params_map is None:
         return
-    unknown = sorted(set(user_kwargs) - set(params_map))
-    if unknown:
-        accepted = ", ".join(sorted(params_map)) or "<none>"
+
+    positional_only = [
+        name
+        for name, param in params_map.items()
+        if param.kind is inspect.Parameter.POSITIONAL_ONLY and param.default is inspect.Parameter.empty
+    ]
+    if positional_only:
+        raise ConfigError(
+            f"Component '{label}' requires positional-only parameter(s) {positional_only} "
+            "and cannot be constructed from a component config.",
+        )
+
+    keyword_names = {
+        name
+        for name, param in params_map.items()
+        if param.kind in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
+    }
+    accepts_extra = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params_map.values())
+    unknown = sorted(set(user_kwargs) - keyword_names)
+    if unknown and not accepts_extra:
+        accepted = ", ".join(sorted(keyword_names)) or "<none>"
         raise ConfigError(f"Component '{label}' does not accept {unknown}; accepted parameters: [{accepted}].")
+
+    missing = sorted(
+        name
+        for name in keyword_names
+        if name not in user_kwargs and name not in injected and params_map[name].default is inspect.Parameter.empty
+    )
+    if missing:
+        raise ConfigError(f"Component '{label}' missing required parameter(s): {missing}.")
+
+
+def _direct_hint_types(hint: Any) -> tuple[Any, ...]:
+    origin = get_origin(hint)
+    if origin is Annotated:
+        return _direct_hint_types(get_args(hint)[0])
+    if origin in {Union, UnionType}:
+        return get_args(hint)
+    if origin is None:
+        return (hint,)
+    return ()
 
 
 def _coerce_typed_args(
     target: Callable[..., Any],
     kwargs: dict[str, Any],
     coercers: Mapping[type, TypeCoercer],
+    *,
+    label: str,
 ) -> dict[str, Any]:
     if not coercers or not kwargs:
         return kwargs
@@ -104,10 +146,13 @@ def _coerce_typed_args(
         hint = hints.get(name)
         if hint is None:
             continue
-        hint_types = (hint, *get_args(hint))
+        hint_types = _direct_hint_types(hint)
         for target_type, coercer in coercers.items():
             if target_type in hint_types and not isinstance(value, target_type):
-                result[name] = coercer(value)
+                try:
+                    result[name] = coercer(value)
+                except Exception as exc:
+                    raise ConfigError(f"Failed to coerce parameter '{name}' of '{label}': {exc}") from exc
                 break
     return result
 
@@ -142,13 +187,13 @@ def _call_factory(
     coercers: Mapping[type, TypeCoercer],
 ) -> Any:
     resolved_user_kwargs = {key: _resolve_nested(val, registry, coercers) for key, val in config.params().items()}
-    _validate_user_kwargs(params_map, config.label, resolved_user_kwargs)
+    _validate_user_kwargs(params_map, config.label, resolved_user_kwargs, injected=extra_kwargs)
     collisions = sorted(set(resolved_user_kwargs) & set(extra_kwargs))
     if collisions:
         raise ConfigError(
             f"Component '{config.label}' received conflicting framework-injected parameter(s): {collisions}.",
         )
-    call_kwargs = _coerce_typed_args(factory, {**resolved_user_kwargs, **extra_kwargs}, coercers)
+    call_kwargs = _coerce_typed_args(factory, {**resolved_user_kwargs, **extra_kwargs}, coercers, label=config.label)
     try:
         return factory(**call_kwargs)
     except TypeError as exc:
@@ -184,19 +229,19 @@ def validate_component(
     registry: Registry[Any] | None = None,
     *,
     section: str = "",
+    injected: Collection[str] = (),
 ) -> None:
-    """Resolve `config` and verify its parameter names when its target or registry is known."""
+    """Resolve `config` and verify its declared and framework-injected parameters."""
     prefix = f"[{section}] " if section else ""
-    if "." in config.target or registry is not None:
-        try:
-            factory = resolve_callable(config, registry)
-            params_map = read_parameters(factory)
-            _validate_user_kwargs(params_map, config.label, config.params())
-        except (ConfigError, RegistryError) as exc:
-            msg = str(exc)
-            if prefix and not msg.startswith(prefix):
-                raise ConfigError(f"{prefix}{msg}") from exc
-            raise ConfigError(msg) from exc
+    try:
+        factory = resolve_callable(config, registry)
+        params_map = read_parameters(factory)
+        _validate_user_kwargs(params_map, config.label, config.params(), injected=injected)
+    except (ConfigError, RegistryError) as exc:
+        msg = str(exc)
+        if prefix and not msg.startswith(prefix):
+            raise ConfigError(f"{prefix}{msg}") from exc
+        raise ConfigError(msg) from exc
 
     for value in config.params().values():
         _validate_nested_value(value, registry, section=section)
@@ -279,7 +324,15 @@ def instantiate_with_context(
     """Construct `config`, passing only those `context` keys named in the callable's signature."""
     factory = resolve_callable(config, registry)
     params_map = read_parameters(factory)
-    accepted_context = {k: v for k, v in context.items() if k in params_map} if params_map is not None else {}
+    accepted_context = (
+        {
+            key: value
+            for key, value in context.items()
+            if key in params_map and params_map[key].kind is not inspect.Parameter.POSITIONAL_ONLY
+        }
+        if params_map is not None
+        else {}
+    )
     active_coercers = CATALOG.type_coercers() if coercers is None else coercers
     return _call_factory(
         factory,

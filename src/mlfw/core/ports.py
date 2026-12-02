@@ -4,23 +4,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from mlfw.core.entities import BackboneOutput, Batch, InputInfo, PreprocessInfo
+from mlfw.core.entities import BackboneOutput, InputInfo
 from mlfw.core.taxonomy import Geometry
 
 if TYPE_CHECKING:
     from torch import Tensor
-
-
-@dataclass(frozen=True, slots=True)
-class ObjectiveResult:
-    """Output of a training objective step."""
-
-    loss: Tensor
-    metrics: dict[str, float] = field(default_factory=dict)
 
 
 class DataSource(ABC):
@@ -62,11 +53,9 @@ class SplitStrategy(ABC):
 
 @runtime_checkable
 class SampleTransform(Protocol):
-    """Transforms a single sample and exposes preprocessing metadata when present."""
+    """Transforms a single sample."""
 
     def __call__(self, sample: dict[str, Any]) -> dict[str, Any]: ...
-
-    def preprocess_info(self) -> PreprocessInfo | None: ...
 
 
 @runtime_checkable
@@ -76,21 +65,6 @@ class Model(Protocol):
     def forward(self, inputs: dict[str, Any]) -> dict[str, Tensor]: ...
 
     def extract_features(self, inputs: dict[str, Any]) -> BackboneOutput: ...
-
-
-@runtime_checkable
-class Objective(Protocol):
-    """Composable training objective evaluated on model outputs and a batch."""
-
-    name: str
-
-    def compute(
-        self,
-        model_outputs: dict[str, Tensor],
-        batch: Batch,
-        stage: str,
-        features: BackboneOutput | None = None,
-    ) -> ObjectiveResult: ...
 
 
 class ExperimentTracker(ABC):

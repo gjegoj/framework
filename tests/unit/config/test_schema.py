@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from mlfw.config import (
+    ComponentConfig,
     ExperimentConfig,
     SchedulerConfig,
     generate_json_schema,
@@ -21,6 +22,33 @@ from mlfw.core import ComponentCatalog, ConfigError
 class _StubComponent:
     lr: float = 1e-3
     schedule: dict[str, object] | None = None
+
+
+class _FlexibleComponent:
+    def __init__(self, **kwargs: object) -> None:
+        self.kwargs = kwargs
+
+
+class _TargetStub:
+    def __init__(self, name: str, column: str) -> None:
+        self.name = name
+        self.column = column
+
+
+def _validation_catalog() -> ComponentCatalog:
+    catalog = ComponentCatalog()
+    for category, name in (
+        ("sources", "table"),
+        ("splits", "random"),
+        ("inputs", "image"),
+        ("backbones", "timm"),
+        ("tasks", "classification"),
+    ):
+        catalog.registry(category).register(name)(_FlexibleComponent)
+    catalog.registry("splits").register("stratified")(_FlexibleComponent)
+    catalog.registry("targets").register("label")(_TargetStub)
+    catalog.registry("optimizers").register("sgd")(_StubComponent)
+    return catalog
 
 
 def _experiment_yaml(
@@ -42,6 +70,7 @@ data:
 tasks:
   y:
     _target_: classification
+    target_encoder: {{ _target_: label, column: label }}
     loss: {{ _target_: {__name__}._StubComponent, schedule: {{ type: cosine }} }}
 training:
   optimizer: {optimizer}{scheduler_line}
@@ -104,6 +133,43 @@ def test_scheduler_config_rejects_invalid_interval(bad_interval: str) -> None:
         SchedulerConfig.model_validate({"_target_": "CosineAnnealingLR", "interval": bad_interval})
 
 
+def test_load_config_resolves_target_encoder_column_interpolation(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
+    path = write_yaml(
+        "target_encoder.yaml",
+        """
+data:
+  source: { _target_: table, path: train.csv }
+  split: { _target_: stratified, column: "${tasks.breed.target_encoder.column}" }
+  inputs: { image: { _target_: image, column: image_path } }
+model:
+  backbone: { _target_: timm, name: resnet18 }
+tasks:
+  breed:
+    _target_: classification
+    target_encoder: { _target_: label, column: breed }
+training:
+  optimizer: { _target_: sgd, lr: 0.001 }
+""",
+    )
+
+    config = load_config(path)
+    assert config.data.split is not None
+    assert config.data.split.params()["column"] == "breed"
+    assert config.tasks["breed"].target_encoder == ComponentConfig(target="label", column="breed")
+    validate_experiment_components(config, _validation_catalog())
+
+
+def test_task_config_rejects_legacy_target_column(write_yaml: Callable[[str, str], Path]) -> None:
+    path = write_yaml(
+        "legacy_target.yaml",
+        _experiment_yaml().replace("target_encoder: { _target_: label, column: label }", "target_column: label"),
+    )
+    with pytest.raises(ConfigError, match="target_encoder"):
+        load_config(path)
+
+
 def test_load_config_rejects_unknown_transform_input_key(
     write_yaml: Callable[[str, str], Path],
 ) -> None:
@@ -115,8 +181,7 @@ def test_load_config_rejects_unknown_transform_input_key(
 def test_validate_experiment_components_accepts_valid_loaded_and_dotted_components(
     write_yaml: Callable[[str, str], Path],
 ) -> None:
-    catalog = ComponentCatalog()
-    catalog.registry("optimizers").register("sgd")(_StubComponent)
+    catalog = _validation_catalog()
 
     cfg_path = write_yaml(
         "valid.yaml",
@@ -145,8 +210,7 @@ def test_validate_experiment_components_rejects_invalid_components(
     yaml_overrides: dict[str, str],
     expected_msg: str,
 ) -> None:
-    catalog = ComponentCatalog()
-    catalog.registry("optimizers").register("sgd")(_StubComponent)
+    catalog = _validation_catalog()
 
     cfg_path = write_yaml("invalid.yaml", _experiment_yaml(**yaml_overrides))
     with pytest.raises(ConfigError, match=expected_msg):

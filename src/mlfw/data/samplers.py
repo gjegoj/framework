@@ -60,4 +60,9 @@ class WeightedClassSampler(TrainSampler):
         counts = Counter(labels)
         weights = [1.0 / counts[label] for label in labels]
         sample_count = self.num_samples if self.num_samples is not None else len(weights)
+        if not self.replacement and sample_count > len(weights):
+            raise ConfigError(
+                f"WeightedClassSampler: cannot draw {sample_count} samples from {len(weights)} rows "
+                "without replacement.",
+            )
         return WeightedRandomSampler(weights=weights, num_samples=sample_count, replacement=self.replacement)

@@ -27,7 +27,7 @@ class CallableSummary:
 
 
 def read_parameters(target: Callable[..., Any]) -> Mapping[str, inspect.Parameter] | None:
-    """Return keyword-bindable signature parameters, or None when signature is unreadable."""
+    """Return inspectable signature parameters, or None when the signature is unreadable."""
     try:
         sig = inspect.signature(target)
     except (ValueError, TypeError):
@@ -46,7 +46,7 @@ def inspect_callable(target: Callable[..., Any]) -> CallableSummary:
     params_map = read_parameters(target) or {}
     summaries: list[ParamSummary] = []
     for name, param in params_map.items():
-        if param.kind is inspect.Parameter.VAR_KEYWORD:
+        if param.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.VAR_KEYWORD}:
             continue
         ann = param.annotation
         type_repr = "Any" if ann is inspect.Parameter.empty else getattr(ann, "__name__", str(ann))

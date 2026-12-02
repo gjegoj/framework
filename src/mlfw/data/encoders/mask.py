@@ -17,10 +17,12 @@ from mlfw.data.encoders.base import (
     read_required_cell,
     require_columns,
     resolve_file,
+    target_registry,
     to_contiguous_tensor,
 )
 
 
+@target_registry.register("mask")
 class MaskEncoder(TargetEncoder):
     """Encodes semantic or binary segmentation masks as `torch.long` spatial index planes."""
 

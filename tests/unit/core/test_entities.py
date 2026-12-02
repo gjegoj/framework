@@ -82,9 +82,6 @@ def test_sample_transform_protocol_accepts_structural_implementation() -> None:
         def __call__(self, sample: dict[str, object]) -> dict[str, object]:
             return sample
 
-        def preprocess_info(self) -> PreprocessInfo | None:
-            return None
-
     assert isinstance(CustomTransform(), SampleTransform)
 
 

@@ -91,7 +91,8 @@ def test_ratio_splits_reject_invalid_fractions(val_size: float, test_size: float
         (ColumnSplit(column="missing"), pd.DataFrame({"a": [1, 2]}), ConfigError, "not found"),
         (ColumnSplit(column="split"), pd.DataFrame({"split": ["val", "test"]}), DataError, "no 'train' rows"),
         (StratifiedSplit(column="y"), pd.DataFrame({"y": ["a", None, "b", "b"]}), DataError, "missing values"),
-        (GroupSplit(column="g"), pd.DataFrame({"g": ["g1", "g1", "g1"]}), ConfigError, "failed"),
+        (GroupSplit(column="g"), pd.DataFrame({"g": ["g1", "g1", "g1"]}), DataError, "failed"),
+        (StratifiedSplit(column="y"), pd.DataFrame({"y": ["a", "a", "b"]}), DataError, "Failed"),
     ],
 )
 def test_split_strategies_reject_invalid_frames(

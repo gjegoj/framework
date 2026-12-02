@@ -12,8 +12,8 @@ from rich.console import Console
 from rich.table import Table
 
 from mlfw.config import generate_json_schema, inspect_callable, load_config, validate_experiment_components
-from mlfw.core import CATALOG, ComponentCatalog, ConfigError, RegistryError
-from mlfw.pipeline import load_builtin_packages
+from mlfw.core import CATALOG, ComponentCatalog, ConfigError, FrameworkError, RegistryError
+from mlfw.pipeline import load_builtin_packages, run_experiment
 
 
 def _resolve_catalog(catalog: ComponentCatalog | None) -> ComponentCatalog:
@@ -132,10 +132,18 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
         config: Annotated[Path, typer.Argument(help="Path to experiment YAML configuration.")],
         overrides: Annotated[list[str] | None, typer.Argument(help="Dotlist overrides.")] = None,
     ) -> None:
-        """Run experiment training (runner connected in final Stage 1 assembly)."""
-        del config, overrides
-        console.print("[yellow]`mlfw train` will be connected in the final Stage 1 assembly step.[/yellow]")
-        raise typer.Exit(code=2)
+        """Train, validate, and optionally test an experiment configuration."""
+        try:
+            cfg = load_config(config, overrides=overrides)
+            result = run_experiment(cfg, catalog=_resolve_catalog(catalog))
+        except FrameworkError as exc:
+            console.print(f"[red]Training failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        for name, value in sorted(result.metrics.items()):
+            console.print(f"{name}: {value:.6f}")
+        if result.best_checkpoint is not None:
+            console.print(f"[green]Best checkpoint:[/green] {result.best_checkpoint}")
 
     @cli.command()
     def export(

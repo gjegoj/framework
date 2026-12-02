@@ -90,11 +90,11 @@ class ModelConfig(BaseModel):
 
 
 class TaskConfig(ComponentConfig):
-    """Per-task config inheriting `_target_` component selection grammar."""
+    """Per-task objective, target encoder, model head, and evaluation components."""
 
-    target_column: str | None = Field(
+    target_encoder: ComponentConfig | None = Field(
         default=None,
-        description="Source column providing the task target; null for self-supervised tasks.",
+        description="Target encoder component; null for self-supervised tasks.",
     )
     weight: float = Field(default=1.0, ge=0.0, description="Scalar loss weight in multi-task summation.")
     lr: float | None = Field(default=None, gt=0.0, description="Optional per-task learning rate override.")
@@ -104,6 +104,13 @@ class TaskConfig(ComponentConfig):
         default_factory=dict,
         description="Named metric components evaluated for this task.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_legacy_target_column(cls, values: Any) -> Any:
+        if isinstance(values, dict) and "target_column" in values:
+            raise ValueError("Declare the target through 'target_encoder' instead of legacy 'target_column'.")
+        return values
 
 
 class SchedulerConfig(ComponentConfig):
@@ -202,6 +209,8 @@ def _iter_component_slots(config: ExperimentConfig) -> list[tuple[str, str, Comp
 
     for task_name, task_cfg in config.tasks.items():
         slots.append((f"tasks.{task_name}", "tasks", task_cfg))
+        if task_cfg.target_encoder is not None:
+            slots.append((f"tasks.{task_name}.target_encoder", "targets", task_cfg.target_encoder))
         if task_cfg.head is not None:
             slots.append((f"tasks.{task_name}.head", "heads", task_cfg.head))
         if task_cfg.loss is not None:
@@ -226,6 +235,14 @@ def validate_experiment_components(
 ) -> None:
     """Resolve and signature-check declared components against loaded registries or dotted paths."""
     known = set(catalog.categories())
+    injected_by_category = {
+        "targets": frozenset({"name"}),
+        "tasks": frozenset({"name", "weight", "loss"}),
+        "heads": frozenset({"in_features", "out_features"}),
+        "metrics": frozenset({"num_classes"}),
+        "optimizers": frozenset({"params"}),
+        "schedulers": frozenset({"optimizer"}),
+    }
     for section, category, comp in _iter_component_slots(config):
         reg: Registry[Any] | None = catalog.registry(category) if category in known else None
-        validate_component(comp, reg, section=section)
+        validate_component(comp, reg, section=section, injected=injected_by_category.get(category, ()))

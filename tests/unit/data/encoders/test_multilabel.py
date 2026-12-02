@@ -30,6 +30,13 @@ def test_multilabel_encoder_handles_indicator_columns() -> None:
     assert torch.equal(encoder.encode(encoder.load({"indoor": 0, "night": 1})), torch.tensor([0.0, 1.0]))
 
 
+def test_multilabel_encoder_rejects_duplicate_classes() -> None:
+    with pytest.raises(ConfigError, match="duplicate"):
+        MultilabelEncoder(name="tags", column="tags", classes=["cat", "cat"])
+    with pytest.raises(ConfigError, match="duplicate"):
+        MultilabelEncoder(name="tags", column=["cat", "cat"])
+
+
 def test_multilabel_encoder_refuses_invalid_config_and_unseen_tags() -> None:
     with pytest.raises(ConfigError, match="delimiter"):
         MultilabelEncoder(name="tags", column="tags", delimiter="")
