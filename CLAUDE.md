@@ -15,7 +15,6 @@ make test-gate    # the suite minus the tests that need a model hub
 make typecheck    # strict type checking over source and tests
 make check        # typecheck + test
 make pre-commit   # every hook, the two above included
-make test-run     # fetch the dataset once and train an example on a slice
 ```
 
 Checks run through these targets and no other way: they carry the flags the project is

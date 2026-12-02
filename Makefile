@@ -1,6 +1,4 @@
-.PHONY: help install pre-commit clean test test-unit test-e2e test-gate typecheck check test-run
-
-PET_TABLE := data/pet/data.csv
+.PHONY: help install pre-commit clean test test-unit test-e2e test-gate typecheck check
 
 
 help: ## Show help
@@ -39,12 +37,3 @@ typecheck: ## Run mypy static analysis
 	uv run mypy src tests
 
 check: typecheck test ## Run type checks and tests
-
-# A file target, not a phony one: the fetch happens once and every later run reuses it.
-# torchvision downloads ~800 MB of Oxford-IIIT Pet, then the script remaps 7349 trimaps
-# into 0-based masks and writes the table the examples read.
-$(PET_TABLE):
-	uv run python scripts/prepare_pet.py
-
-test-run: $(PET_TABLE) ## Fetch the pet dataset (once) and train the multitask example on a slice
-	uv run main.py experiment=examples/multitask epochs=2 +data.max_samples=256

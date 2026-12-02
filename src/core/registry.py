@@ -1,55 +1,98 @@
-"""Names a declaration may write, mapped to the classes that serve them."""
+"""Unified component registry feeding config schemas, JSON Schema, and CLI."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel
+
+from src.core.errors import RegistryError
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryEntry[T]:
+    """Metadata and factory bound to a registered component name."""
+
+    name: str
+    config_model: type[BaseModel]
+    factory: Callable[..., T]
+    description: str = ""
 
 
 class Registry[T]:
-    """A package's catalogue: implementations register beside their definition, a config names one.
+    """Typed name -> entry registry for one component category."""
 
-    A registry holds what a declaration *names*; what a declaration only *implies* (a composite built
-    from a section's shape) has no name here, and anything unregistered stays reachable by ``_target_``.
-    Construction is not this class's business: a resolved class is built by ``config.instantiate`` with
-    the declaration's arguments, the same way a ``_target_`` is.
+    def __init__(self, category: str) -> None:
+        self.category = category
+        self._entries: dict[str, RegistryEntry[T]] = {}
 
-    A class registers when the module defining it runs, so every package's ``__init__`` imports its
-    implementations: importing a package is what makes its names resolvable, and ``tests/test_registries.py``
-    holds that to be true.
+    def register(
+        self,
+        name: str,
+        config_model: type[BaseModel],
+        factory: Callable[..., T] | None = None,
+        description: str = "",
+    ) -> Callable[..., Any]:
+        """Register a factory directly or return a decorator when factory is omitted."""
+        if not name or not name.strip():
+            raise RegistryError(f"Component name in category '{self.category}' cannot be empty.")
 
-    Args:
-        label: What is registered, as it reads in an error message, e.g. ``"loss"``.
-    """
-
-    def __init__(self, label: str) -> None:
-        self._label = label
-        self._entries: dict[str, type[T]] = {}
-
-    def register(self, name: str) -> Callable[[type[T]], type[T]]:
-        """Return a decorator registering a class under ``name``, and refusing a name already taken.
-
-        One name per class and no second spelling, so a thing cannot be written two ways in two configs
-        and read as two things in a report.
-        """
-
-        def decorator(cls: type[T]) -> type[T]:
+        def _attach(target_factory: Callable[..., T]) -> Callable[..., T]:
             if name in self._entries:
-                raise ValueError(f"{self._label} {name!r} is already registered.")
-            self._entries[name] = cls
-            return cls
+                raise RegistryError(f"Component '{name}' is already registered in '{self.category}'.")
+            self._entries[name] = RegistryEntry(
+                name=name,
+                config_model=config_model,
+                factory=target_factory,
+                description=description.strip(),
+            )
+            return target_factory
 
-        return decorator
+        if factory is not None:
+            return _attach(factory)
+        return _attach
 
-    def get(self, name: str) -> type[T]:
-        """Return the class registered under ``name``; an unknown name lists the known ones."""
-        try:
-            return self._entries[name]
-        except KeyError:
-            known = ", ".join(sorted(self._entries)) or "none"
-            raise LookupError(f"Unknown {self._label} {name!r}. Registered: {known}.") from None
+    def get(self, name: str) -> RegistryEntry[T]:
+        """Look up a component entry by registered name."""
+        if name not in self._entries:
+            available = ", ".join(sorted(self._entries)) or "<none>"
+            raise RegistryError(f"Unknown component '{name}' in '{self.category}'. Available: {available}")
+        return self._entries[name]
 
-    def __contains__(self, name: object) -> bool:
-        return name in self._entries
+    def list_entries(self) -> list[RegistryEntry[T]]:
+        """Return all registered entries sorted by name."""
+        return [self._entries[name] for name in sorted(self._entries)]
 
-    def __iter__(self) -> Iterator[str]:
-        return iter(sorted(self._entries))
+    def names(self) -> list[str]:
+        """Return registered component names sorted alphabetically."""
+        return sorted(self._entries)
+
+    def clear(self) -> None:
+        """Remove all entries from this registry."""
+        self._entries.clear()
+
+
+class ComponentCatalog:
+    """Central catalog grouping per-category registries."""
+
+    def __init__(self) -> None:
+        self._registries: dict[str, Registry[Any]] = {}
+
+    def get_registry(self, category: str) -> Registry[Any]:
+        """Get an existing registry for a category or create it on first access."""
+        if category not in self._registries:
+            self._registries[category] = Registry(category)
+        return self._registries[category]
+
+    def categories(self) -> list[str]:
+        """Return all registered category names sorted alphabetically."""
+        return sorted(self._registries)
+
+    def clear(self) -> None:
+        """Clear all category registries (useful in isolated tests)."""
+        self._registries.clear()
+
+
+CATALOG = ComponentCatalog()
