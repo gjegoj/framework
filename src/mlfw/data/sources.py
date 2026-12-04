@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -16,59 +17,83 @@ CAP_SEED = 42
 type PathLike = str | Path
 type _TableReader = Callable[[Path, dict[str, Any]], pd.DataFrame]
 
-
-def _read_parquet(file_path: Path, kwargs: dict[str, Any]) -> pd.DataFrame:
-    try:
-        return pd.read_parquet(file_path, **kwargs)
-    except ImportError as exc:
-        raise ConfigError(f"Reading parquet file '{file_path}' requires 'pyarrow' or 'fastparquet'.") from exc
-
-
 _FORMAT_READERS: dict[str, _TableReader] = {
     ".csv": lambda path, kw: pd.read_csv(path, **kw),
     ".tsv": lambda path, kw: pd.read_csv(path, **{**{"sep": "\t"}, **kw}),
-    ".parquet": _read_parquet,
     ".json": lambda path, kw: pd.read_json(path, **kw),
     ".jsonl": lambda path, kw: pd.read_json(path, **{**{"lines": True}, **kw}),
-    ".ndjson": lambda path, kw: pd.read_json(path, **{**{"lines": True}, **kw}),
 }
+
+
+def _coerce_path(value: Any, *, context: str) -> Path:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            raise ConfigError(f"{context}: file path cannot be empty.")
+        return Path(stripped)
+    if isinstance(value, Path):
+        return value
+    raise ConfigError(f"{context}: expected path string or Path, got {type(value).__name__}.")
 
 
 def _normalize_path_list(value: PathLike | Sequence[PathLike], *, context: str) -> list[Path]:
     if isinstance(value, (str, Path)):
-        return [Path(value)]
-    if isinstance(value, Sequence):
-        paths = [Path(item) for item in value]
-        if not paths:
+        return [_coerce_path(value, context=context)]
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        if not value:
             raise ConfigError(f"{context}: path sequence cannot be empty.")
-        return paths
+        return [_coerce_path(item, context=context) for item in value]
     raise ConfigError(f"{context}: expected path or sequence of paths, got {type(value).__name__}.")
 
 
-def cap_frame(frame: pd.DataFrame, max_samples: int | None, *, seed: int = CAP_SEED) -> pd.DataFrame:
-    """Return a deterministic seeded subsample when `max_samples` is smaller than `frame`."""
+def validate_max_samples(max_samples: int | float | None) -> int | float | None:
+    """Validate optional `max_samples`: `None`, integer >= 1, or fraction in `(0.0, 1.0]`."""
     if max_samples is None:
-        return frame.reset_index(drop=True)
+        return None
+    if isinstance(max_samples, bool) or not isinstance(max_samples, (int, float)):
+        raise ConfigError(
+            f"max_samples must be an int >= 1 or a float in (0.0, 1.0], got {max_samples!r}.",
+        )
+    if isinstance(max_samples, float):
+        if not math.isfinite(max_samples) or not (0.0 < max_samples <= 1.0):
+            raise ConfigError(f"max_samples as float must be in (0.0, 1.0], got {max_samples!r}.")
+        return max_samples
     if max_samples < 1:
-        raise ConfigError(f"max_samples must be >= 1, got {max_samples}.")
-    if len(frame) <= max_samples:
+        raise ConfigError(f"max_samples as int must be >= 1, got {max_samples!r}.")
+    return max_samples
+
+
+def cap_frame(
+    frame: pd.DataFrame,
+    max_samples: int | float | None,
+    *,
+    seed: int = CAP_SEED,
+) -> pd.DataFrame:
+    """Return a deterministic seeded subsample by row count (`int >= 1`) or fraction (`0 < float <= 1`)."""
+    validated = validate_max_samples(max_samples)
+    if validated is None or len(frame) == 0:
         return frame.reset_index(drop=True)
-    return frame.sample(n=max_samples, random_state=seed).reset_index(drop=True)
+    if isinstance(validated, float):
+        if validated == 1.0:
+            return frame.reset_index(drop=True)
+        target_n = max(1, round(len(frame) * validated))
+    else:
+        target_n = validated
+    if len(frame) <= target_n:
+        return frame.reset_index(drop=True)
+    return frame.sample(n=target_n, random_state=seed).reset_index(drop=True)
 
 
 @source_registry.register("table")
 class TableSource(DataSource):
-    """Loads `.csv`, `.tsv`, `.parquet`, `.json`, or `.jsonl`/`.ndjson` manifests into DataFrames."""
+    """Loads `.csv`, `.tsv`, `.json`, or `.jsonl` manifests into DataFrames."""
 
     def __init__(
         self,
         path: PathLike | Sequence[PathLike] | Mapping[str, PathLike | Sequence[PathLike]],
-        *,
-        sep: str | None = None,
-        read_kwargs: Mapping[str, Any] | None = None,
+        **read_kwargs: Any,
     ) -> None:
-        self._sep = sep
-        self._read_kwargs = dict(read_kwargs or {})
+        self._read_kwargs = dict(read_kwargs)
 
         if isinstance(path, Mapping):
             if not path:
@@ -96,6 +121,8 @@ class TableSource(DataSource):
     def _read_file(self, file_path: Path) -> pd.DataFrame:
         if not file_path.exists():
             raise DataError(f"Table source file does not exist: '{file_path}'.")
+        if not file_path.is_file():
+            raise DataError(f"Table source path is not a file: '{file_path}'.")
         suffix = file_path.suffix.lower()
         reader = _FORMAT_READERS.get(suffix)
         if reader is None:
@@ -103,7 +130,9 @@ class TableSource(DataSource):
             raise ConfigError(
                 f"Unsupported table file extension '{suffix}' for '{file_path}'; supported: {known}.",
             )
-        kwargs = dict(self._read_kwargs)
-        if self._sep is not None and suffix in {".csv", ".tsv"}:
-            kwargs.setdefault("sep", self._sep)
-        return reader(file_path, kwargs)
+        try:
+            return reader(file_path, dict(self._read_kwargs))
+        except TypeError as exc:
+            raise ConfigError(f"Invalid read kwargs for '{file_path}': {exc}") from exc
+        except (pd.errors.ParserError, pd.errors.EmptyDataError, ValueError) as exc:
+            raise DataError(f"Failed to read table '{file_path}': {exc}") from exc

@@ -10,32 +10,32 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-from mlfw.core import Batch, DataError, InputEncoder, Sample, SampleTransform, TargetEncoder
+from mlfw.core import Batch, ConfigError, DataError, InputEncoder, Sample, SampleTransform, TargetEncoder
 from mlfw.data.encoders import to_contiguous_tensor
 
 
-def _collate_mapping(mappings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    keys = list(mappings[0].keys())
-    collated: dict[str, Any] = {}
-    for key in keys:
-        values = [mapping[key] for mapping in mappings]
-        if all(isinstance(v, (torch.Tensor, np.ndarray)) for v in values):
-            collated[key] = torch.stack([to_contiguous_tensor(v) for v in values], dim=0)
-        else:
-            collated[key] = values
-    return collated
+def _require_matching_keys(mappings: Sequence[Mapping[str, Any]], *, section: str) -> tuple[str, ...]:
+    expected = tuple(mappings[0].keys())
+    expected_set = set(expected)
+    for idx, mapping in enumerate(mappings[1:], start=1):
+        if set(mapping.keys()) != expected_set:
+            diff = sorted(set(mapping.keys()) ^ expected_set)
+            raise DataError(f"Sample {idx} disagrees with sample 0 on {section} keys {diff}.")
+    return expected
 
 
-def _collate_targets(mappings: Sequence[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
-    if not mappings[0]:
-        return {}
-    collated: dict[str, torch.Tensor] = {}
-    for key in mappings[0]:
-        values = [mapping[key] for mapping in mappings]
-        if not all(isinstance(v, (torch.Tensor, np.ndarray)) for v in values):
-            raise DataError(f"Target '{key}' must encode to Tensor/ndarray for collation.")
-        collated[key] = torch.stack([to_contiguous_tensor(v) for v in values], dim=0)
-    return collated
+def _collate_values(values: Sequence[Any], *, key: str, require_tensor: bool = False) -> Any:
+    if all(isinstance(v, (torch.Tensor, np.ndarray)) for v in values):
+        try:
+            return torch.stack([to_contiguous_tensor(v) for v in values], dim=0)
+        except RuntimeError as exc:
+            raise DataError(f"Cannot stack '{key}' across batch: {exc}") from exc
+    if not require_tensor and all(isinstance(v, Mapping) for v in values):
+        nested_keys = _require_matching_keys(values, section=f"inputs.{key}")
+        return {k: _collate_values([v[k] for v in values], key=f"{key}.{k}") for k in nested_keys}
+    if require_tensor:
+        raise DataError(f"Target '{key}' must encode to Tensor/ndarray for collation.")
+    return list(values)
 
 
 def collate_batch(samples: Sequence[Sample]) -> Batch:
@@ -43,9 +43,15 @@ def collate_batch(samples: Sequence[Sample]) -> Batch:
     if not samples:
         raise DataError("Cannot collate an empty sample list.")
 
-    inputs = _collate_mapping([sample.inputs for sample in samples])
-    targets = _collate_targets([sample.targets for sample in samples])
-    meta = {key: [sample.meta[key] for sample in samples] for key in samples[0].meta}
+    input_keys = _require_matching_keys([s.inputs for s in samples], section="inputs")
+    target_keys = _require_matching_keys([s.targets for s in samples], section="targets")
+    meta_keys = _require_matching_keys([s.meta for s in samples], section="meta")
+
+    inputs = {k: _collate_values([s.inputs[k] for s in samples], key=k) for k in input_keys}
+    targets: dict[str, torch.Tensor] = {
+        k: _collate_values([s.targets[k] for s in samples], key=k, require_tensor=True) for k in target_keys
+    }
+    meta = {k: [s.meta[k] for s in samples] for k in meta_keys}
     return Batch(inputs=inputs, targets=targets, meta=meta, batch_size=len(samples))
 
 
@@ -61,26 +67,38 @@ class TableDataset(Dataset[Sample]):
         transforms: Sequence[SampleTransform] = (),
         meta_columns: Sequence[str] = (),
     ) -> None:
-        self._records: list[dict[str, Any]] = frame.to_dict(orient="records")
+        missing_meta = [col for col in meta_columns if col not in frame.columns]
+        if missing_meta:
+            raise ConfigError(
+                f"TableDataset: meta_columns {missing_meta} not found in table columns {list(frame.columns)}.",
+            )
+        self._length = len(frame)
+        self._columns: dict[str, list[Any]] = {str(col): frame[col].tolist() for col in frame.columns}
         self._inputs = dict(inputs)
         self._targets = dict(targets)
         self._transforms = tuple(transforms)
         self._meta_columns = tuple(meta_columns)
 
     def __len__(self) -> int:
-        return len(self._records)
+        return self._length
 
     def __getitem__(self, index: int) -> Sample:
-        row = self._records[index]
+        row = {col: values[index] for col, values in self._columns.items()}
         sample = Sample(
             inputs={name: encoder.load(row) for name, encoder in self._inputs.items()},
             targets={name: encoder.load(row) for name, encoder in self._targets.items()},
-            meta={"index": index, **{col: row[col] for col in self._meta_columns if col in row}},
+            meta={"index": index, **{col: row[col] for col in self._meta_columns}},
         )
         for transform in self._transforms:
             sample = transform(sample)
         return Sample(
-            inputs={name: self._inputs[name].encode(val) for name, val in sample.inputs.items()},
-            targets={name: self._targets[name].encode(val) for name, val in sample.targets.items()},
+            inputs={
+                name: self._inputs[name].encode(val) if name in self._inputs else val
+                for name, val in sample.inputs.items()
+            },
+            targets={
+                name: self._targets[name].encode(val) if name in self._targets else val
+                for name, val in sample.targets.items()
+            },
             meta=sample.meta,
         )

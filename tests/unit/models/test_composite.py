@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from mlfw.core import BackboneOutput, ConfigError, Model, ModelOutput
+from mlfw.core import BackboneOutput, ConfigError, Model, ModelError, ModelOutput
 from mlfw.models import CompositeModel
 
 
@@ -47,18 +47,18 @@ def test_composite_model_routes_one_input_through_independent_heads() -> None:
 def test_composite_model_refuses_ambiguous_or_invalid_inputs() -> None:
     model = CompositeModel(_TinyBackbone(), {"y": nn.Linear(4, 2)})
 
-    with pytest.raises(ConfigError, match="exactly one input"):
+    with pytest.raises(ModelError, match="exactly one input"):
         model({"image": torch.zeros(1, 1, 2, 2), "mask": torch.zeros(1, 1, 2, 2)})
-    with pytest.raises(ConfigError, match="input 'image'"):
+    with pytest.raises(ModelError, match="input 'image'"):
         model({"other": torch.zeros(1, 1, 2, 2)})
-    with pytest.raises(ConfigError, match="must be a Tensor"):
+    with pytest.raises(ModelError, match="must be a Tensor"):
         model({"image": [[0.0]]})
 
 
 def test_composite_model_refuses_unpooled_backbone_output() -> None:
     model = CompositeModel(_InvalidBackbone(), {"y": nn.Linear(4, 2)})
 
-    with pytest.raises(ConfigError, match="pooled Tensor"):
+    with pytest.raises(ModelError, match="pooled Tensor"):
         model.extract_features({"image": torch.zeros(1, 1, 2, 2)})
 
 

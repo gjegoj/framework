@@ -1,12 +1,15 @@
 """Unit tests for centralized process logging and RunConfig log_level validation."""
 
+import io
 import logging
+import warnings
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from rich.console import Console
 
-from mlfw.config import LogLevel, RunConfig
+from mlfw.config import RunConfig
 from mlfw.core import ConfigError
 from mlfw.pipeline import configure_logging, reset_logging
 
@@ -25,9 +28,100 @@ def test_configure_logging_writes_to_file_without_duplicating_on_reconfigure(tmp
 
         lines = [line for line in log_file.read_text(encoding="utf-8").splitlines() if "hello debug" in line]
         assert len(lines) == 1
+        assert "[DEBUG][mlfw.test_logger] - hello debug" in lines[0]
+        assert "," not in lines[0].split("]", maxsplit=1)[0]
         assert logging.getLogger("PIL").level == logging.WARNING
     finally:
         reset_logging()
+
+
+def test_configure_logging_routes_lightning_loggers_into_run_log_and_restores_them(tmp_path: Path) -> None:
+    lightning_logger = logging.getLogger("lightning.pytorch")
+    before_handlers = list(lightning_logger.handlers)
+    before_propagate = lightning_logger.propagate
+    log_file = tmp_path / "run.log"
+
+    try:
+        configure_logging("INFO", log_file=log_file)
+        assert lightning_logger.propagate is True
+        assert lightning_logger.handlers == []
+
+        lightning_logger.info("lightning unified line")
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+
+        text = log_file.read_text(encoding="utf-8")
+        assert "[INFO][lightning.pytorch] - lightning unified line" in text
+    finally:
+        reset_logging()
+
+    assert list(lightning_logger.handlers) == before_handlers
+    assert lightning_logger.propagate is before_propagate
+
+
+def test_configure_logging_captures_python_warnings_in_compact_format_and_restores(tmp_path: Path) -> None:
+    original_format = warnings.formatwarning
+    log_file = tmp_path / "run.log"
+
+    try:
+        configure_logging("INFO", log_file=log_file)
+        warnings.warn("low worker count", UserWarning, stacklevel=1)
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+
+        text = log_file.read_text(encoding="utf-8")
+        assert "[WARNING][py.warnings] - test_logging.py:" in text
+        assert "(UserWarning): low worker count" in text
+    finally:
+        reset_logging()
+
+    assert warnings.formatwarning is original_format
+
+
+def test_console_formatter_preserves_logger_name_and_literal_brackets(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = io.StringIO()
+    console = Console(file=buffer, width=200, no_color=True)
+    monkeypatch.setattr("mlfw.pipeline.logging.get_console", lambda: console)
+    try:
+        configure_logging("INFO")
+        logging.getLogger("mlfw.test").info("literal [red]tag[/red] and 'species' (42) at /tmp/a.ckpt")
+    finally:
+        reset_logging()
+
+    rendered = buffer.getvalue()
+    assert "[INFO][mlfw.test] - literal [red]tag[/red] and 'species' (42) at /tmp/a.ckpt" in rendered
+
+
+def test_configure_logging_suppresses_non_error_logs_and_file_handler_on_non_zero_rank(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lightning.pytorch.utilities.rank_zero import rank_zero_only
+
+    monkeypatch.setattr(rank_zero_only, "rank", 1)
+    log_file = tmp_path / "worker" / "run.log"
+    records: list[logging.LogRecord] = []
+
+    try:
+        root = configure_logging("INFO", log_file=log_file)
+        assert not log_file.exists()
+
+        console_handler = root.handlers[-1]
+        original_emit = console_handler.emit
+        monkeypatch.setattr(console_handler, "emit", records.append)
+
+        logger = logging.getLogger("mlfw.worker_test")
+        logger.info("worker info should be suppressed")
+        logger.warning("worker warning should be suppressed")
+        logger.error("worker failure %s", "oom")
+
+        monkeypatch.setattr(console_handler, "emit", original_emit)
+    finally:
+        reset_logging()
+
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+    assert records[0].getMessage() == "[rank 1] worker failure oom"
 
 
 def test_configure_logging_rejects_unknown_level() -> None:
@@ -35,8 +129,8 @@ def test_configure_logging_rejects_unknown_level() -> None:
         configure_logging("VERBOSE")
 
 
-def test_run_config_log_level_enum_and_validation() -> None:
-    cfg = RunConfig(log_level=LogLevel.DEBUG)
+def test_run_config_log_level_validation() -> None:
+    cfg = RunConfig(log_level="DEBUG")
     assert cfg.log_level == "DEBUG"
 
     with pytest.raises(ValidationError):

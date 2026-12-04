@@ -12,6 +12,7 @@ from torch import nn
 
 from mlfw.config import ExperimentConfig
 from mlfw.core import ComponentCatalog, ConfigError, InputEncoder, InputInfo, Modality, Stage
+from mlfw.data import TableDataset
 from mlfw.models import CompositeModel
 from mlfw.pipeline.build import build_experiment
 from mlfw.transforms import AlbumentationsPipeline
@@ -59,7 +60,7 @@ def make_config(tmp_path: Path) -> ExperimentConfig:
             "tasks": {
                 "label": {
                     "_target_": "classification",
-                    "target_encoder": {"_target_": "label", "column": "label"},
+                    "target_encoder": {"_target_": "label", "column": "label", "classes": ["negative", "positive"]},
                     "metrics": {"accuracy": {"_target_": "MulticlassAccuracy"}},
                 },
             },
@@ -133,16 +134,17 @@ def test_build_supports_isolated_catalog_and_unseeded_albumentations_pipeline(tm
                 "loader": {"batch_size": 2, "num_workers": 0},
             },
             "transforms": {
-                "image": {
-                    "train": [{"_target_": "HorizontalFlip", "p": 0.5}, {"_target_": "ToTensorV2"}],
-                    "val": [{"_target_": "ToTensorV2"}],
+                "train": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "HorizontalFlip", "p": 0.5}, {"_target_": "ToTensorV2"}],
                 },
+                "val": {"_target_": "albumentations", "steps": [{"_target_": "ToTensorV2"}]},
             },
             "model": {"backbone": {"_target_": f"{__name__}._TinyBackbone"}},
             "tasks": {
                 "label": {
                     "_target_": "classification",
-                    "target_encoder": {"_target_": "label", "column": "label"},
+                    "target_encoder": {"_target_": "label", "column": "label", "classes": ["a", "b"]},
                 },
             },
             "training": {
@@ -157,6 +159,90 @@ def test_build_supports_isolated_catalog_and_unseeded_albumentations_pipeline(tm
     isolated = ComponentCatalog()
     built = build_experiment(config, catalog=isolated)
 
-    train_pipeline = built.data._transforms["image"][Stage.TRAIN]
+    train_dataset = built.data.train_dataloader().dataset
+    assert isinstance(train_dataset, TableDataset)
+    train_pipeline = train_dataset._transforms[0]
     assert isinstance(train_pipeline, AlbumentationsPipeline)
     assert train_pipeline.seed is None
+    assert train_pipeline.inputs == ("image",)
+
+
+def test_build_validates_components_before_loading_data(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.data.source = config.data.source.model_validate({"_target_": "table", "path": tmp_path / "missing.csv"})
+    config.training.optimizer = config.training.optimizer.model_validate({"_target_": "SGD", "lrr": 0.01})
+
+    with pytest.raises(ConfigError, match=r"\[training\.optimizer\].*lrr"):
+        build_experiment(config)
+
+
+def test_build_transforms_binds_shared_separate_and_mask_aligned_pipelines(tmp_path: Path) -> None:
+    from mlfw.data import ImageEncoder, LabelEncoder, MaskEncoder
+    from mlfw.pipeline.bootstrap import load_builtin_packages
+    from mlfw.pipeline.build import _build_transforms
+
+    catalog = ComponentCatalog()
+    load_builtin_packages(catalog)
+    base = make_config(tmp_path)
+
+    # Ambiguous mask across 2 image inputs fails fast
+    two_images = {"left": ImageEncoder("left", root_dir=tmp_path), "right": ImageEncoder("right", root_dir=tmp_path)}
+    ambiguous_mask = {"seg": MaskEncoder("seg", "mask", num_classes=2, root_dir=tmp_path)}
+    with pytest.raises(ConfigError, match="requires explicit 'image_input'"):
+        _build_transforms(base, catalog, two_images, ambiguous_mask)
+
+    # Shared + independent AlbumentationsPipeline binding
+    explicit_mask = {"seg": MaskEncoder("seg", "mask", num_classes=2, root_dir=tmp_path, image_input="left")}
+    cfg_shared = base.model_copy(
+        update={
+            "transforms": base.transforms.model_validate(
+                {
+                    "train": {"_target_": "albumentations", "steps": [{"_target_": "HorizontalFlip", "p": 1.0}]},
+                    "val": [
+                        {
+                            "_target_": "albumentations",
+                            "inputs": ["left"],
+                            "steps": [{"_target_": "Resize", "height": 4, "width": 4}],
+                        },
+                        {
+                            "_target_": "albumentations",
+                            "inputs": ["right"],
+                            "steps": [{"_target_": "Resize", "height": 6, "width": 6}],
+                        },
+                    ],
+                },
+            ),
+        },
+    )
+    bound = _build_transforms(cfg_shared, catalog, two_images, explicit_mask)
+    shared = cast(AlbumentationsPipeline, bound[Stage.TRAIN][0])
+    assert shared.inputs == ("left", "right")
+    assert shared.masks == ("seg",)
+
+    left_pipe, right_pipe = (cast(AlbumentationsPipeline, item) for item in bound[Stage.VAL])
+    assert left_pipe.inputs == ("left",)
+    assert left_pipe.masks == ("seg",)
+    assert right_pipe.inputs == ("right",)
+    assert right_pipe.masks == ()
+
+    # Unknown pipeline input fails fast at build time
+    cfg_bad = base.model_copy(
+        update={
+            "transforms": base.transforms.model_validate(
+                {
+                    "train": {
+                        "_target_": "albumentations",
+                        "inputs": ["missing"],
+                        "steps": [{"_target_": "ToTensorV2"}],
+                    },
+                },
+            ),
+        },
+    )
+    with pytest.raises(ConfigError, match="unknown or non-image"):
+        _build_transforms(
+            cfg_bad,
+            catalog,
+            {"image": ImageEncoder("img")},
+            {"y": LabelEncoder("y", "label", classes=["a", "b"])},
+        )

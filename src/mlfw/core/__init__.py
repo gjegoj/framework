@@ -11,7 +11,7 @@ from mlfw.core.entities import (
     TargetInfo,
     TaskContext,
 )
-from mlfw.core.errors import ConfigError, DataError, FrameworkError, RegistryError
+from mlfw.core.errors import ConfigError, DataError, FrameworkError, ModelError, RegistryError
 from mlfw.core.ports import (
     DataSource,
     ExperimentTracker,
@@ -19,7 +19,6 @@ from mlfw.core.ports import (
     Model,
     SampleTransform,
     SpatialMaskTarget,
-    SplitAwareTarget,
     SplitStrategy,
     TargetEncoder,
 )
@@ -43,6 +42,7 @@ __all__ = [
     "InputInfo",
     "Modality",
     "Model",
+    "ModelError",
     "ModelOutput",
     "Registry",
     "RegistryError",
@@ -50,7 +50,6 @@ __all__ = [
     "Sample",
     "SampleTransform",
     "SpatialMaskTarget",
-    "SplitAwareTarget",
     "SplitStrategy",
     "Stage",
     "TargetEncoder",

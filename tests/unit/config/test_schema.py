@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from mlfw.config import (
     ComponentConfig,
+    DataConfig,
     ExperimentConfig,
     LoaderConfig,
     SchedulerConfig,
@@ -94,8 +95,9 @@ data:
   split: null
   inputs: { image: { _target_: image, column: image_path } }
 transforms:
-  image:
-    train:
+  train:
+    _target_: albumentations
+    steps:
       - _target_: Resize
         height: ${vars.size}
         width: ${vars.size}
@@ -163,11 +165,11 @@ training:
     validate_experiment_components(config, _validation_catalog())
 
 
-def test_load_config_rejects_unknown_transform_input_key(
+def test_load_config_rejects_unknown_transform_stage_key(
     write_yaml: Callable[[str, str], Path],
 ) -> None:
-    bad_path = write_yaml("bad_transforms.yaml", _experiment_yaml(transforms="  img:\n    train: []"))
-    with pytest.raises(ConfigError, match="Transform input keys"):
+    bad_path = write_yaml("bad_transforms.yaml", _experiment_yaml(transforms="  training: []"))
+    with pytest.raises(ConfigError, match="training"):
         load_config(bad_path)
 
 
@@ -210,20 +212,6 @@ def test_validate_experiment_components_rejects_invalid_components(
         validate_experiment_components(load_config(cfg_path), catalog)
 
 
-@pytest.mark.parametrize(
-    ("field_name", "bad_value"),
-    [
-        ("precision", "bf16"),
-        ("precision", "fp8"),
-        ("accelerator", "quantum"),
-    ],
-)
-def test_training_config_rejects_invalid_precision_and_accelerator(field_name: str, bad_value: str) -> None:
-    payload: dict[str, object] = {"optimizer": {"_target_": "AdamW"}, field_name: bad_value}
-    with pytest.raises(ValidationError):
-        TrainingConfig.model_validate(payload)
-
-
 def test_validate_experiment_components_honors_registry_injected_params(
     write_yaml: Callable[[str, str], Path],
 ) -> None:
@@ -243,18 +231,37 @@ def test_validate_experiment_components_honors_registry_injected_params(
 
 
 def test_loader_and_training_configs_forward_extra_kwargs_and_refuse_owned_or_settled() -> None:
-    loader = LoaderConfig.model_validate({"batch_size": 16, "drop_last": True, "prefetch_factor": 2})
-    assert loader.params() == {"drop_last": True, "prefetch_factor": 2}
+    loader = LoaderConfig.model_validate(
+        {"batch_size": 16, "drop_last": True, "prefetch_factor": 2, "persistent_workers": True},
+    )
+    assert loader.params() == {"drop_last": True, "prefetch_factor": 2, "persistent_workers": True}
+    assert loader.dataloader_kwargs() == {
+        "batch_size": 16,
+        "num_workers": 4,
+        "pin_memory": True,
+        "drop_last": True,
+        "prefetch_factor": 2,
+        "persistent_workers": True,
+    }
 
     training = TrainingConfig.model_validate(
         {
             "optimizer": {"_target_": "AdamW"},
+            "precision": "bf16-mixed",
+            "accelerator": "gpu",
             "gradient_clip_val": 1.0,
             "limit_train_batches": 0.5,
             "enable_progress_bar": True,
         },
     )
-    assert training.params() == {"limit_train_batches": 0.5, "enable_progress_bar": True}
+    assert training.params() == {
+        "precision": "bf16-mixed",
+        "accelerator": "gpu",
+        "gradient_clip_val": 1.0,
+        "limit_train_batches": 0.5,
+        "enable_progress_bar": True,
+    }
+    assert training.trainer_kwargs()["precision"] == "bf16-mixed"
     assert training.trainer_kwargs()["gradient_clip_val"] == 1.0
     assert training.trainer_kwargs()["enable_progress_bar"] is True
     assert training.trainer_kwargs()["enable_model_summary"] is False
@@ -265,3 +272,27 @@ def test_loader_and_training_configs_forward_extra_kwargs_and_refuse_owned_or_se
         TrainingConfig.model_validate({"optimizer": {"_target_": "AdamW"}, "callbacks": []})
     with pytest.raises(ValidationError, match="default_root_dir"):
         TrainingConfig.model_validate({"optimizer": {"_target_": "AdamW"}, "default_root_dir": "out"})
+
+
+@pytest.mark.parametrize("valid_cap", [None, 1, 64, 0.25, 1.0])
+def test_data_config_accepts_int_and_fraction_max_samples(valid_cap: int | float | None) -> None:
+    cfg = DataConfig.model_validate(
+        {
+            "source": {"_target_": "table", "path": "train.csv"},
+            "inputs": {"image": {"_target_": "image", "column": "img"}},
+            "max_samples": valid_cap,
+        },
+    )
+    assert cfg.max_samples == valid_cap
+
+
+@pytest.mark.parametrize("bad_cap", [0, -1, 0.0, -0.2, 1.5, float("nan"), True, False])
+def test_data_config_rejects_invalid_max_samples(bad_cap: object) -> None:
+    with pytest.raises(ValidationError):
+        DataConfig.model_validate(
+            {
+                "source": {"_target_": "table", "path": "train.csv"},
+                "inputs": {"image": {"_target_": "image", "column": "img"}},
+                "max_samples": bad_cap,
+            },
+        )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -11,21 +11,39 @@ from torch import nn
 from torch.optim import Optimizer
 from torch.optim.optimizer import ParamsT
 
-from mlfw.config import ComponentConfig, ExperimentConfig, instantiate, instantiate_with_context
-from mlfw.core import CATALOG, Category, ComponentCatalog, ConfigError, DatasetInfo, Geometry, SampleTransform, Stage
-from mlfw.data import TableDataModule
+from mlfw.config import (
+    ComponentConfig,
+    ExperimentConfig,
+    instantiate,
+    instantiate_with_context,
+    validate_experiment_components,
+)
+from mlfw.core import (
+    CATALOG,
+    Category,
+    ComponentCatalog,
+    ConfigError,
+    DatasetInfo,
+    Geometry,
+    InputEncoder,
+    ModelError,
+    SampleTransform,
+    SpatialMaskTarget,
+    Stage,
+    TargetEncoder,
+)
+from mlfw.data import prepare_table_data
 from mlfw.models import CompositeModel
 from mlfw.pipeline.bootstrap import load_builtin_packages
 from mlfw.tasks import Objective
-from mlfw.training import TrainingModule
-from mlfw.transforms import AlbumentationsPipeline
+from mlfw.training import TrainingData, TrainingModule
 
 
 @dataclass(slots=True)
 class BuiltExperiment:
     """Concrete objects assembled for one experiment run."""
 
-    data: TableDataModule
+    data: TrainingData
     training_module: TrainingModule
     callbacks: list[Callback]
 
@@ -41,7 +59,60 @@ def _reject_unsupported(config: ExperimentConfig) -> None:
         raise ConfigError("Model export is not supported in this pipeline yet.")
 
 
-def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> TableDataModule:
+def _group_masks_by_image_input(
+    inputs: Mapping[str, InputEncoder],
+    targets: Mapping[str, TargetEncoder],
+) -> dict[str, tuple[str, ...]]:
+    image_inputs = [name for name, encoder in inputs.items() if encoder.geometry is Geometry.IMAGE]
+    masks_by_image: dict[str, list[str]] = {}
+
+    for target_name, encoder in targets.items():
+        if encoder.geometry is not Geometry.MASK:
+            continue
+        target_image = encoder.image_input if isinstance(encoder, SpatialMaskTarget) else None
+        if target_image is None:
+            if len(image_inputs) != 1:
+                raise ConfigError(
+                    f"Mask target '{target_name}' requires explicit 'image_input' when dataset has "
+                    f"{len(image_inputs)} image inputs ({image_inputs}).",
+                )
+            target_image = image_inputs[0]
+        elif target_image not in image_inputs:
+            raise ConfigError(
+                f"Mask target '{target_name}' references unknown or non-image input '{target_image}'; "
+                f"available image inputs: {image_inputs}.",
+            )
+        masks_by_image.setdefault(target_image, []).append(target_name)
+
+    return {image_key: tuple(mask_keys) for image_key, mask_keys in masks_by_image.items()}
+
+
+def _build_transforms(
+    config: ExperimentConfig,
+    catalog: ComponentCatalog,
+    inputs: Mapping[str, InputEncoder],
+    targets: Mapping[str, TargetEncoder],
+) -> dict[str, tuple[SampleTransform, ...]]:
+    image_inputs = tuple(name for name, encoder in inputs.items() if encoder.geometry is Geometry.IMAGE)
+    masks_by_image = _group_masks_by_image_input(inputs, targets)
+    registry = catalog.registry(Category.TRANSFORMS)
+
+    transforms: dict[str, tuple[SampleTransform, ...]] = {}
+    for stage in Stage:
+        declared = getattr(config.transforms, stage.value)
+        if declared is None:
+            continue
+        items = (declared,) if isinstance(declared, ComponentConfig) else declared
+        resolved: list[SampleTransform] = []
+        for item in items:
+            transform = instantiate(item, registry)
+            bind = getattr(transform, "bind", None)
+            resolved.append(bind(image_inputs, masks_by_image) if callable(bind) else transform)
+        transforms[stage.value] = tuple(resolved)
+    return transforms
+
+
+def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> TrainingData:
     source = instantiate(config.data.source, catalog.registry(Category.SOURCES))
     inputs = {
         name: instantiate(encoder, catalog.registry(Category.INPUTS)) for name, encoder in config.data.inputs.items()
@@ -57,30 +128,22 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> TableDat
         if config.data.loader.sampler is not None
         else None
     )
+    transforms = _build_transforms(config, catalog, inputs, targets)
 
-    transforms: dict[str, dict[str, SampleTransform | Sequence[SampleTransform]]] = {}
-    for input_name, transform_config in config.transforms.items():
-        stage_transforms: dict[str, SampleTransform | Sequence[SampleTransform]] = {}
-        is_image = inputs[input_name].geometry is Geometry.IMAGE
-        for stage in Stage:
-            declarations = getattr(transform_config, stage.value)
-            if declarations is None:
-                continue
-            steps = [instantiate(step, catalog.registry(Category.TRANSFORMS)) for step in declarations]
-            stage_transforms[stage.value] = AlbumentationsPipeline(steps) if is_image else steps
-        transforms[input_name] = stage_transforms
-
-    loader = config.data.loader
-    return TableDataModule(
+    prepared = prepare_table_data(
         source,
         inputs=inputs,
         targets=targets,
         split=split,
         transforms=transforms,
-        batch_size=loader.batch_size,
-        loader_kwargs=loader.dataloader_kwargs(),
         sampler=sampler,
         max_samples=config.data.max_samples,
+    )
+    return TrainingData(
+        prepared.datasets,
+        info=prepared.info,
+        train_sampler=prepared.train_sampler,
+        **config.data.loader.dataloader_kwargs(),
     )
 
 
@@ -88,7 +151,7 @@ def _build_backbone(config: ExperimentConfig, catalog: ComponentCatalog) -> tupl
     backbone = instantiate(config.model.backbone, catalog.registry(Category.BACKBONES))
     num_features = getattr(backbone, "num_features", None)
     if isinstance(num_features, bool) or not isinstance(num_features, int) or num_features <= 0:
-        raise ConfigError("Model backbone must expose a positive integer 'num_features'.")
+        raise ModelError("Model backbone must expose a positive integer 'num_features'.")
     return backbone, num_features
 
 
@@ -176,11 +239,11 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CA
     """Build data, model, objectives, metrics, optimization factories, and callbacks."""
     _reject_unsupported(config)
     load_builtin_packages(catalog)
+    validate_experiment_components(config, catalog)
 
     data = _build_data(config, catalog)
-    dataset_info = data.prepare()
     backbone, num_features = _build_backbone(config, catalog)
-    objectives, heads, metrics = _build_tasks_and_heads(config, catalog, dataset_info, num_features)
+    objectives, heads, metrics = _build_tasks_and_heads(config, catalog, data.dataset_info, num_features)
 
     input_name = next(iter(config.data.inputs))
     model = CompositeModel(backbone, heads, input_name=input_name)

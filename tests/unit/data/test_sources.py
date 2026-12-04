@@ -57,72 +57,89 @@ def test_table_source_loads_presplit_mapping(tmp_path: Path) -> None:
     assert loaded["val"]["x"].tolist() == [3]
 
 
-def test_table_source_dispatches_parquet_and_forwards_read_kwargs(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pq_path = tmp_path / "data.parquet"
-    pq_path.write_bytes(b"PAR1")
-    recorded: dict[str, Any] = {}
+def test_table_source_forwards_pandas_kwargs_directly(tmp_path: Path) -> None:
+    csv_path = tmp_path / "semicolon.csv"
+    csv_path.write_text("id;label\n01;cat\n02;dog\n", encoding="utf-8")
 
-    def _fake_read_parquet(path: Path, **kwargs: Any) -> pd.DataFrame:
-        recorded["path"] = path
-        recorded["kwargs"] = kwargs
-        return pd.DataFrame({"col": [10]})
-
-    monkeypatch.setattr(pd, "read_parquet", _fake_read_parquet)
-
-    loaded = TableSource(pq_path, read_kwargs={"columns": ["col"]}).load()
+    loaded = TableSource(csv_path, sep=";", dtype={"id": str}, encoding="utf-8").load()
     assert isinstance(loaded, pd.DataFrame)
-    assert loaded["col"].tolist() == [10]
-    assert recorded == {"path": pq_path, "kwargs": {"columns": ["col"]}}
+    assert loaded.to_dict(orient="records") == [
+        {"id": "01", "label": "cat"},
+        {"id": "02", "label": "dog"},
+    ]
 
 
-def test_table_source_wraps_missing_parquet_engine_into_config_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pq_path = tmp_path / "data.parquet"
-    pq_path.write_bytes(b"PAR1")
+def test_table_source_wraps_invalid_reader_kwargs_and_parse_errors(tmp_path: Path) -> None:
+    json_path = tmp_path / "data.json"
+    json_path.write_text('[{"a": 1}]', encoding="utf-8")
+    with pytest.raises(ConfigError, match="Invalid read kwargs"):
+        TableSource(json_path, sep=";").load()
 
-    def _raise_import_error(path: Path, **kwargs: Any) -> pd.DataFrame:
-        raise ImportError("Unable to find a usable engine")
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_text("", encoding="utf-8")
+    with pytest.raises(DataError, match="Failed to read table"):
+        TableSource(empty_csv).load()
 
-    monkeypatch.setattr(pd, "read_parquet", _raise_import_error)
-
-    with pytest.raises(ConfigError, match="pyarrow"):
-        TableSource(pq_path).load()
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(DataError, match="Failed to read table"):
+        TableSource(bad_json).load()
 
 
 @pytest.mark.parametrize(
     ("bad_path", "msg_fragment"),
     [
+        ("", "empty"),
+        ("   ", "empty"),
+        (["   "], "empty"),
         ([], "empty"),
         ({}, "empty"),
         ({"train": []}, "empty"),
         ({"": "train.csv"}, "empty"),
+        (b"train.csv", "expected path"),
+        ([123], "expected path"),
     ],
 )
-def test_table_source_rejects_empty_path_inputs(bad_path: Any, msg_fragment: str) -> None:
+def test_table_source_rejects_invalid_path_inputs(bad_path: Any, msg_fragment: str) -> None:
     with pytest.raises(ConfigError, match=msg_fragment):
         TableSource(bad_path)
 
 
-def test_table_source_distinguishes_missing_file_and_unsupported_extension(tmp_path: Path) -> None:
+def test_table_source_distinguishes_missing_or_directory_and_unsupported_extension(tmp_path: Path) -> None:
     with pytest.raises(DataError, match="does not exist"):
         TableSource(tmp_path / "missing.csv").load()
 
-    bad_ext = tmp_path / "data.xlsx"
-    bad_ext.write_text("dummy", encoding="utf-8")
-    with pytest.raises(ConfigError, match="Unsupported table file extension"):
-        TableSource(bad_ext).load()
+    with pytest.raises(DataError, match="not a file"):
+        TableSource(tmp_path).load()
+
+    for suffix in (".xlsx", ".parquet", ".ndjson"):
+        bad_ext = tmp_path / f"data{suffix}"
+        bad_ext.write_text("dummy", encoding="utf-8")
+        with pytest.raises(ConfigError, match="Unsupported table file extension"):
+            TableSource(bad_ext).load()
 
 
-def test_cap_frame_samples_deterministically_across_sorted_classes() -> None:
+def test_cap_frame_samples_deterministically_by_count_and_fraction() -> None:
     sorted_frame = pd.DataFrame({"label": ["a"] * 10 + ["b"] * 10})
+
     capped_a = cap_frame(sorted_frame, 6)
     capped_b = cap_frame(sorted_frame, 6)
-
     assert len(capped_a) == 6
     assert capped_a["label"].tolist() == capped_b["label"].tolist()
     assert set(capped_a["label"]) == {"a", "b"}
+
+    frac_a = cap_frame(sorted_frame, 0.25)
+    frac_b = cap_frame(sorted_frame, 0.25)
+    assert len(frac_a) == 5
+    assert frac_a["label"].tolist() == frac_b["label"].tolist()
+
+    assert len(cap_frame(sorted_frame, 1.0)) == 20
+    assert len(cap_frame(sorted_frame, 0.001)) == 1
+    assert len(cap_frame(sorted_frame.iloc[:0], 0.5)) == 0
+
+
+@pytest.mark.parametrize("bad_cap", [0, -5, 0.0, -0.5, 1.5, float("nan"), float("inf"), True, False])
+def test_cap_frame_rejects_invalid_max_samples(bad_cap: Any) -> None:
+    frame = pd.DataFrame({"label": ["a", "b"]})
+    with pytest.raises(ConfigError, match="max_samples"):
+        cap_frame(frame, bad_cap)

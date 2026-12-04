@@ -1,10 +1,9 @@
-"""Dataset loading, splitting, encoders, samplers, and Lightning DataModule."""
+"""Dataset loading, splitting, encoders, samplers, and tabular data preparation."""
 
-from mlfw.data.datamodule import TableDataModule
 from mlfw.data.dataset import TableDataset, collate_batch
 from mlfw.data.encoders import (
-    ClassIndexedTarget,
     ContinuousEncoder,
+    IdentityEncoder,
     ImageEncoder,
     LabelEncoder,
     MaskEncoder,
@@ -12,25 +11,27 @@ from mlfw.data.encoders import (
     TargetEncoder,
     TextEncoder,
     input_registry,
+    single_threaded_cv2,
     target_registry,
 )
+from mlfw.data.prepare import PreparedData, prepare_table_data
 from mlfw.data.samplers import TrainSampler, WeightedClassSampler, sampler_registry
 from mlfw.data.sources import CAP_SEED, TableSource, cap_frame, source_registry
 from mlfw.data.splits import ColumnSplit, GroupSplit, RandomSplit, StratifiedSplit, split_registry
 
 __all__ = [
     "CAP_SEED",
-    "ClassIndexedTarget",
     "ColumnSplit",
     "ContinuousEncoder",
     "GroupSplit",
+    "IdentityEncoder",
     "ImageEncoder",
     "LabelEncoder",
     "MaskEncoder",
     "MultilabelEncoder",
+    "PreparedData",
     "RandomSplit",
     "StratifiedSplit",
-    "TableDataModule",
     "TableDataset",
     "TableSource",
     "TargetEncoder",
@@ -40,7 +41,9 @@ __all__ = [
     "cap_frame",
     "collate_batch",
     "input_registry",
+    "prepare_table_data",
     "sampler_registry",
+    "single_threaded_cv2",
     "source_registry",
     "split_registry",
     "target_registry",

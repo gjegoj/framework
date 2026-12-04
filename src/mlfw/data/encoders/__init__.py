@@ -1,13 +1,15 @@
 """Input and target encoders for tabular vision and multimodal datasets."""
 
 from mlfw.data.encoders.base import (
-    ClassIndexedTarget,
+    ClassVocabulary,
     TargetEncoder,
     input_registry,
+    single_threaded_cv2,
     target_registry,
     to_contiguous_tensor,
 )
 from mlfw.data.encoders.continuous import ContinuousEncoder
+from mlfw.data.encoders.identity import IdentityEncoder
 from mlfw.data.encoders.image import ImageEncoder
 from mlfw.data.encoders.label import LabelEncoder
 from mlfw.data.encoders.mask import MaskEncoder
@@ -15,8 +17,9 @@ from mlfw.data.encoders.multilabel import MultilabelEncoder
 from mlfw.data.encoders.text import TextEncoder
 
 __all__ = [
-    "ClassIndexedTarget",
+    "ClassVocabulary",
     "ContinuousEncoder",
+    "IdentityEncoder",
     "ImageEncoder",
     "LabelEncoder",
     "MaskEncoder",
@@ -24,6 +27,7 @@ __all__ = [
     "TargetEncoder",
     "TextEncoder",
     "input_registry",
+    "single_threaded_cv2",
     "target_registry",
     "to_contiguous_tensor",
 ]

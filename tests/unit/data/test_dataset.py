@@ -10,7 +10,7 @@ import pytest
 import torch
 from PIL import Image
 
-from mlfw.core import DataError, Sample
+from mlfw.core import ConfigError, DataError, Sample
 from mlfw.data.dataset import TableDataset, collate_batch
 from mlfw.data.encoders import ImageEncoder, LabelEncoder, MaskEncoder, TextEncoder
 from mlfw.transforms import AlbumentationsPipeline
@@ -29,7 +29,7 @@ def test_table_dataset_transforms_image_and_canonical_masks_in_lockstep(tmp_path
     mask_encoder = MaskEncoder(name="seg", column="mask", num_classes=2, root_dir=tmp_path)
     mask_encoder.fit(frame)
 
-    pipeline = AlbumentationsPipeline([albumentations.HorizontalFlip(p=1.0)]).bind("photo", ("seg",))
+    pipeline = AlbumentationsPipeline([albumentations.HorizontalFlip(p=1.0)]).bind(("photo",), {"photo": ("seg",)})
     dataset = TableDataset(
         frame,
         inputs={"photo": ImageEncoder("img", root_dir=tmp_path)},
@@ -61,7 +61,7 @@ def test_collate_batch_stacks_tensors_and_preserves_text_and_meta(tmp_path: Path
             "sample_id": ["s0", "s1"],
         },
     )
-    label_encoder = LabelEncoder(name="label", column="label")
+    label_encoder = LabelEncoder(name="label", column="label", classes=["a", "b"])
     label_encoder.fit(frame)
 
     dataset = TableDataset(
@@ -96,3 +96,63 @@ def test_table_dataset_transforms_non_image_sample_without_image_assumptions() -
 
     sample = dataset[0]
     assert sample.inputs["caption"] == "HELLO WORLD"
+
+
+def test_collate_batch_stacks_nested_tensor_mappings() -> None:
+    samples = [
+        Sample(
+            inputs={"text": {"input_ids": torch.tensor([1, 2, 3]), "attention_mask": torch.tensor([1, 1, 0])}},
+            targets={"y": torch.tensor(0)},
+        ),
+        Sample(
+            inputs={"text": {"input_ids": torch.tensor([4, 5, 6]), "attention_mask": torch.tensor([1, 1, 1])}},
+            targets={"y": torch.tensor(1)},
+        ),
+    ]
+
+    batch = collate_batch(samples)
+    assert batch.inputs["text"]["input_ids"].tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert batch.inputs["text"]["attention_mask"].tolist() == [[1, 1, 0], [1, 1, 1]]
+    assert batch.targets["y"].tolist() == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("samples", "match"),
+    [
+        (
+            [Sample(inputs={"a": torch.zeros(2)}), Sample(inputs={"a": torch.zeros(2), "b": torch.zeros(2)})],
+            r"inputs keys \['b'\]",
+        ),
+        (
+            [Sample(inputs={"img": torch.zeros(3, 4, 4)}), Sample(inputs={"img": torch.zeros(3, 8, 8)})],
+            r"Cannot stack 'img'",
+        ),
+        (
+            [Sample(inputs={"x": torch.zeros(2)}, targets={"y": "not_a_tensor"})],
+            r"Target 'y' must encode to Tensor",
+        ),
+    ],
+)
+def test_collate_batch_rejects_mismatched_keys_shapes_and_non_tensor_targets(
+    samples: list[Sample],
+    match: str,
+) -> None:
+    with pytest.raises(DataError, match=match):
+        collate_batch(samples)
+
+
+def test_table_dataset_rejects_missing_meta_columns_and_preserves_transform_added_targets() -> None:
+    frame = pd.DataFrame({"caption": ["hello"]})
+    with pytest.raises(ConfigError, match="meta_columns"):
+        TableDataset(frame, inputs={"caption": TextEncoder("caption")}, targets={}, meta_columns=("missing_col",))
+
+    def add_rotation_target(sample: Sample) -> Sample:
+        return replace(sample, targets={**sample.targets, "rotation": torch.tensor(2)})
+
+    dataset = TableDataset(
+        frame,
+        inputs={"caption": TextEncoder("caption")},
+        targets={},
+        transforms=(add_rotation_target,),
+    )
+    assert dataset[0].targets["rotation"].item() == 2

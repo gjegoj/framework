@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
 
-from mlfw.config import inspect_callable
+from mlfw.config import inspect_callable, load_config, validate_experiment_components
 from mlfw.core import Category, ComponentCatalog, RegistryError
 from mlfw.pipeline.bootstrap import load_builtin_packages
 
@@ -44,6 +46,7 @@ def test_load_builtin_packages_populates_fresh_isolated_catalog() -> None:
     assert catalog.registry(Category.OPTIMIZERS).get("AdamW") is not None
     assert catalog.registry(Category.SCHEDULERS).get("CosineAnnealingLR") is not None
     assert catalog.registry(Category.CALLBACKS).get("ModelCheckpoint") is not None
+    assert catalog.registry(Category.TRANSFORMS).get("albumentations") is not None
     assert catalog.registry(Category.TRANSFORMS).get("OneOf") is not None
 
 
@@ -86,3 +89,14 @@ def test_timm_backbone_introspection_does_not_leak_partial_docstring() -> None:
     summary = inspect_callable(catalog.registry(Category.BACKBONES).get("timm"))
     assert summary.description
     assert not summary.description.startswith("partial(")
+
+
+def test_shipped_configs_load_and_validate_against_builtin_catalog() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    config_files = sorted((repo_root / "configs").glob("*.yaml"))
+    assert config_files
+
+    catalog = ComponentCatalog()
+    load_builtin_packages(catalog)
+    for config_path in config_files:
+        validate_experiment_components(load_config(config_path), catalog)

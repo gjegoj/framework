@@ -1,8 +1,8 @@
-"""Unified class label encoder supporting closed-set classification and open-set metric learning."""
+"""Closed-set class label target encoder backed by an explicit class vocabulary."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 import pandas as pd
@@ -10,20 +10,32 @@ import torch
 
 from mlfw.core import ConfigError, DataError, TargetInfo
 from mlfw.data.encoders.base import (
+    ClassVocabulary,
     TargetEncoder,
+    build_class_lookup,
     is_missing,
-    normalize_explicit_classes,
+    normalize_label,
     require_columns,
+    resolve_classes,
     target_registry,
+    validate_column,
 )
 
 
 @target_registry.register("label")
 class LabelEncoder(TargetEncoder):
-    """Encodes class labels into `int64` class indices (mapping missing cells to `ignore_index`).
+    """Encodes closed-set class labels into ``int64`` indices against an explicit vocabulary.
 
-    When `open_set=True` (metric learning / ReID), `prepare_split` deterministically interns
-    unseen evaluation labels above the learned training indices without mutating `TargetInfo`.
+    Cells may contain either a declared class name or its integer index. Missing cells map to
+    ``ignore_index`` when set, or raise ``DataError`` when ``ignore_index`` is ``None``.
+
+    Args:
+        name (str): Task name injected by the registry.
+        column (str): Table column containing class labels.
+        classes (Sequence[str] | Mapping[int, str] | str | Path): Ordered class names, contiguous
+            ``0..N-1`` index mapping, or path to a file with one class name per line.
+        ignore_index (int | None): Index emitted for missing cells; set ``None`` to forbid missing
+            labels. Defaults to ``-100``.
     """
 
     def __init__(
@@ -31,95 +43,66 @@ class LabelEncoder(TargetEncoder):
         name: str,
         column: str,
         *,
-        classes: Sequence[str] | None = None,
-        ignore_index: int = -100,
-        open_set: bool = False,
+        classes: ClassVocabulary,
+        ignore_index: int | None = -100,
     ) -> None:
+        context = f"LabelEncoder '{name}'"
         self.name = name
-        self.column = column
+        self.column = validate_column(column, context=context)
+        if ignore_index is not None and (isinstance(ignore_index, bool) or not isinstance(ignore_index, int)):
+            raise ConfigError(f"{context}: 'ignore_index' must be an int or None, got {ignore_index!r}.")
         self.ignore_index = ignore_index
-        self.open_set = open_set
-        self._explicit_classes = normalize_explicit_classes(classes, context=f"LabelEncoder '{name}'")
-        self._classes: tuple[str, ...] = ()
-        self._class_to_idx: dict[str, int] = {}
-        self._eval_to_idx: dict[str, int] = {}
+        self._classes = resolve_classes(classes, context=context)
+        self._lookup = build_class_lookup(self._classes)
 
     def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
-        """Fit closed or learned training vocabulary strictly from `train_frame`."""
-        require_columns(train_frame, (self.column,), context=f"LabelEncoder '{self.name}'")
-
-        if self._explicit_classes is not None:
-            resolved = self._explicit_classes
-        else:
-            unique_vals = sorted({str(val) for val in train_frame[self.column].tolist() if not is_missing(val)})
-            if not unique_vals:
-                raise DataError(f"LabelEncoder '{self.name}': no non-missing classes found in training split.")
-            resolved = tuple(unique_vals)
-
-        self._classes = resolved
-        self._class_to_idx = {label: idx for idx, label in enumerate(resolved)}
-        self._eval_to_idx = {}
+        """Validate ``train_frame`` against the declared vocabulary and return ``TargetInfo``."""
+        self.validate(train_frame)
         return TargetInfo(
             name=self.name,
-            class_names=resolved,
+            class_names=self._classes,
             ignore_index=self.ignore_index,
-            open_set=self.open_set,
         )
 
-    def prepare_split(self, frame: pd.DataFrame) -> None:
-        """Pre-register unseen labels on eval splits when `open_set=True` before workers spawn."""
-        if not self.open_set:
-            return
-        if not self._class_to_idx:
-            raise ConfigError(f"LabelEncoder '{self.name}' must be fitted before prepare_split().")
-        require_columns(frame, (self.column,), context=f"LabelEncoder '{self.name}'")
+    def validate(self, frame: pd.DataFrame) -> None:
+        """Verify every cell in ``frame[self.column]`` belongs to the declared vocabulary."""
+        context = f"LabelEncoder '{self.name}'"
+        require_columns(frame, (self.column,), context=context)
 
-        unseen = sorted(
-            {
-                str(raw)
-                for raw in frame[self.column].tolist()
-                if not is_missing(raw) and str(raw) not in self._class_to_idx and str(raw) not in self._eval_to_idx
-            },
-        )
-        next_idx = len(self._class_to_idx) + len(self._eval_to_idx)
-        for offset, label in enumerate(unseen):
-            self._eval_to_idx[label] = next_idx + offset
+        unknown: set[str] = set()
+        for raw in frame[self.column].tolist():
+            if is_missing(raw):
+                if self.ignore_index is None:
+                    raise DataError(f"{context}: missing label in column '{self.column}'.")
+                continue
+            label = normalize_label(raw)
+            if label not in self._lookup:
+                unknown.add(label)
+
+        if unknown:
+            sample = ", ".join(repr(item) for item in sorted(unknown)[:5])
+            suffix = ", ..." if len(unknown) > 5 else ""
+            raise DataError(
+                f"{context}: unknown class(es) {sample}{suffix} in column '{self.column}'; "
+                f"expected one of {list(self._classes)}.",
+            )
 
     def load(self, row: Mapping[str, Any]) -> Any:
-        """Read raw class cell (preserving missing values for `ignore_index`)."""
+        """Read the raw label cell from ``row``."""
         if self.column not in row:
             raise ConfigError(f"LabelEncoder '{self.name}': column '{self.column}' not found in row.")
         return row[self.column]
 
     def encode(self, value: Any) -> torch.Tensor:
-        """Encode class label into a scalar `int64` tensor, or `ignore_index` if missing."""
+        """Encode one label cell into a scalar ``int64`` tensor."""
         if is_missing(value):
+            if self.ignore_index is None:
+                raise DataError(f"LabelEncoder '{self.name}': missing label in column '{self.column}'.")
             return torch.tensor(self.ignore_index, dtype=torch.long)
-        return torch.tensor(self.lookup_index(value), dtype=torch.long)
-
-    def lookup_index(self, raw: Any) -> int:
-        """Map one non-missing raw label into its fitted (or open-set eval) class index."""
-        if not self._class_to_idx:
-            raise ConfigError(f"LabelEncoder '{self.name}' must be fitted before encoding.")
-        label = str(raw)
-        idx = self._class_to_idx.get(label)
-        if idx is None and self.open_set:
-            idx = self._eval_to_idx.get(label)
+        label = normalize_label(value)
+        idx = self._lookup.get(label)
         if idx is None:
             raise DataError(
                 f"LabelEncoder '{self.name}': unknown class '{label}'; expected one of {list(self._classes)}.",
             )
-        return idx
-
-    def class_indices(self, frame: pd.DataFrame) -> list[int]:
-        """Map every row in `frame` to its integer class index without allocating tensors."""
-        if not self._class_to_idx:
-            raise ConfigError(f"LabelEncoder '{self.name}' must be fitted before computing class indices.")
-        require_columns(frame, (self.column,), context=f"LabelEncoder '{self.name}'")
-
-        indices: list[int] = []
-        for raw in frame[self.column].tolist():
-            if is_missing(raw):
-                raise DataError(f"LabelEncoder '{self.name}': missing label in column '{self.column}'.")
-            indices.append(self.lookup_index(raw))
-        return indices
+        return torch.tensor(idx, dtype=torch.long)

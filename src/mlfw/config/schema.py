@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from enum import StrEnum
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Self
+from typing import Annotated, Any, ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError, model_validator
 
 from mlfw.config.instantiate import ComponentConfig, validate_component
 from mlfw.config.loader import load_raw_config
@@ -16,28 +16,6 @@ from mlfw.core.registry import CATALOG, ComponentCatalog, Registry
 from mlfw.core.taxonomy import Category
 
 PRUNE_NULL_SECTIONS: tuple[str, ...] = (Category.CALLBACKS, Category.EXPORT, Category.TRACKING)
-
-type Precision = Literal[
-    "64-true",
-    "32-true",
-    "16-true",
-    "bf16-true",
-    "16-mixed",
-    "bf16-mixed",
-    "transformer-engine",
-    "transformer-engine-float16",
-]
-type Accelerator = Literal["auto", "cpu", "gpu", "cuda", "mps", "tpu", "hpu"]
-
-
-class LogLevel(StrEnum):
-    """Supported process logging levels."""
-
-    DEBUG = "DEBUG"
-    INFO = "INFO"
-    WARNING = "WARNING"
-    ERROR = "ERROR"
-    CRITICAL = "CRITICAL"
 
 
 class RunConfig(BaseModel):
@@ -48,7 +26,10 @@ class RunConfig(BaseModel):
     name: str = Field(default="experiment", description="Human-readable experiment run name.")
     seed: int = Field(default=42, description="Random seed for Python, NumPy, and PyTorch.")
     output_dir: Path = Field(default=Path("outputs/experiment"), description="Directory for checkpoints and logs.")
-    log_level: LogLevel = Field(default=LogLevel.INFO, description="Minimum console and file logging verbosity.")
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
+        default="INFO",
+        description="Minimum console and file logging verbosity.",
+    )
 
 
 class ForwardSection(BaseModel):
@@ -90,15 +71,14 @@ class LoaderConfig(ForwardSection):
     batch_size: int = Field(default=32, ge=1, description="Number of samples per mini-batch.")
     num_workers: int = Field(default=4, ge=0, description="Subprocess worker count for data loading.")
     pin_memory: bool = Field(default=True, description="Copy tensors into pinned host memory before GPU transfer.")
-    persistent_workers: bool = Field(default=False, description="Keep worker processes alive between epochs.")
     sampler: ComponentConfig | None = Field(default=None, description="Optional custom sampler component.")
 
     def dataloader_kwargs(self) -> dict[str, Any]:
-        """All DataLoader keyword arguments excluding `batch_size` and `sampler`."""
+        """All DataLoader keyword arguments (excluding `sampler`, which is built separately)."""
         return {
+            "batch_size": self.batch_size,
             "num_workers": self.num_workers,
             "pin_memory": self.pin_memory,
-            "persistent_workers": self.persistent_workers,
             **self.params(),
         }
 
@@ -115,22 +95,30 @@ class DataConfig(BaseModel):
     )
     inputs: dict[str, ComponentConfig] = Field(
         min_length=1,
-        description="Named input streams (keys must match keys in `transforms`).",
+        description="Named input streams.",
     )
     loader: LoaderConfig = Field(default_factory=LoaderConfig, description="PyTorch DataLoader settings.")
-    max_samples: int | None = Field(default=None, ge=1, description="Optional cap on samples for quick debug runs.")
+    max_samples: (
+        Annotated[StrictInt, Field(ge=1)] | Annotated[StrictFloat, Field(gt=0.0, le=1.0, allow_inf_nan=False)] | None
+    ) = Field(
+        default=None,
+        description="Optional per-split cap for debug runs: integer row count (>= 1) or fraction in (0.0, 1.0].",
+    )
 
 
-class InputTransformsConfig(BaseModel):
-    """Explicit sample transform pipelines per split for one input stream."""
+type StageTransforms = ComponentConfig | list[ComponentConfig]
+
+
+class TransformsConfig(BaseModel):
+    """Explicit sample transform pipelines per split."""
 
     model_config = ConfigDict(extra="forbid")
 
-    train: list[ComponentConfig] = Field(default_factory=list, description="Ordered transforms applied on train.")
-    val: list[ComponentConfig] = Field(default_factory=list, description="Ordered transforms applied on val.")
-    test: list[ComponentConfig] | None = Field(
+    train: StageTransforms | None = Field(default=None, description="Sample transform(s) applied on train.")
+    val: StageTransforms | None = Field(default=None, description="Sample transform(s) applied on val.")
+    test: StageTransforms | None = Field(
         default=None,
-        description="Test transforms; null reuses val transforms, empty list disables transforms.",
+        description="Sample transform(s) applied on test (use `${transforms.val}` to reuse val).",
     )
 
 
@@ -184,23 +172,10 @@ class TrainingConfig(ForwardSection):
     optimizer: ComponentConfig = Field(description="Optimizer component (`_target_` and optimizer kwargs).")
     scheduler: SchedulerConfig | None = Field(default=None, description="Optional LR scheduler component.")
     max_epochs: int = Field(default=10, ge=1, description="Maximum training epochs.")
-    precision: Precision = Field(default="32-true", description="Trainer numerical precision string.")
-    accelerator: Accelerator = Field(default="auto", description="Compute accelerator ('auto', 'cpu', 'gpu', 'mps').")
-    devices: int | list[int] | str = Field(default="auto", description="Device count, IDs, or 'auto'.")
-    gradient_clip_val: float | None = Field(default=None, gt=0.0, description="Gradient clipping norm threshold.")
-    accumulate_grad_batches: int = Field(default=1, ge=1, description="Gradient accumulation steps.")
 
     def trainer_kwargs(self) -> dict[str, Any]:
         """All Trainer keyword arguments excluding optimizer, scheduler, and framework-owned keys."""
-        kwargs: dict[str, Any] = {
-            "max_epochs": self.max_epochs,
-            "precision": self.precision,
-            "accelerator": self.accelerator,
-            "devices": self.devices,
-            "gradient_clip_val": self.gradient_clip_val,
-            "accumulate_grad_batches": self.accumulate_grad_batches,
-            **self.params(),
-        }
+        kwargs: dict[str, Any] = {"max_epochs": self.max_epochs, **self.params()}
         kwargs.setdefault("enable_progress_bar", False)
         kwargs.setdefault("enable_model_summary", False)
         return kwargs
@@ -213,9 +188,9 @@ class ExperimentConfig(BaseModel):
 
     run: RunConfig = Field(default_factory=RunConfig, description="Run identity and logging settings.")
     data: DataConfig = Field(description="Dataset source, inputs, split, and loader settings.")
-    transforms: dict[str, InputTransformsConfig] = Field(
-        default_factory=dict,
-        description="Per-input transform pipelines keyed by names from `data.inputs`.",
+    transforms: TransformsConfig = Field(
+        default_factory=TransformsConfig,
+        description="Per-split sample transform pipelines.",
     )
     model: ModelConfig = Field(description="Model backbone configuration.")
     tasks: dict[str, TaskConfig] = Field(min_length=1, description="Named training tasks.")
@@ -224,14 +199,16 @@ class ExperimentConfig(BaseModel):
     tracking: dict[str, ComponentConfig] = Field(default_factory=dict, description="Experiment tracking backends.")
     export: dict[str, ComponentConfig] = Field(default_factory=dict, description="Model export targets.")
 
-    @model_validator(mode="after")
-    def _validate_transform_keys(self) -> ExperimentConfig:
-        unknown = sorted(set(self.transforms) - set(self.data.inputs))
-        if unknown:
-            raise ValueError(
-                f"Transform input keys {unknown} do not match declared data.inputs {sorted(self.data.inputs)}.",
-            )
-        return self
+
+def format_config_yaml(config: ExperimentConfig) -> str:
+    """Render a validated `ExperimentConfig` as compact YAML (`default_flow_style=None`)."""
+    rendered = yaml.safe_dump(
+        config.model_dump(mode="json", by_alias=True),
+        default_flow_style=None,
+        sort_keys=False,
+        allow_unicode=True,
+    )
+    return str(rendered)
 
 
 def load_config(path: str | Path, overrides: Sequence[str] | None = None) -> ExperimentConfig:
@@ -245,6 +222,24 @@ def load_config(path: str | Path, overrides: Sequence[str] | None = None) -> Exp
         return ExperimentConfig.model_validate(raw)
     except ValidationError as exc:
         raise ConfigError(f"Configuration validation failed for '{path}':\n{exc}") from exc
+
+
+def _iter_transform_slots(transforms: TransformsConfig) -> list[tuple[str, Category, ComponentConfig]]:
+    slots: list[tuple[str, Category, ComponentConfig]] = []
+    for split_name, declared in (
+        ("train", transforms.train),
+        ("val", transforms.val),
+        ("test", transforms.test),
+    ):
+        if declared is None:
+            continue
+        if isinstance(declared, ComponentConfig):
+            slots.append((f"transforms.{split_name}", Category.TRANSFORMS, declared))
+        else:
+            slots.extend(
+                (f"transforms.{split_name}[{idx}]", Category.TRANSFORMS, comp) for idx, comp in enumerate(declared)
+            )
+    return slots
 
 
 def _iter_component_slots(config: ExperimentConfig) -> list[tuple[str, Category, ComponentConfig]]:
@@ -261,17 +256,7 @@ def _iter_component_slots(config: ExperimentConfig) -> list[tuple[str, Category,
         slots.append(("training.scheduler", Category.SCHEDULERS, config.training.scheduler))
 
     slots.extend((f"data.inputs.{name}", Category.INPUTS, comp) for name, comp in config.data.inputs.items())
-
-    for input_name, transforms_cfg in config.transforms.items():
-        for split_name, steps in (
-            ("train", transforms_cfg.train),
-            ("val", transforms_cfg.val),
-            ("test", transforms_cfg.test or ()),
-        ):
-            slots.extend(
-                (f"transforms.{input_name}.{split_name}[{idx}]", Category.TRANSFORMS, comp)
-                for idx, comp in enumerate(steps)
-            )
+    slots.extend(_iter_transform_slots(config.transforms))
 
     for task_name, task_cfg in config.tasks.items():
         slots.append((f"tasks.{task_name}", Category.TASKS, task_cfg))

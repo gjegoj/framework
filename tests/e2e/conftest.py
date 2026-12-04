@@ -36,19 +36,20 @@ def classification_config(tmp_path: Path) -> Callable[[], Path]:
                 "loader": {"batch_size": 4, "num_workers": 0, "pin_memory": False},
             },
             "transforms": {
-                "image": {
-                    stage: [
+                stage: {
+                    "_target_": "albumentations",
+                    "steps": [
                         {"_target_": "Normalize", "mean": [0.0, 0.0, 0.0], "std": [1.0, 1.0, 1.0]},
                         {"_target_": "ToTensorV2"},
-                    ]
-                    for stage in ("train", "val")
-                },
+                    ],
+                }
+                for stage in ("train", "val", "test")
             },
             "model": {"backbone": {"_target_": "timm", "model_name": "resnet18", "pretrained": False}},
             "tasks": {
                 "shade": {
                     "_target_": "classification",
-                    "target_encoder": {"_target_": "label", "column": "label"},
+                    "target_encoder": {"_target_": "label", "column": "label", "classes": ["dark", "bright"]},
                     "metrics": {"accuracy": {"_target_": "MulticlassAccuracy"}},
                 },
             },

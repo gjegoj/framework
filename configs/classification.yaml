@@ -1,64 +1,70 @@
-run:
-  name: image-classification
+# Image classification baseline config.
+#
+# Quick start on mock data:
+#   uv run python scripts/make_mock_data.py
+#   uv run mlfw validate configs/classification.yaml
+#   uv run mlfw train configs/classification.yaml
+#
+# Quick run on local Oxford-IIIT Pet subset:
+#   uv run mlfw train configs/classification.yaml \
+#     data.source.path=data/pet/data.csv data.inputs.image.root_dir=null \
+#     vars.target_column=species data.max_samples=64 vars.epochs=2 vars.image_size=64
+
+vars:
+  exp_name: image-classification
+  target_column: label
+  image_size: 128
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+  batch_size: 16
+  num_workers: 0
+  epochs: 3
+  lr: 0.0003
   seed: 42
-  output_dir: outputs/image-classification
+
+run: { name: "${vars.exp_name}", seed: "${vars.seed}", output_dir: "outputs/${vars.exp_name}" }
 
 data:
-  source:
-    _target_: table
-    path:
-      train: data/train.csv
-      val: data/val.csv
-      test: data/test.csv
+  source: { _target_: table, path: data/mock/data.csv }
+  split: { _target_: stratified, column: "${vars.target_column}", val_size: 0.2, test_size: 0.2, seed: "${vars.seed}" }
   inputs:
-    image:
-      _target_: image
-      column: image_path
-      root_dir: data/images
-  loader:
-    batch_size: 32
-    num_workers: 4
+    image: { _target_: image, column: image_path, root_dir: data/mock }
+  loader: { batch_size: "${vars.batch_size}", num_workers: "${vars.num_workers}" }
 
 transforms:
-  image:
-    train: &eval_transforms
-      - _target_: Normalize
-        mean: [0.485, 0.456, 0.406]
-        std: [0.229, 0.224, 0.225]
-      - _target_: ToTensorV2
-    val: *eval_transforms
+  train:
+    _target_: albumentations
+    steps:
+      - { _target_: Resize, height: "${vars.image_size}", width: "${vars.image_size}" }
+      - { _target_: HorizontalFlip, p: 0.5 }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  val:
+    _target_: albumentations
+    steps:
+      - { _target_: Resize, height: "${vars.image_size}", width: "${vars.image_size}" }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  test: ${transforms.val}
 
 model:
-  backbone:
-    _target_: timm
-    model_name: resnet18
-    pretrained: false
+  backbone: { _target_: timm, model_name: resnet18, pretrained: false }
 
 tasks:
   label:
     _target_: classification
-    target_encoder:
-      _target_: label
-      column: label
+    target_encoder: { _target_: label, column: "${vars.target_column}", classes: [red, green, blue] }
     metrics:
-      accuracy:
-        _target_: MulticlassAccuracy
+      accuracy: { _target_: MulticlassAccuracy }
+      f1: { _target_: MulticlassF1Score, average: macro }
 
 training:
-  optimizer:
-    _target_: AdamW
-    lr: 0.0003
-  scheduler:
-    _target_: CosineAnnealingLR
-    T_max: 10
-  max_epochs: 10
+  optimizer: { _target_: AdamW, lr: "${vars.lr}", weight_decay: 0.01 }
+  scheduler: { _target_: CosineAnnealingLR, T_max: "${vars.epochs}", interval: epoch }
+  max_epochs: "${vars.epochs}"
   accelerator: auto
   devices: auto
+  enable_progress_bar: true
 
 callbacks:
-  checkpoint:
-    _target_: ModelCheckpoint
-    dirpath: outputs/image-classification/checkpoints
-    filename: best
-    monitor: val/loss
-    mode: min
+  checkpoint: { _target_: ModelCheckpoint, dirpath: "${run.output_dir}/checkpoints", filename: best, monitor: val/loss, mode: min }

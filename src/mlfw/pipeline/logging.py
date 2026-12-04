@@ -1,27 +1,184 @@
-"""Centralized stdlib + Rich logging configuration for CLI and Python runs."""
+"""Centralized rank-zero-aware stdlib + Rich logging and shared terminal palette."""
 
 from __future__ import annotations
 
 import logging
+import re
+import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
+from lightning.pytorch.utilities.rank_zero import rank_zero_only
+from rich import get_console
+from rich.highlighter import NullHighlighter
 from rich.logging import RichHandler
+from rich.markup import escape
+from rich.style import Style
+from rich.syntax import ANSISyntaxTheme
 
 from mlfw.core import ConfigError
 
+
+class Palette(StrEnum):
+    """Single terminal color palette shared across logs, YAML panels, and CLI output."""
+
+    MUTED = "dim"
+    ACCENT = "#61afef"
+    SUCCESS = "#7ee787"
+    WARNING = "#e5c07b"
+    ERROR = "#e06c75"
+
+
+YAML_THEME = ANSISyntaxTheme(
+    {
+        ("Name", "Tag"): Style(color=Palette.SUCCESS),
+        ("Name", "Variable"): Style(color=Palette.ACCENT),
+        ("Literal",): Style(color=Palette.ACCENT),
+        ("Punctuation",): Style(dim=True),
+        ("Comment",): Style(dim=True),
+    },
+)
+
+_LOG_FORMAT = "[%(asctime)s][%(levelname)s][%(name)s] - %(message)s"
+_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 _DEFAULT_NOISY_LOGGERS: tuple[str, ...] = ("PIL", "urllib3", "matplotlib")
-_OWNED_HANDLERS: list[logging.Handler] = []
+_CAPTURED_LOGGERS: tuple[str, ...] = ("lightning", "lightning.fabric", "lightning.pytorch")
+_LEVEL_STYLES: dict[int, str] = {
+    logging.DEBUG: Palette.MUTED,
+    logging.INFO: Palette.SUCCESS,
+    logging.WARNING: Palette.WARNING,
+    logging.ERROR: f"bold {Palette.ERROR}",
+    logging.CRITICAL: f"bold white on {Palette.ERROR}",
+}
+_TOKEN_HIGHLIGHT_RE = re.compile(
+    r"(?P<path>(?<![:/\w])(?:/[\w.\-]+){2,})"
+    r"|(?P<quoted>'[^'\n]+')"
+    r"|(?P<source>\b[\w\-]+\.py:\d+\b)"
+    r"|(?P<number>(?<![\w/.])\d+(?:\.\d+)?(?![\w/]))",
+)
+
+
+@dataclass
+class _LoggingState:
+    handlers: list[logging.Handler] = field(default_factory=list)
+    file_handler: logging.FileHandler | None = None
+    saved_loggers: dict[str, tuple[list[logging.Handler], bool]] = field(default_factory=dict)
+    saved_formatwarning: Any = None
+
+
+_STATE = _LoggingState()
+
+
+def global_rank() -> int:
+    """Return the current process global rank tracked by Lightning."""
+    return int(getattr(rank_zero_only, "rank", 0) or 0)
+
+
+def _filter_by_rank(record: logging.LogRecord) -> bool:
+    rank = global_rank()
+    if rank == 0:
+        return True
+    if record.levelno >= logging.ERROR:
+        prefix = f"[rank {rank}] "
+        if not str(record.msg).startswith(prefix):
+            record.msg = f"{prefix}{record.msg}"
+        return True
+    return False
+
+
+def _style_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    style = "underline" if match.group("path") is not None else Palette.ACCENT
+    return f"[{style}]{token}[/{style}]"
+
+
+class _ConsoleFormatter(logging.Formatter):
+    """Matches `run.log` structure while highlighting header and value tokens with `Palette`."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        timestamp = self.formatTime(record, self.datefmt)
+        level_style = _LEVEL_STYLES.get(record.levelno, "bold")
+        message = _TOKEN_HIGHLIGHT_RE.sub(_style_token, escape(record.getMessage()))
+        return (
+            f"[{Palette.MUTED}]{escape(f'[{timestamp}]')}[/{Palette.MUTED}]"
+            f"[{level_style}]{escape(f'[{record.levelname}]')}[/{level_style}]"
+            f"[{Palette.ACCENT}]{escape(f'[{record.name}]')}[/{Palette.ACCENT}] - {message}"
+        )
+
+
+class _ConsoleHandler(RichHandler):
+    """Follows `rich.get_console()` dynamically so logs never collide with Lightning's `RichProgressBar`."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            rich_tracebacks=True,
+            show_time=False,
+            show_path=False,
+            show_level=False,
+            markup=True,
+            highlighter=NullHighlighter(),
+        )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.console = get_console()
+        super().emit(record)
+
+
+def _compact_formatwarning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    line: str | None = None,
+) -> str:
+    del line
+    return f"{Path(filename).name}:{lineno} ({category.__name__}): {message}"
+
+
+def _attach_handler(
+    root: logging.Logger,
+    handler: logging.Handler,
+    level: int,
+    formatter: logging.Formatter,
+) -> None:
+    handler.setLevel(level)
+    handler.setFormatter(formatter)
+    handler.addFilter(_filter_by_rank)
+    root.addHandler(handler)
+    _STATE.handlers.append(handler)
+
+
+def log_file_only(logger_name: str, message: str, *, level: int = logging.INFO) -> None:
+    """Write a formatted log entry to `run.log` only (avoiding duplicate console prints)."""
+    if _STATE.file_handler is None or global_rank() != 0:
+        return
+    record = logging.getLogger(logger_name).makeRecord(logger_name, level, "", 0, message, (), None)
+    _STATE.file_handler.handle(record)
 
 
 def reset_logging() -> None:
-    """Close and detach all logging handlers previously installed by `configure_logging`."""
+    """Close owned handlers and restore third-party loggers and Python warning hooks."""
     root = logging.getLogger()
-    for handler in _OWNED_HANDLERS:
+    for handler in _STATE.handlers:
         if handler in root.handlers:
             root.removeHandler(handler)
         handler.close()
-    _OWNED_HANDLERS.clear()
+    _STATE.handlers.clear()
+    _STATE.file_handler = None
+
+    for name, (handlers, propagate) in _STATE.saved_loggers.items():
+        logger = logging.getLogger(name)
+        logger.handlers[:] = handlers
+        logger.propagate = propagate
+    _STATE.saved_loggers.clear()
+
+    logging.captureWarnings(False)
+    if _STATE.saved_formatwarning is not None:
+        warnings.formatwarning = _STATE.saved_formatwarning
+        _STATE.saved_formatwarning = None
 
 
 def configure_logging(
@@ -30,30 +187,33 @@ def configure_logging(
     *,
     noisy_loggers: Sequence[str] = _DEFAULT_NOISY_LOGGERS,
 ) -> logging.Logger:
-    """Configure root logging with Rich console output and optional plain-text run.log."""
+    """Configure unified root logging with Rich console output, warnings capture, and rank-0 run.log."""
     resolved_level = logging.getLevelNamesMapping().get(level.upper())
     if resolved_level is None:
         raise ConfigError(f"Unsupported logging level: '{level}'")
 
+    warnings.filterwarnings("ignore", message=r".*LeafSpec.*is deprecated", category=FutureWarning)
     reset_logging()
+
     root = logging.getLogger()
     root.setLevel(resolved_level)
+    _attach_handler(root, _ConsoleHandler(), resolved_level, _ConsoleFormatter(datefmt=_DATE_FORMAT))
 
-    console_handler = RichHandler(rich_tracebacks=True, show_path=False)
-    console_handler.setLevel(resolved_level)
-    console_handler.setFormatter(logging.Formatter("%(name)s: %(message)s"))
-    root.addHandler(console_handler)
-    _OWNED_HANDLERS.append(console_handler)
-
-    if log_file is not None:
+    if log_file is not None and global_rank() == 0:
         log_file.parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
-        file_handler.setLevel(resolved_level)
-        file_handler.setFormatter(
-            logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"),
-        )
-        root.addHandler(file_handler)
-        _OWNED_HANDLERS.append(file_handler)
+        _attach_handler(root, file_handler, resolved_level, logging.Formatter(_LOG_FORMAT, datefmt=_DATE_FORMAT))
+        _STATE.file_handler = file_handler
+
+    for name in _CAPTURED_LOGGERS:
+        logger = logging.getLogger(name)
+        _STATE.saved_loggers[name] = (list(logger.handlers), logger.propagate)
+        logger.handlers.clear()
+        logger.propagate = True
+
+    _STATE.saved_formatwarning = warnings.formatwarning
+    warnings.formatwarning = _compact_formatwarning
+    logging.captureWarnings(True)
 
     for noisy_name in noisy_loggers:
         logging.getLogger(noisy_name).setLevel(logging.WARNING)

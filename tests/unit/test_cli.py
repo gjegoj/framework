@@ -39,7 +39,7 @@ def isolated_cli() -> typer.Typer:
     ):
         catalog.registry(category).register(name)(_FlexibleComponent)
     catalog.registry("targets").register("label")(_FlexibleComponent)
-    catalog.registry("transforms", fallback_modules=("albumentations",))
+    catalog.registry("transforms", fallback_modules=("albumentations",)).register("albumentations")(_FlexibleComponent)
     reg = catalog.registry("optimizers", fallback_modules=("torch.optim",), injected_params=("params",))
     reg.register("adamw")(_SampleAdamW)
     return create_app(catalog)
@@ -61,7 +61,7 @@ model:
 tasks:
   y:
     _target_: classification
-    target_encoder: { _target_: label, column: label }
+    target_encoder: { _target_: label, column: label, classes: [cat, dog] }
 training:
   optimizer: { _target_: AdamW, lr: 0.001 }
 """,
@@ -93,8 +93,9 @@ data:
   split: { _target_: random }
   inputs: { image: { _target_: image, column: path } }
 transforms:
-  image:
-    train:
+  train:
+    _target_: albumentations
+    steps:
       - _target_: Resize
         bad_height_param: 224
         width: 224
@@ -103,7 +104,7 @@ model:
 tasks:
   y:
     _target_: classification
-    target_encoder: { _target_: label, column: label }
+    target_encoder: { _target_: label, column: label, classes: [cat, dog] }
     loss: { _target_: NotALoss }
 training:
   optimizer: { _target_: AdamW, lr: 0.001 }
@@ -111,7 +112,9 @@ training:
     )
     res = runner.invoke(isolated_cli, ["validate", str(bad_component_path)])
     assert res.exit_code == 1
+    assert "[transforms.train]" in res.stdout
     assert "Resize" in res.stdout
+    assert "height" in res.stdout
 
 
 def test_cli_list_shows_registered_and_fallback_namespaces(isolated_cli: typer.Typer) -> None:

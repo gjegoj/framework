@@ -12,14 +12,16 @@ from mlfw.core import (
     DataError,
     DatasetInfo,
     ExperimentTracker,
+    FrameworkError,
     Geometry,
     InputInfo,
     Modality,
+    ModelError,
+    RegistryError,
     RunResult,
     Sample,
     SampleTransform,
     SpatialMaskTarget,
-    SplitAwareTarget,
     SplitStrategy,
     Stage,
     TargetEncoder,
@@ -150,16 +152,18 @@ def test_batch_is_frozen_and_tracks_batch_size() -> None:
 
 def test_target_encoder_isp_keeps_optional_protocols_separate() -> None:
     assert not hasattr(TargetEncoder, "image_input")
-    assert not hasattr(TargetEncoder, "prepare_split")
+    assert hasattr(TargetEncoder, "validate")
 
     class _MaskLike:
         @property
         def image_input(self) -> str | None:
             return "photo"
 
-    class _SplitAwareLike:
-        def prepare_split(self, frame: object) -> None:
-            del frame
-
     assert isinstance(_MaskLike(), SpatialMaskTarget)
-    assert isinstance(_SplitAwareLike(), SplitAwareTarget)
+
+
+def test_error_hierarchy_inherits_standard_python_exception_bases() -> None:
+    assert issubclass(ConfigError, (FrameworkError, ValueError))
+    assert issubclass(DataError, (FrameworkError, ValueError))
+    assert issubclass(RegistryError, (FrameworkError, LookupError))
+    assert issubclass(ModelError, (FrameworkError, RuntimeError))

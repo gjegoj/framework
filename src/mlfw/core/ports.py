@@ -63,6 +63,10 @@ class TargetEncoder(ABC):
     def encode(self, value: Any) -> Tensor:
         """Finalize the post-transform target value into a training tensor."""
 
+    def validate(self, frame: Any) -> None:
+        """Validate (or register eval state for) a non-train split after `fit()`."""
+        del frame
+
 
 @runtime_checkable
 class SpatialMaskTarget(Protocol):
@@ -70,13 +74,6 @@ class SpatialMaskTarget(Protocol):
 
     @property
     def image_input(self) -> str | None: ...
-
-
-@runtime_checkable
-class SplitAwareTarget(Protocol):
-    """Target encoder that needs a pre-worker pass over non-train splits after fitting."""
-
-    def prepare_split(self, frame: Any) -> None: ...
 
 
 class SplitStrategy(ABC):

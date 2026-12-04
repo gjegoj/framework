@@ -20,7 +20,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "tracking": {"core"},
     "data": {"core"},
     "tasks": {"core", "losses", "metrics"},
-    "training": {"core", "models", "tasks"},
+    "training": {"core", "data", "models", "tasks"},
     "export": {"core", "models"},
     "callbacks": {"core", "visualization"},
     "pipeline": {
@@ -49,7 +49,7 @@ THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
     "pydantic": {"config"},
     "pydantic_core": {"config"},
     "omegaconf": {"config"},
-    "yaml": {"config", "cli"},
+    "yaml": {"config"},
     "typer": {"cli"},
     "rich": {"cli", "pipeline"},
     "albumentations": {"transforms"},
@@ -57,8 +57,8 @@ THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
     "torchmetrics": {"metrics", "training"},
     "pandas": {"data"},
     "sklearn": {"data"},
-    "PIL": {"data"},
-    "lightning": {"data", "training", "callbacks", "pipeline"},
+    "cv2": {"data"},
+    "lightning": {"training", "callbacks", "pipeline"},
 }
 
 
@@ -146,7 +146,18 @@ def test_pydantic_is_quarantined_to_config() -> None:
 
 
 def test_config_is_independent_of_ml_frameworks() -> None:
-    forbidden = {"torch", "lightning", "torchmetrics", "timm", "albumentations", "pandas", "sklearn", "PIL", "numpy"}
+    forbidden = {
+        "torch",
+        "lightning",
+        "torchmetrics",
+        "timm",
+        "albumentations",
+        "pandas",
+        "sklearn",
+        "PIL",
+        "cv2",
+        "numpy",
+    }
     violations: list[str] = []
     for path in sorted((SRC_ROOT / "config").rglob("*.py")):
         for mod in _extract_imports(path):
