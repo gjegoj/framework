@@ -25,6 +25,7 @@ from mlfw.core import (
     ConfigError,
     DatasetInfo,
     Geometry,
+    ImageTransformPipeline,
     InputEncoder,
     ModelError,
     SampleTransform,
@@ -61,28 +62,28 @@ def _reject_unsupported(config: ExperimentConfig) -> None:
 
 def _group_masks_by_image_input(
     inputs: Mapping[str, InputEncoder],
-    targets: Mapping[str, TargetEncoder],
+    mask_sources: Mapping[str, InputEncoder | TargetEncoder],
 ) -> dict[str, tuple[str, ...]]:
     image_inputs = [name for name, encoder in inputs.items() if encoder.geometry is Geometry.IMAGE]
     masks_by_image: dict[str, list[str]] = {}
 
-    for target_name, encoder in targets.items():
+    for mask_name, encoder in mask_sources.items():
         if encoder.geometry is not Geometry.MASK:
             continue
         target_image = encoder.image_input if isinstance(encoder, SpatialMaskTarget) else None
         if target_image is None:
             if len(image_inputs) != 1:
                 raise ConfigError(
-                    f"Mask target '{target_name}' requires explicit 'image_input' when dataset has "
+                    f"Mask '{mask_name}' requires explicit 'image_input' when dataset has "
                     f"{len(image_inputs)} image inputs ({image_inputs}).",
                 )
             target_image = image_inputs[0]
         elif target_image not in image_inputs:
             raise ConfigError(
-                f"Mask target '{target_name}' references unknown or non-image input '{target_image}'; "
+                f"Mask '{mask_name}' references unknown or non-image input '{target_image}'; "
                 f"available image inputs: {image_inputs}.",
             )
-        masks_by_image.setdefault(target_image, []).append(target_name)
+        masks_by_image.setdefault(target_image, []).append(mask_name)
 
     return {image_key: tuple(mask_keys) for image_key, mask_keys in masks_by_image.items()}
 
@@ -92,31 +93,39 @@ def _build_transforms(
     catalog: ComponentCatalog,
     inputs: Mapping[str, InputEncoder],
     targets: Mapping[str, TargetEncoder],
+    aux: Mapping[str, InputEncoder] | None = None,
 ) -> dict[str, tuple[SampleTransform, ...]]:
+    mask_inputs = [name for name, encoder in inputs.items() if encoder.geometry is Geometry.MASK]
+    if mask_inputs:
+        raise ConfigError(
+            f"Mask inputs {mask_inputs} are not supported in data.inputs; declare auxiliary masks under data.aux.",
+        )
     image_inputs = tuple(name for name, encoder in inputs.items() if encoder.geometry is Geometry.IMAGE)
     masks_by_image = _group_masks_by_image_input(inputs, targets)
+    aux_masks_by_image = _group_masks_by_image_input(inputs, aux or {})
     registry = catalog.registry(Category.TRANSFORMS)
 
     transforms: dict[str, tuple[SampleTransform, ...]] = {}
     for stage in Stage:
-        declared = getattr(config.transforms, stage.value)
+        declared = getattr(config.transforms, stage)
         if declared is None:
             continue
         items = (declared,) if isinstance(declared, ComponentConfig) else declared
         resolved: list[SampleTransform] = []
         for item in items:
             transform = instantiate(item, registry)
-            bind = getattr(transform, "bind", None)
-            resolved.append(bind(image_inputs, masks_by_image) if callable(bind) else transform)
-        transforms[stage.value] = tuple(resolved)
+            if isinstance(transform, ImageTransformPipeline):
+                transform = transform.resolve_targets(image_inputs, masks_by_image, aux_masks_by_image)
+            resolved.append(transform)
+        transforms[stage] = tuple(resolved)
     return transforms
 
 
 def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> TrainingData:
     source = instantiate(config.data.source, catalog.registry(Category.SOURCES))
-    inputs = {
-        name: instantiate(encoder, catalog.registry(Category.INPUTS)) for name, encoder in config.data.inputs.items()
-    }
+    input_registry = catalog.registry(Category.INPUTS)
+    inputs = {name: instantiate(encoder, input_registry) for name, encoder in config.data.inputs.items()}
+    aux = {name: instantiate(encoder, input_registry) for name, encoder in config.data.aux.items()}
     targets = {
         name: instantiate(task.target_encoder, catalog.registry(Category.TARGETS), name=name)
         for name, task in config.tasks.items()
@@ -128,12 +137,13 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> Training
         if config.data.loader.sampler is not None
         else None
     )
-    transforms = _build_transforms(config, catalog, inputs, targets)
+    transforms = _build_transforms(config, catalog, inputs, targets, aux)
 
     prepared = prepare_table_data(
         source,
         inputs=inputs,
         targets=targets,
+        aux=aux,
         split=split,
         transforms=transforms,
         sampler=sampler,

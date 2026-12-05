@@ -8,12 +8,12 @@
 # Quick run on local Oxford-IIIT Pet subset:
 #   uv run mlfw train configs/classification.yaml \
 #     data.source.path=data/pet/data.csv data.inputs.image.root_dir=null \
-#     vars.target_column=species data.max_samples=64 vars.epochs=2 vars.image_size=64
+#     vars.target_column=species data.max_samples=64 vars.epochs=2 'vars.image_size=[64,64]'
 
 vars:
   exp_name: image-classification
   target_column: label
-  image_size: 128
+  image_size: [128, 128]
   mean: [0.485, 0.456, 0.406]
   std: [0.229, 0.224, 0.225]
   batch_size: 16
@@ -35,14 +35,14 @@ transforms:
   train:
     _target_: albumentations
     steps:
-      - { _target_: Resize, height: "${vars.image_size}", width: "${vars.image_size}" }
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
       - { _target_: HorizontalFlip, p: 0.5 }
       - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
       - { _target_: ToTensorV2 }
   val:
     _target_: albumentations
     steps:
-      - { _target_: Resize, height: "${vars.image_size}", width: "${vars.image_size}" }
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
       - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
       - { _target_: ToTensorV2 }
   test: ${transforms.val}

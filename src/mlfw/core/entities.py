@@ -107,6 +107,7 @@ class Sample:
     inputs: dict[str, Any]
     targets: dict[str, Any] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
+    aux: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

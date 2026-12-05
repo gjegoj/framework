@@ -6,102 +6,239 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import albumentations
-import numpy as np
+from albumentations.core.type_definitions import Targets
 
-from mlfw.core import ConfigError, Sample
+from mlfw.core import ConfigError, DataError, ImageTransformPipeline, Sample
 from mlfw.transforms.registry import transform_registry
 
 
-def _normalize_inputs(inputs: str | Sequence[str] | None) -> tuple[str, ...] | None:
-    if inputs is None:
-        return None
-    keys = (inputs,) if isinstance(inputs, str) else tuple(inputs)
-    if not keys:
-        raise ConfigError("AlbumentationsPipeline: 'inputs' cannot be empty.")
-    if len(set(keys)) != len(keys):
-        raise ConfigError(f"AlbumentationsPipeline: duplicate input names in {list(keys)}.")
-    return keys
+def _validate_name(value: Any, *, field: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"AlbumentationsPipeline: expected string name in '{field}', got {type(value).__name__}.")
+    if not value.strip():
+        raise ConfigError(f"AlbumentationsPipeline: '{field}' name cannot be empty.")
+    return value
+
+
+def _normalize_names(values: str | Sequence[str], *, field: str, allow_empty: bool = False) -> tuple[str, ...]:
+    if isinstance(values, str):
+        return (_validate_name(values, field=field),)
+    if isinstance(values, Sequence) and not isinstance(values, (bytes, bytearray)):
+        keys = tuple(_validate_name(item, field=field) for item in values)
+        if not keys and not allow_empty:
+            raise ConfigError(f"AlbumentationsPipeline: '{field}' cannot be empty.")
+        if len(set(keys)) != len(keys):
+            raise ConfigError(f"AlbumentationsPipeline: duplicate names in '{field}': {list(keys)}.")
+        return keys
+    raise ConfigError(
+        f"AlbumentationsPipeline: expected string name or sequence for '{field}', got {type(values).__name__}.",
+    )
+
+
+def _uses_user_data(steps: Sequence[Any]) -> bool:
+    for step in steps:
+        if isinstance(step, albumentations.BaseCompose):
+            if _uses_user_data(step.transforms):
+                return True
+        elif Targets.USER_DATA.value in getattr(step, "targets", ()):
+            return True
+    return False
+
+
+def _make_aliases(primary: str, count: int) -> tuple[str, ...]:
+    return tuple(primary if idx == 0 else f"__{primary}_{idx}" for idx in range(count))
+
+
+def _resolve_mask_keys(
+    explicit: tuple[str, ...],
+    by_image: Mapping[str, Sequence[str]] | None,
+    resolved_inputs: Sequence[str],
+) -> tuple[str, ...]:
+    if explicit:
+        return explicit
+    mask_map = by_image or {}
+    return tuple(dict.fromkeys(mask for key in resolved_inputs for mask in mask_map.get(key, ())))
+
+
+def _build_compose(
+    steps: Sequence[Any],
+    input_aliases: Sequence[tuple[str, str]],
+    mask_aliases: Sequence[str],
+    compose_kwargs: Mapping[str, Any],
+) -> albumentations.Compose:
+    options: dict[str, Any] = {"telemetry": False, **compose_kwargs}
+    extra_targets = {alias: "image" for _, alias in input_aliases[1:]} | {alias: "mask" for alias in mask_aliases[1:]}
+    if extra_targets:
+        options["additional_targets"] = extra_targets
+    try:
+        return albumentations.Compose(steps, **options)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"Invalid albumentations.Compose option: {exc}") from exc
 
 
 @transform_registry.register("albumentations")
-class AlbumentationsPipeline:
-    """Applies Albumentations steps to one or more image inputs and their aligned mask targets."""
+class AlbumentationsPipeline(ImageTransformPipeline):
+    """Applies Albumentations steps to one or more image inputs and their aligned mask targets.
+
+    Args:
+        steps (Sequence[Any]): Ordered Albumentations transforms (including containers like ``OneOf``).
+        inputs (str | Sequence[str] | None): Image input name(s) transformed synchronously; ``None``
+            resolves to all declared ``Geometry.IMAGE`` inputs when ``resolve_targets()`` runs.
+        masks (str | Sequence[str]): Mask target name(s) in ``sample.targets`` transformed alongside ``inputs``.
+        aux_masks (str | Sequence[str]): Auxiliary mask name(s) in ``sample.aux`` transformed alongside ``inputs``.
+        **compose_kwargs (Any): Extra options forwarded to ``albumentations.Compose`` (e.g. ``p``,
+            ``seed``, ``is_check_shapes``). ``additional_targets`` is managed internally and refused.
+    """
 
     def __init__(
         self,
         steps: Sequence[Any],
         *,
         inputs: str | Sequence[str] | None = None,
-        masks: Sequence[str] = (),
-        seed: int | None = None,
+        masks: str | Sequence[str] = (),
+        aux_masks: str | Sequence[str] = (),
+        **compose_kwargs: Any,
     ) -> None:
+        if "additional_targets" in compose_kwargs:
+            raise ConfigError(
+                "AlbumentationsPipeline: 'additional_targets' is derived from 'inputs', 'masks', and 'aux_masks' "
+                "and cannot be set manually.",
+            )
         self.steps = list(steps)
-        self.inputs = _normalize_inputs(inputs)
-        self.masks = tuple(dict.fromkeys(masks))
-        self.seed = seed
+        self.inputs = _normalize_names(inputs, field="inputs") if inputs is not None else None
+        self.masks = _normalize_names(masks, field="masks", allow_empty=True)
+        self.aux_masks = _normalize_names(aux_masks, field="aux_masks", allow_empty=True)
+        self.compose_kwargs = dict(compose_kwargs)
 
         active_inputs = self.inputs or ("image",)
-        self._primary_input = active_inputs[0]
-        self._extra_inputs: tuple[tuple[str, str], ...] = tuple(
-            (key, f"__image_{idx}") for idx, key in enumerate(active_inputs[1:], start=1)
+        self._input_aliases: tuple[tuple[str, str], ...] = tuple(
+            zip(active_inputs, _make_aliases("image", len(active_inputs)), strict=True),
         )
+        self._mask_aliases: tuple[str, ...] = _make_aliases("mask", len(self.masks) + len(self.aux_masks))
+        self._input_keys: frozenset[str] = frozenset(active_inputs)
+        self._mask_keys: frozenset[str] = frozenset(self.masks)
+        self._aux_mask_keys: frozenset[str] = frozenset(self.aux_masks)
+        self._uses_user_data = _uses_user_data(self.steps)
+        self._compose = _build_compose(self.steps, self._input_aliases, self._mask_aliases, self.compose_kwargs)
 
-        compose_kwargs: dict[str, Any] = {"telemetry": False}
-        if self._extra_inputs:
-            compose_kwargs["additional_targets"] = {alias: "image" for _, alias in self._extra_inputs}
-        if seed is not None:
-            compose_kwargs["seed"] = seed
-        self._compose = albumentations.Compose(self.steps, **compose_kwargs)
-
-    def bind(
+    def resolve_targets(
         self,
         image_inputs: Sequence[str],
         masks_by_image: Mapping[str, Sequence[str]] | None = None,
+        aux_masks_by_image: Mapping[str, Sequence[str]] | None = None,
     ) -> AlbumentationsPipeline:
-        """Bind this pipeline to declared dataset image inputs and their associated mask targets."""
-        available = tuple(image_inputs)
+        """Resolve this pipeline's image inputs and aligned mask/aux targets against dataset geometry.
+
+        Args:
+            image_inputs (Sequence[str]): Available ``Geometry.IMAGE`` input names in the dataset.
+            masks_by_image (Mapping[str, Sequence[str]] | None): Optional map from image input name
+                to aligned mask target names.
+            aux_masks_by_image (Mapping[str, Sequence[str]] | None): Optional map from image input
+                name to aligned auxiliary mask names in ``sample.aux``.
+
+        Returns:
+            AlbumentationsPipeline: New pipeline instance configured with concrete inputs and masks.
+        """
+        resolved_inputs = self._resolve_input_keys(tuple(image_inputs))
+        return AlbumentationsPipeline(
+            self.steps,
+            inputs=resolved_inputs,
+            masks=_resolve_mask_keys(self.masks, masks_by_image, resolved_inputs),
+            aux_masks=_resolve_mask_keys(self.aux_masks, aux_masks_by_image, resolved_inputs),
+            **self.compose_kwargs,
+        )
+
+    def __call__(self, sample: Sample) -> Sample:
+        """Apply the Albumentations pipeline to the bound inputs and any present mask/aux targets.
+
+        Args:
+            sample (Sample): Raw decoded sample prior to tensor encoding.
+
+        Returns:
+            Sample: New sample with transformed image inputs, masks, and auxiliary values.
+
+        Raises:
+            DataError: If any declared image input is missing from ``sample.inputs``.
+        """
+        target_masks, aux_masks = self._match_present_masks(sample)
+        payload = self._build_payload(sample, target_masks, aux_masks)
+        transformed = self._compose(**payload)
+        return self._rebuild_sample(sample, transformed, target_masks, aux_masks)
+
+    def _resolve_input_keys(self, available: tuple[str, ...]) -> tuple[str, ...]:
         if self.inputs is None:
             if not available:
                 raise ConfigError("AlbumentationsPipeline requires at least one image input in data.inputs.")
-            resolved_inputs = available
-        else:
-            unknown = [key for key in self.inputs if key not in available]
-            if unknown:
-                raise ConfigError(
-                    f"AlbumentationsPipeline references unknown or non-image input(s) {unknown}; "
-                    f"available image inputs: {list(available)}.",
+            return available
+        unknown = [key for key in self.inputs if key not in available]
+        if unknown:
+            raise ConfigError(
+                f"AlbumentationsPipeline references unknown or non-image input(s) {unknown}; "
+                f"available image inputs: {list(available)}.",
+            )
+        return self.inputs
+
+    def _match_present_masks(self, sample: Sample) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        if not self._mask_aliases:
+            return [], []
+        target_keys = [key for key in self.masks if key in sample.targets]
+        aux_keys = [key for key in self.aux_masks if key in sample.aux]
+        target_masks = list(zip(target_keys, self._mask_aliases, strict=False))
+        aux_masks = list(zip(aux_keys, self._mask_aliases[len(target_masks) :], strict=False))
+        return target_masks, aux_masks
+
+    def _build_payload(
+        self,
+        sample: Sample,
+        target_masks: Sequence[tuple[str, str]],
+        aux_masks: Sequence[tuple[str, str]],
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        for key, alias in self._input_aliases:
+            if key not in sample.inputs:
+                raise DataError(
+                    f"AlbumentationsPipeline: missing input '{key}' in sample inputs {sorted(sample.inputs)}.",
                 )
-            resolved_inputs = self.inputs
-
-        if self.masks:
-            resolved_masks = self.masks
-        else:
-            mask_map = masks_by_image or {}
-            resolved_masks = tuple(dict.fromkeys(mask for key in resolved_inputs for mask in mask_map.get(key, ())))
-
-        return AlbumentationsPipeline(self.steps, inputs=resolved_inputs, masks=resolved_masks, seed=self.seed)
-
-    def __call__(self, sample: Sample) -> Sample:
-        if self._primary_input not in sample.inputs:
-            return sample
-
-        payload: dict[str, Any] = {"image": sample.inputs[self._primary_input]}
-        present_extra = [(key, alias) for key, alias in self._extra_inputs if key in sample.inputs]
-        for key, alias in present_extra:
             payload[alias] = sample.inputs[key]
+        for key, alias in target_masks:
+            payload[alias] = sample.targets[key]
+        for key, alias in aux_masks:
+            payload[alias] = sample.aux[key]
+        if self._uses_user_data:
+            payload[Targets.USER_DATA.value] = self._build_user_data(sample)
+        return payload
 
-        present_masks = [key for key in self.masks if key in sample.targets]
-        if present_masks:
-            payload["masks"] = np.stack([sample.targets[key] for key in present_masks], axis=0)
+    def _build_user_data(self, sample: Sample) -> Sample:
+        return Sample(
+            inputs={k: v for k, v in sample.inputs.items() if k not in self._input_keys},
+            targets={k: v for k, v in sample.targets.items() if k not in self._mask_keys},
+            meta=dict(sample.meta),
+            aux={k: v for k, v in sample.aux.items() if k not in self._aux_mask_keys},
+        )
 
-        transformed = self._compose(**payload)
-        next_inputs = dict(sample.inputs)
-        next_inputs[self._primary_input] = transformed["image"]
-        for key, alias in present_extra:
+    def _rebuild_sample(
+        self,
+        sample: Sample,
+        transformed: Mapping[str, Any],
+        target_masks: Sequence[tuple[str, str]],
+        aux_masks: Sequence[tuple[str, str]],
+    ) -> Sample:
+        if self._uses_user_data:
+            updated: Sample = transformed[Targets.USER_DATA.value]
+            next_inputs = dict(updated.inputs)
+            next_targets = dict(updated.targets)
+            next_aux = dict(updated.aux)
+            next_meta = updated.meta
+        else:
+            next_inputs = dict(sample.inputs)
+            next_targets = dict(sample.targets) if target_masks else sample.targets
+            next_aux = dict(sample.aux) if aux_masks else sample.aux
+            next_meta = sample.meta
+
+        for key, alias in self._input_aliases:
             next_inputs[key] = transformed[alias]
-
-        next_targets = dict(sample.targets)
-        if present_masks:
-            for idx, key in enumerate(present_masks):
-                next_targets[key] = transformed["masks"][idx]
-        return Sample(inputs=next_inputs, targets=next_targets, meta=sample.meta)
+        for key, alias in target_masks:
+            next_targets[key] = transformed[alias]
+        for key, alias in aux_masks:
+            next_aux[key] = transformed[alias]
+        return Sample(inputs=next_inputs, targets=next_targets, meta=next_meta, aux=next_aux)

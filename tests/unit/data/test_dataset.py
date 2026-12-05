@@ -12,7 +12,7 @@ from PIL import Image
 
 from mlfw.core import ConfigError, DataError, Sample
 from mlfw.data.dataset import TableDataset, collate_batch
-from mlfw.data.encoders import ImageEncoder, LabelEncoder, MaskEncoder, TextEncoder
+from mlfw.data.encoders import ImageEncoder, LabelEncoder, MaskEncoder, MaskInputEncoder, RawEncoder, TextEncoder
 from mlfw.transforms import AlbumentationsPipeline
 
 
@@ -29,7 +29,10 @@ def test_table_dataset_transforms_image_and_canonical_masks_in_lockstep(tmp_path
     mask_encoder = MaskEncoder(name="seg", column="mask", num_classes=2, root_dir=tmp_path)
     mask_encoder.fit(frame)
 
-    pipeline = AlbumentationsPipeline([albumentations.HorizontalFlip(p=1.0)]).bind(("photo",), {"photo": ("seg",)})
+    pipeline = AlbumentationsPipeline([albumentations.HorizontalFlip(p=1.0)]).resolve_targets(
+        ("photo",),
+        {"photo": ("seg",)},
+    )
     dataset = TableDataset(
         frame,
         inputs={"photo": ImageEncoder("img", root_dir=tmp_path)},
@@ -156,3 +159,51 @@ def test_table_dataset_rejects_missing_meta_columns_and_preserves_transform_adde
         transforms=(add_rotation_target,),
     )
     assert dataset[0].targets["rotation"].item() == 2
+
+
+def test_table_dataset_loads_aux_for_transforms_and_drops_before_batch(tmp_path: Path) -> None:
+    img = np.full((4, 4, 3), 10, dtype=np.uint8)
+    Image.fromarray(img).save(tmp_path / "img.png")
+    roi = np.zeros((4, 4), dtype=np.uint8)
+    roi[:, 0] = 1
+    Image.fromarray(roi, mode="L").save(tmp_path / "roi.png")
+    seg = np.full((4, 4), 2, dtype=np.uint8)
+    Image.fromarray(seg, mode="L").save(tmp_path / "seg.png")
+
+    frame = pd.DataFrame({"img": ["img.png"], "roi": ["roi.png"], "seg": ["seg.png"], "boost": [50]})
+
+    def brighten_in_roi(sample: Sample) -> Sample:
+        image = sample.inputs["image"].copy()
+        image[sample.aux["roi_mask"] > 0] += int(sample.aux["boost"])
+        return Sample(inputs={"image": image}, targets=sample.targets, meta=sample.meta, aux=sample.aux)
+
+    flip = AlbumentationsPipeline([albumentations.HorizontalFlip(p=1.0)]).resolve_targets(
+        ("image",),
+        {"image": ("seg",)},
+        {"image": ("roi_mask",)},
+    )
+    seg_enc = MaskEncoder(name="seg", column="seg", num_classes=3, root_dir=tmp_path)
+    seg_enc.fit(frame)
+
+    dataset = TableDataset(
+        frame,
+        inputs={"image": ImageEncoder("img", root_dir=tmp_path)},
+        targets={"seg": seg_enc},
+        aux={
+            "roi_mask": MaskInputEncoder("roi", root_dir=tmp_path),
+            "boost": RawEncoder("boost"),
+        },
+        transforms=(flip, brighten_in_roi),
+    )
+
+    sample = dataset[0]
+    # ROI was flipped to the right edge (col -1) before brighten_in_roi ran.
+    assert sample.inputs["image"][:, -1, 0].tolist() == [60, 60, 60, 60]
+    assert sample.inputs["image"][:, 0, 0].tolist() == [10, 10, 10, 10]
+    # Target segmentation mask stayed untouched.
+    assert sample.targets["seg"].unique().tolist() == [2]
+    # Aux inputs are dropped after transforms and never leak into Batch.
+    assert sample.aux == {}
+    batch = collate_batch([sample])
+    assert set(batch.inputs) == {"image"}
+    assert set(batch.targets) == {"seg"}

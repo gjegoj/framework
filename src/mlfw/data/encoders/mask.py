@@ -1,4 +1,4 @@
-"""Segmentation mask target encoder decoding grayscale planes into long index tensors."""
+"""Grayscale mask encoders for auxiliary ROI masks and segmentation targets."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ import numpy as np
 import pandas as pd
 import torch
 
-from mlfw.core import ConfigError, Geometry, TargetInfo
+from mlfw.core import ConfigError, Geometry, InputEncoder, InputInfo, Modality, TargetInfo
 from mlfw.data.encoders.base import (
     TargetEncoder,
+    input_registry,
     load_uint8_image,
     read_required_cell,
     require_columns,
@@ -21,6 +22,51 @@ from mlfw.data.encoders.base import (
     to_contiguous_tensor,
     validate_column,
 )
+
+
+@input_registry.register("mask")
+class MaskInputEncoder(InputEncoder):
+    """Decodes grayscale mask files for transform-only auxiliary ROI masks in ``data.aux``.
+
+    Args:
+        column (str): Table column containing mask file paths.
+        root_dir (str | Path | None): Optional base directory prepended to relative mask paths.
+        image_input (str | None): Explicit image input name this mask aligns with in multi-image runs.
+    """
+
+    def __init__(
+        self,
+        column: str,
+        root_dir: str | Path | None = None,
+        *,
+        image_input: str | None = None,
+    ) -> None:
+        self.column = validate_column(column, context="MaskInputEncoder")
+        self.root_dir = Path(root_dir) if root_dir is not None else None
+        self._image_input = image_input
+
+    @property
+    def geometry(self) -> Geometry:
+        """Auxiliary/input masks undergo spatial transforms without photometric changes."""
+        return Geometry.MASK
+
+    @property
+    def image_input(self) -> str | None:
+        return self._image_input
+
+    def describe(self, name: str) -> InputInfo:
+        """Describe this input stream as ``Modality.IMAGE``."""
+        return InputInfo(name=name, modality=Modality.IMAGE)
+
+    def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
+        """Decode grayscale mask into a uint8 ``(H, W)`` array before spatial transforms run."""
+        raw_path = read_required_cell(row, self.column, context="MaskInputEncoder")
+        path = resolve_path(raw_path, self.root_dir)
+        return load_uint8_image(path, mode="L", context="MaskInputEncoder")
+
+    def encode(self, value: Any) -> torch.Tensor:
+        """Convert post-transform mask into an ``int64`` tensor."""
+        return to_contiguous_tensor(value, dtype=torch.long)
 
 
 @target_registry.register("mask")

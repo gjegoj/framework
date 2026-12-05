@@ -163,8 +163,61 @@ def test_build_supports_isolated_catalog_and_unseeded_albumentations_pipeline(tm
     assert isinstance(train_dataset, TableDataset)
     train_pipeline = train_dataset._transforms[0]
     assert isinstance(train_pipeline, AlbumentationsPipeline)
-    assert train_pipeline.seed is None
+    assert "seed" not in train_pipeline.compose_kwargs
     assert train_pipeline.inputs == ("image",)
+
+
+def test_build_wires_data_aux_without_leaking_into_model_inputs(tmp_path: Path) -> None:
+    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(tmp_path / "img.png")
+    Image.new("L", (8, 8), color=1).save(tmp_path / "roi.png")
+    csv_path = tmp_path / "aux.csv"
+    pd.DataFrame(
+        {
+            "img": ["img.png"] * 4,
+            "roi": ["roi.png"] * 4,
+            "factor": [1.5] * 4,
+            "label": ["a", "a", "b", "b"],
+        },
+    ).to_csv(csv_path, index=False)
+
+    config = ExperimentConfig.model_validate(
+        {
+            "run": {"seed": 7, "output_dir": tmp_path / "run"},
+            "data": {
+                "source": {"_target_": "table", "path": csv_path},
+                "split": {"_target_": "random", "val_size": 0.5, "seed": 0},
+                "inputs": {"image": {"_target_": "image", "column": "img", "root_dir": tmp_path}},
+                "aux": {
+                    "roi_mask": {"_target_": "mask", "column": "roi", "root_dir": tmp_path},
+                    "factor": {"_target_": "raw", "column": "factor"},
+                },
+                "loader": {"batch_size": 2, "num_workers": 0},
+            },
+            "transforms": {
+                "train": {"_target_": "albumentations", "steps": [{"_target_": "ToTensorV2"}]},
+                "val": {"_target_": "albumentations", "steps": [{"_target_": "ToTensorV2"}]},
+            },
+            "model": {"backbone": {"_target_": f"{__name__}._TinyBackbone"}},
+            "tasks": {
+                "label": {
+                    "_target_": "classification",
+                    "target_encoder": {"_target_": "label", "column": "label", "classes": ["a", "b"]},
+                },
+            },
+            "training": {"optimizer": {"_target_": "SGD", "lr": 0.01}, "max_epochs": 1},
+        },
+    )
+
+    built = build_experiment(config)
+    assert set(built.data.dataset_info.inputs) == {"image"}
+    train_dataset = built.data.train_dataloader().dataset
+    assert isinstance(train_dataset, TableDataset)
+    train_pipeline = train_dataset._transforms[0]
+    assert isinstance(train_pipeline, AlbumentationsPipeline)
+    assert train_pipeline.aux_masks == ("roi_mask",)
+
+    batch = next(iter(built.data.train_dataloader()))
+    assert set(batch.inputs) == {"image"}
 
 
 def test_build_validates_components_before_loading_data(tmp_path: Path) -> None:
@@ -177,13 +230,22 @@ def test_build_validates_components_before_loading_data(tmp_path: Path) -> None:
 
 
 def test_build_transforms_binds_shared_separate_and_mask_aligned_pipelines(tmp_path: Path) -> None:
-    from mlfw.data import ImageEncoder, LabelEncoder, MaskEncoder
+    from mlfw.data import ImageEncoder, LabelEncoder, MaskEncoder, MaskInputEncoder
     from mlfw.pipeline.bootstrap import load_builtin_packages
     from mlfw.pipeline.build import _build_transforms
 
     catalog = ComponentCatalog()
     load_builtin_packages(catalog)
     base = make_config(tmp_path)
+
+    # Mask encoders in data.inputs fail fast until multi-input mask routing is implemented
+    with pytest.raises(ConfigError, match=r"data\.aux"):
+        _build_transforms(
+            base,
+            catalog,
+            {"image": ImageEncoder("img", root_dir=tmp_path), "roi": MaskInputEncoder("roi", root_dir=tmp_path)},
+            {},
+        )
 
     # Ambiguous mask across 2 image inputs fails fast
     two_images = {"left": ImageEncoder("left", root_dir=tmp_path), "right": ImageEncoder("right", root_dir=tmp_path)}

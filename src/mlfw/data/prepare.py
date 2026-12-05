@@ -59,6 +59,7 @@ def prepare_table_data(
     *,
     inputs: Mapping[str, InputEncoder],
     targets: Mapping[str, TargetEncoder],
+    aux: Mapping[str, InputEncoder] | None = None,
     split: SplitStrategy | None = None,
     transforms: Mapping[str, Sequence[SampleTransform]] | None = None,
     sampler: TrainSampler | None = None,
@@ -102,6 +103,7 @@ def prepare_table_data(
             frame,
             inputs=inputs,
             targets=targets,
+            aux=aux,
             transforms=stage_transforms.get(split_name, ()),
             meta_columns=meta_columns,
         )

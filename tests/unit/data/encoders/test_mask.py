@@ -8,8 +8,8 @@ import pytest
 import torch
 from PIL import Image
 
-from mlfw.core import ConfigError, Geometry
-from mlfw.data.encoders import MaskEncoder
+from mlfw.core import ConfigError, Geometry, Modality
+from mlfw.data.encoders import MaskEncoder, MaskInputEncoder, input_registry
 
 
 @pytest.mark.parametrize(
@@ -45,3 +45,23 @@ def test_mask_encoder_loads_uint8_and_encodes_negative_stride_view_to_long(
 def test_mask_encoder_requires_at_least_two_classes_when_specified() -> None:
     with pytest.raises(ConfigError, match="num_classes"):
         MaskEncoder(name="seg", column="mask", num_classes=1)
+
+
+def test_mask_input_encoder_loads_and_encodes_negative_stride_view(tmp_path: Path) -> None:
+    assert input_registry.get("mask") is MaskInputEncoder
+    pixels = [[0, 1], [1, 0]]
+    Image.fromarray(np.array(pixels, dtype=np.uint8), mode="L").save(tmp_path / "roi.png")
+
+    encoder = MaskInputEncoder(column="roi", root_dir=tmp_path, image_input="left")
+    assert encoder.geometry is Geometry.MASK
+    assert encoder.image_input == "left"
+    assert encoder.describe("roi").modality is Modality.IMAGE
+
+    raw = encoder.load({"roi": "roi.png"})
+    assert raw.dtype == np.uint8
+    tensor = encoder.encode(raw[:, ::-1])
+    assert tensor.dtype == torch.long
+    assert tensor.tolist() == [list(reversed(row)) for row in pixels]
+
+    with pytest.raises(ConfigError, match="not found"):
+        encoder.load({})

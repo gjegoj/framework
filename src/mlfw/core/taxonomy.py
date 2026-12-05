@@ -18,6 +18,7 @@ class Modality(StrEnum):
 
     IMAGE = "image"
     TEXT = "text"
+    TABULAR = "tabular"
 
 
 class Geometry(StrEnum):

@@ -64,6 +64,7 @@ class TableDataset(Dataset[Sample]):
         *,
         inputs: Mapping[str, InputEncoder],
         targets: Mapping[str, TargetEncoder],
+        aux: Mapping[str, InputEncoder] | None = None,
         transforms: Sequence[SampleTransform] = (),
         meta_columns: Sequence[str] = (),
     ) -> None:
@@ -76,6 +77,7 @@ class TableDataset(Dataset[Sample]):
         self._columns: dict[str, list[Any]] = {str(col): frame[col].tolist() for col in frame.columns}
         self._inputs = dict(inputs)
         self._targets = dict(targets)
+        self._aux = dict(aux or {})
         self._transforms = tuple(transforms)
         self._meta_columns = tuple(meta_columns)
 
@@ -88,6 +90,7 @@ class TableDataset(Dataset[Sample]):
             inputs={name: encoder.load(row) for name, encoder in self._inputs.items()},
             targets={name: encoder.load(row) for name, encoder in self._targets.items()},
             meta={"index": index, **{col: row[col] for col in self._meta_columns}},
+            aux={name: encoder.load(row) for name, encoder in self._aux.items()} if self._aux else {},
         )
         for transform in self._transforms:
             sample = transform(sample)

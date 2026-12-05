@@ -97,6 +97,10 @@ class DataConfig(BaseModel):
         min_length=1,
         description="Named input streams.",
     )
+    aux: dict[str, ComponentConfig] = Field(
+        default_factory=dict,
+        description="Optional transform-only auxiliary inputs (e.g. ROI masks or scalars), dropped before batching.",
+    )
     loader: LoaderConfig = Field(default_factory=LoaderConfig, description="PyTorch DataLoader settings.")
     max_samples: (
         Annotated[StrictInt, Field(ge=1)] | Annotated[StrictFloat, Field(gt=0.0, le=1.0, allow_inf_nan=False)] | None
@@ -256,6 +260,7 @@ def _iter_component_slots(config: ExperimentConfig) -> list[tuple[str, Category,
         slots.append(("training.scheduler", Category.SCHEDULERS, config.training.scheduler))
 
     slots.extend((f"data.inputs.{name}", Category.INPUTS, comp) for name, comp in config.data.inputs.items())
+    slots.extend((f"data.aux.{name}", Category.INPUTS, comp) for name, comp in config.data.aux.items())
     slots.extend(_iter_transform_slots(config.transforms))
 
     for task_name, task_cfg in config.tasks.items():

@@ -14,6 +14,7 @@ from mlfw.core import (
     ExperimentTracker,
     FrameworkError,
     Geometry,
+    ImageTransformPipeline,
     InputInfo,
     Modality,
     ModelError,
@@ -34,7 +35,7 @@ def test_taxonomy_enums_work_as_strings_and_closed_sets() -> None:
     assert Stage.TRAIN == "train"
     assert set(Stage) == {Stage.TRAIN, Stage.VAL, Stage.TEST}
     assert Modality.IMAGE == "image"
-    assert set(Modality) == {Modality.IMAGE, Modality.TEXT}
+    assert set(Modality) == {Modality.IMAGE, Modality.TEXT, Modality.TABULAR}
     assert Geometry.MASK == "mask"
     assert set(Geometry) == {Geometry.NONE, Geometry.IMAGE, Geometry.MASK}
     assert Category.TASKS == "tasks"
@@ -111,7 +112,10 @@ def test_sample_transform_protocol_accepts_structural_implementation() -> None:
     assert isinstance(CustomTransform(), SampleTransform)
 
 
-@pytest.mark.parametrize("abstract_cls", [SplitStrategy, ExperimentTracker, TargetEncoder])
+@pytest.mark.parametrize(
+    "abstract_cls",
+    [SplitStrategy, ExperimentTracker, TargetEncoder, ImageTransformPipeline],
+)
 def test_incomplete_abc_extension_point_refuses_instantiation(abstract_cls: type[object]) -> None:
     class Incomplete(abstract_cls):  # type: ignore[valid-type, misc]
         pass

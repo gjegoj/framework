@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -89,6 +89,23 @@ class SampleTransform(Protocol):
     """Transforms a single decoded `Sample`."""
 
     def __call__(self, sample: Sample) -> Sample: ...
+
+
+class ImageTransformPipeline(ABC):
+    """Image transform pipeline that resolves its inputs and masks against dataset geometry."""
+
+    @abstractmethod
+    def resolve_targets(
+        self,
+        image_inputs: Sequence[str],
+        masks_by_image: Mapping[str, Sequence[str]] | None = None,
+        aux_masks_by_image: Mapping[str, Sequence[str]] | None = None,
+    ) -> SampleTransform:
+        """Return a pipeline configured with concrete image inputs and aligned mask/aux targets."""
+
+    @abstractmethod
+    def __call__(self, sample: Sample) -> Sample:
+        """Apply image and mask transforms to a single decoded `Sample`."""
 
 
 @runtime_checkable
