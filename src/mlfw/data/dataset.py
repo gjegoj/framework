@@ -52,7 +52,7 @@ def collate_batch(samples: Sequence[Sample]) -> Batch:
         k: _collate_values([s.targets[k] for s in samples], key=k, require_tensor=True) for k in target_keys
     }
     meta = {k: [s.meta[k] for s in samples] for k in meta_keys}
-    return Batch(inputs=inputs, targets=targets, meta=meta, batch_size=len(samples))
+    return Batch(inputs=inputs, targets=targets, meta=meta, size=len(samples))
 
 
 class TableDataset(Dataset[Sample]):

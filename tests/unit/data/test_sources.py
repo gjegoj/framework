@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from mlfw.core import ConfigError, DataError
-from mlfw.data.sources import TableSource, cap_frame, source_registry
+from mlfw.data.sources import SOURCE_COLUMN, TableSource, cap_frame, source_registry
 
 
 def test_table_source_is_registered_in_catalog() -> None:
@@ -30,10 +30,11 @@ def test_table_source_loads_supported_file_formats(tmp_path: Path, suffix: str) 
 
     loaded = TableSource(file_path).load()
     assert isinstance(loaded, pd.DataFrame)
-    assert loaded.to_dict(orient="records") == frame.to_dict(orient="records")
+    assert loaded.drop(columns=[SOURCE_COLUMN]).to_dict(orient="records") == frame.to_dict(orient="records")
+    assert loaded[SOURCE_COLUMN].tolist() == ["data", "data"]
 
 
-def test_table_source_concatenates_path_sequence(tmp_path: Path) -> None:
+def test_table_source_concatenates_path_sequence_and_disambiguates_colliding_stems(tmp_path: Path) -> None:
     p1 = tmp_path / "part1.csv"
     p2 = tmp_path / "part2.csv"
     pd.DataFrame({"id": [1, 2]}).to_csv(p1, index=False)
@@ -42,19 +43,41 @@ def test_table_source_concatenates_path_sequence(tmp_path: Path) -> None:
     loaded = TableSource([p1, p2]).load()
     assert isinstance(loaded, pd.DataFrame)
     assert loaded["id"].tolist() == [1, 2, 3]
+    assert loaded[SOURCE_COLUMN].tolist() == ["part1", "part1", "part2"]
+
+    open_dir = tmp_path / "open"
+    local_dir = tmp_path / "local"
+    open_dir.mkdir()
+    local_dir.mkdir()
+    open_csv = open_dir / "train.csv"
+    local_csv = local_dir / "train.csv"
+    pd.DataFrame({"id": [1]}).to_csv(open_csv, index=False)
+    pd.DataFrame({"id": [2]}).to_csv(local_csv, index=False)
+
+    disambiguated = TableSource([open_csv, local_csv]).load()
+    assert isinstance(disambiguated, pd.DataFrame)
+    assert disambiguated[SOURCE_COLUMN].tolist() == ["open/train", "local/train"]
 
 
-def test_table_source_loads_presplit_mapping(tmp_path: Path) -> None:
-    train_p = tmp_path / "train.csv"
+def test_table_source_loads_presplit_mapping_and_named_sources_preserving_existing_column(tmp_path: Path) -> None:
+    train_open = tmp_path / "open_train.csv"
+    train_local = tmp_path / "local_train.csv"
     val_p = tmp_path / "val.csv"
-    pd.DataFrame({"x": [1, 2]}).to_csv(train_p, index=False)
-    pd.DataFrame({"x": [3]}).to_csv(val_p, index=False)
+    pd.DataFrame({"x": [1, 2]}).to_csv(train_open, index=False)
+    pd.DataFrame({"x": [3]}).to_csv(train_local, index=False)
+    pd.DataFrame({"x": [4], SOURCE_COLUMN: ["custom_val"]}).to_csv(val_p, index=False)
 
-    loaded = TableSource({"train": train_p, "val": val_p}).load()
+    loaded = TableSource(
+        {
+            "train": {"open_source": train_open, "local": train_local},
+            "val": val_p,
+        },
+    ).load()
     assert isinstance(loaded, dict)
     assert set(loaded) == {"train", "val"}
-    assert loaded["train"]["x"].tolist() == [1, 2]
-    assert loaded["val"]["x"].tolist() == [3]
+    assert loaded["train"]["x"].tolist() == [1, 2, 3]
+    assert loaded["train"][SOURCE_COLUMN].tolist() == ["open_source", "open_source", "local"]
+    assert loaded["val"][SOURCE_COLUMN].tolist() == ["custom_val"]
 
 
 def test_table_source_forwards_pandas_kwargs_directly(tmp_path: Path) -> None:
@@ -64,8 +87,8 @@ def test_table_source_forwards_pandas_kwargs_directly(tmp_path: Path) -> None:
     loaded = TableSource(csv_path, sep=";", dtype={"id": str}, encoding="utf-8").load()
     assert isinstance(loaded, pd.DataFrame)
     assert loaded.to_dict(orient="records") == [
-        {"id": "01", "label": "cat"},
-        {"id": "02", "label": "dog"},
+        {"id": "01", "label": "cat", SOURCE_COLUMN: "semicolon"},
+        {"id": "02", "label": "dog", SOURCE_COLUMN: "semicolon"},
     ]
 
 
@@ -95,6 +118,8 @@ def test_table_source_wraps_invalid_reader_kwargs_and_parse_errors(tmp_path: Pat
         ([], "empty"),
         ({}, "empty"),
         ({"train": []}, "empty"),
+        ({"train": {}}, "empty"),
+        ({"train": {"": "a.csv"}}, "empty"),
         ({"": "train.csv"}, "empty"),
         (b"train.csv", "expected path"),
         ([123], "expected path"),

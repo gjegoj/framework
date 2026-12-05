@@ -117,20 +117,20 @@ class Batch:
     inputs: dict[str, Any]
     targets: dict[str, Tensor] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
-    batch_size: int | None = None
+    size: int | None = None
 
     def __post_init__(self) -> None:
-        if self.batch_size is not None and (isinstance(self.batch_size, bool) or self.batch_size < 1):
-            raise ConfigError(f"Batch.batch_size must be a positive integer, got {self.batch_size!r}.")
-        if self.batch_size is None:
+        if self.size is not None and (isinstance(self.size, bool) or self.size < 1):
+            raise ConfigError(f"Batch.size must be a positive integer, got {self.size!r}.")
+        if self.size is None:
             inferred = _infer_batch_size(self.inputs, self.targets, self.meta)
             if inferred is not None and inferred > 0:
-                object.__setattr__(self, "batch_size", inferred)
+                object.__setattr__(self, "size", inferred)
 
     def __len__(self) -> int:
-        if self.batch_size is None:
-            raise DataError("Batch has no known batch_size.")
-        return self.batch_size
+        if self.size is None:
+            raise DataError("Batch has no known size.")
+        return self.size
 
     def to(self, *args: Any, **kwargs: Any) -> Batch:
         """Return a new Batch with all tensor-like values in `inputs` and `targets` moved."""
@@ -138,7 +138,7 @@ class Batch:
             inputs={k: _move_value(v, *args, **kwargs) for k, v in self.inputs.items()},
             targets={k: _move_value(v, *args, **kwargs) for k, v in self.targets.items()},
             meta=self.meta,
-            batch_size=self.batch_size,
+            size=self.size,
         )
 
 

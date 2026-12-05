@@ -131,19 +131,19 @@ def test_incomplete_abc_extension_point_refuses_instantiation(abstract_cls: type
         Incomplete()
 
 
-def test_batch_is_frozen_and_tracks_batch_size() -> None:
-    explicit = Batch(inputs={"text": ["a", "b", "c"]}, batch_size=3)
+def test_batch_is_frozen_and_tracks_size() -> None:
+    explicit = Batch(inputs={"text": ["a", "b", "c"]}, size=3)
     assert len(explicit) == 3
 
     inferred = Batch(inputs={"text": ["a", "b"]})
     assert len(inferred) == 2
 
     unknown = Batch(inputs={"scalar": 1})
-    with pytest.raises(DataError, match="batch_size"):
+    with pytest.raises(DataError, match="size"):
         len(unknown)
 
     with pytest.raises(ConfigError, match="positive integer"):
-        Batch(inputs={}, batch_size=0)
+        Batch(inputs={}, size=0)
 
     with pytest.raises(FrozenInstanceError):
         explicit.inputs = {}  # type: ignore[misc]
@@ -155,7 +155,7 @@ def test_batch_is_frozen_and_tracks_batch_size() -> None:
         def to(self, device: str) -> "_Movable":
             return _Movable(f"{self.tag}@{device}")
 
-    moved = Batch(inputs={"x": _Movable("a"), "text": ["hi"]}, meta={"id": [1]}, batch_size=1).to("cpu")
+    moved = Batch(inputs={"x": _Movable("a"), "text": ["hi"]}, meta={"id": [1]}, size=1).to("cpu")
     assert moved.inputs["x"].tag == "a@cpu"
     assert moved.inputs["text"] == ["hi"]
     assert len(moved) == 1

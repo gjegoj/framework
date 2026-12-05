@@ -18,11 +18,12 @@ from mlfw.data.encoders import (
 )
 from mlfw.data.prepare import PreparedData, prepare_table_data
 from mlfw.data.samplers import TrainSampler, WeightedClassSampler, sampler_registry
-from mlfw.data.sources import CAP_SEED, TableSource, cap_frame, source_registry
+from mlfw.data.sources import CAP_SEED, SOURCE_COLUMN, TableSource, cap_frame, source_registry
 from mlfw.data.splits import ColumnSplit, GroupSplit, RandomSplit, StratifiedSplit, split_registry
 
 __all__ = [
     "CAP_SEED",
+    "SOURCE_COLUMN",
     "ColumnSplit",
     "ContinuousEncoder",
     "GroupSplit",

@@ -14,7 +14,9 @@ from mlfw.core import CATALOG, Category, ConfigError, DataError, DataSource, Reg
 source_registry: Registry[DataSource] = CATALOG.registry(Category.SOURCES)
 
 CAP_SEED = 42
+SOURCE_COLUMN = "_source"
 type PathLike = str | Path
+type SplitSourceValue = PathLike | Sequence[PathLike] | Mapping[str, PathLike | Sequence[PathLike]]
 type _TableReader = Callable[[Path, dict[str, Any]], pd.DataFrame]
 
 _FORMAT_READERS: dict[str, _TableReader] = {
@@ -84,13 +86,47 @@ def cap_frame(
     return frame.sample(n=target_n, random_state=seed).reset_index(drop=True)
 
 
+def _disambiguate_source_names(paths: Sequence[Path]) -> list[str]:
+    names = [path.stem for path in paths]
+    if len(set(names)) == len(names):
+        return names
+    max_depth = max(len(path.parts) for path in paths)
+    for depth in range(2, max_depth + 1):
+        counts: dict[str, int] = {}
+        for name in names:
+            counts[name] = counts.get(name, 0) + 1
+        if all(count == 1 for count in counts.values()):
+            return names
+        names = [
+            "/".join((*path.parent.parts[-(depth - 1) :], path.stem)) if counts[name] > 1 else name
+            for path, name in zip(paths, names, strict=True)
+        ]
+    return names
+
+
+def _normalize_split_sources(value: SplitSourceValue, *, context: str) -> list[tuple[str, Path]]:
+    if isinstance(value, Mapping):
+        if not value:
+            raise ConfigError(f"{context}: named source mapping cannot be empty.")
+        entries: list[tuple[str, Path]] = []
+        for raw_name, raw_paths in value.items():
+            name = str(raw_name).strip()
+            if not name:
+                raise ConfigError(f"{context}: source name cannot be empty.")
+            paths = _normalize_path_list(raw_paths, context=f"{context}[{name}]")
+            entries.extend((name, file_path) for file_path in paths)
+        return entries
+    paths = _normalize_path_list(value, context=context)
+    return list(zip(_disambiguate_source_names(paths), paths, strict=True))
+
+
 @source_registry.register("table")
 class TableSource(DataSource):
-    """Loads `.csv`, `.tsv`, `.json`, or `.jsonl` manifests into DataFrames."""
+    """Loads `.csv`, `.tsv`, `.json`, or `.jsonl` manifests into DataFrames with a `_source` column."""
 
     def __init__(
         self,
-        path: PathLike | Sequence[PathLike] | Mapping[str, PathLike | Sequence[PathLike]],
+        path: PathLike | Sequence[PathLike] | Mapping[str, SplitSourceValue],
         **read_kwargs: Any,
     ) -> None:
         self._read_kwargs = dict(read_kwargs)
@@ -98,24 +134,29 @@ class TableSource(DataSource):
         if isinstance(path, Mapping):
             if not path:
                 raise ConfigError("TableSource: split path mapping cannot be empty.")
-            normalized: dict[str, list[Path]] = {}
+            normalized: dict[str, list[tuple[str, Path]]] = {}
             for split_name, split_value in path.items():
                 key = str(split_name).strip()
                 if not key:
                     raise ConfigError("TableSource: split name in path mapping cannot be empty.")
-                normalized[key] = _normalize_path_list(split_value, context=f"TableSource[{key}]")
-            self._sources: list[Path] | dict[str, list[Path]] = normalized
+                normalized[key] = _normalize_split_sources(split_value, context=f"TableSource[{key}]")
+            self._sources: list[tuple[str, Path]] | dict[str, list[tuple[str, Path]]] = normalized
         else:
-            self._sources = _normalize_path_list(path, context="TableSource")
+            self._sources = _normalize_split_sources(path, context="TableSource")
 
     def load(self) -> pd.DataFrame | dict[str, pd.DataFrame]:
         """Load either one combined DataFrame or pre-split DataFrames keyed by subset name."""
         if isinstance(self._sources, dict):
-            return {split_name: self._read_paths(paths) for split_name, paths in self._sources.items()}
-        return self._read_paths(self._sources)
+            return {split_name: self._read_sources(entries) for split_name, entries in self._sources.items()}
+        return self._read_sources(self._sources)
 
-    def _read_paths(self, paths: Sequence[Path]) -> pd.DataFrame:
-        frames = [self._read_file(file_path) for file_path in paths]
+    def _read_sources(self, entries: Sequence[tuple[str, Path]]) -> pd.DataFrame:
+        frames: list[pd.DataFrame] = []
+        for source_name, file_path in entries:
+            frame = self._read_file(file_path)
+            if SOURCE_COLUMN not in frame.columns:
+                frame = frame.assign(**{SOURCE_COLUMN: source_name})
+            frames.append(frame)
         return frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
 
     def _read_file(self, file_path: Path) -> pd.DataFrame:

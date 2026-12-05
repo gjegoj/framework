@@ -22,7 +22,7 @@ from mlfw.core import (
 )
 from mlfw.data.dataset import TableDataset
 from mlfw.data.samplers import TrainSampler
-from mlfw.data.sources import cap_frame, validate_max_samples
+from mlfw.data.sources import SOURCE_COLUMN, cap_frame, validate_max_samples
 
 log = logging.getLogger(__name__)
 
@@ -105,7 +105,9 @@ def prepare_table_data(
             targets=targets,
             aux=aux,
             transforms=stage_transforms.get(split_name, ()),
-            meta_columns=meta_columns,
+            meta_columns=tuple(
+                dict.fromkeys((*meta_columns, *((SOURCE_COLUMN,) if SOURCE_COLUMN in frame.columns else ()))),
+            ),
         )
         for split_name, frame in split_frames.items()
     }

@@ -21,3 +21,18 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **What's needed:**
   - Support keeping `uint8` tensors out of CPU sample transforms (`ToTensorV2` without `A.Normalize`) and applying device-side normalization (e.g., `albumentations.batch.InputNormalizer` or a model-bound normalization module) after accelerator transfer.
   - Enforce a single source of truth for normalization stats so normalization is never applied twice during training or skipped during inference/export.
+
+### Per-Source / Conditional Sample Transforms (`SwitchTransform`)
+- **Why:** Apply different augmentation branches to subsets of the same split (e.g., light augmentations on clean photos vs. strong augmentations on noisy/hard photos across multiple CSVs or by a domain/quality/class column) without duplicating shared `Resize` / `Normalize` / `ToTensorV2` steps and without wiring boilerplate `data.aux` encoders.
+- **What's needed:**
+  - Add `SwitchTransform(ImageTransformPipeline)` taking `column` (e.g., `_source` from `TableSource`, or any CSV column) + `branches` (+ optional `default`, with `null` branch = passthrough), reading the routing key from `sample.meta` (auto-collecting required `meta_columns` in `pipeline/build.py`) and forwarding `resolve_targets(...)` to every child branch.
+
+### Per-Source Evaluation Metrics (`val` / `test` Breakdown by `_source`)
+- **Why:** Track aggregate metrics alongside per-source metrics (e.g., `open_source` vs. `local` production data) so strong scores on one source cannot hide regressions on another.
+- **What's needed:**
+  - Read `batch.meta["_source"]` (already populated by `TableSource` and `prepare_table_data`) in `TrainingModule` during `val` / `test` when a split has multiple sources, updating cloned per-source `MetricCollection` instances and logging both aggregate and per-source metrics.
+
+### Revisit Top-Level Package Layout After Core Capability Modules Settle
+- **Why:** Reduce top-level package sprawl once `models/`, `losses/`, `metrics/`, `tasks/`, `training/`, and `callbacks/` reach their real scope without introducing package dependency cycles.
+- **What's needed:**
+  - Evaluate folding Lightning-only `callbacks/` under `training/callbacks/` and (if still small) grouping `losses/` + `metrics/` under `tasks/`, while keeping `transforms/` separate from `data/` and preserving the acyclic layering rules in `tests/test_layering.py`.

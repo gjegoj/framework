@@ -61,7 +61,7 @@ class TrainingModule(lightning.LightningModule):
     def _shared_step(self, batch: Batch, stage: Stage) -> Tensor:
         model_output = cast(ModelOutput, self.model(batch.inputs))
         log_kwargs: dict[str, Any] = {"on_step": False, "on_epoch": True}
-        if batch.batch_size is not None:
+        if batch.size is not None:
             log_kwargs["batch_size"] = len(batch)
 
         total: Tensor | None = None

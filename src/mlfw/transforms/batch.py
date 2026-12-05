@@ -215,7 +215,7 @@ class MixUp(_BatchMix):
             inputs={**batch.inputs, **mixed_inputs},
             targets={**batch.targets, **mixed_targets},
             meta=batch.meta,
-            batch_size=batch.batch_size,
+            size=batch.size,
         )
 
 
@@ -297,7 +297,7 @@ class CutMix(_BatchMix):
             inputs={**batch.inputs, **mixed_inputs},
             targets={**batch.targets, **mixed_targets},
             meta=batch.meta,
-            batch_size=batch.batch_size,
+            size=batch.size,
         )
 
 

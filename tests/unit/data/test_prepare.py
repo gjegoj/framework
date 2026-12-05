@@ -82,6 +82,7 @@ def test_prepare_table_data_discovers_metadata_and_builds_split_datasets(
     sample = prepared.datasets[Stage.TEST][0]
     assert sample.inputs["image"].shape == (4, 4, 3)
     assert "id" in sample.meta
+    assert sample.meta["_source"] == csv_path.stem
 
 
 def test_prepare_table_data_validates_closed_set_upfront_and_supports_identity_open_set(tmp_path: Path) -> None:

@@ -41,7 +41,7 @@ def test_classification_objective_exposes_default_head_and_metric_hooks() -> Non
     logits = torch.tensor([[1.0, 2.0, 3.0]])
     targets = torch.tensor([2])
     model_output = ModelOutput(outputs={"breed": logits}, features=BackboneOutput())
-    batch = Batch(inputs={}, targets={"breed": targets}, batch_size=1)
+    batch = Batch(inputs={}, targets={"breed": targets}, size=1)
 
     assert objective.default_head_target() == "linear"
     assert objective.metric_context(info) == {"num_classes": 3}
