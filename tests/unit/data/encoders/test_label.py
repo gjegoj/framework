@@ -17,18 +17,22 @@ def test_label_encoder_supports_list_mapping_file_and_index_cells(tmp_path: Path
     by_mapping = LabelEncoder(name="species", column="species", classes={0: "cat", 1: "dog", 2: "zebra"})
     by_file = LabelEncoder(name="species", column="species", classes=classes_file)
 
-    train_df = pd.DataFrame({"species": [" zebra ", "cat", 1, None]})
+    train_df = pd.DataFrame({"species": [" zebra ", "cat", 1]})
     for encoder in (by_list, by_mapping, by_file):
         info = encoder.fit(train_df)
         assert info.class_names == ("cat", "dog", "zebra")
         assert info.num_classes == 3
-        assert info.ignore_index == -100
+        assert info.ignore_index is None
         assert info.geometry is Geometry.NONE
         assert info.open_set is False
         assert encoder.encode(encoder.load({"species": "cat"})).item() == 0
         assert encoder.encode(encoder.load({"species": 1})).item() == 1
         assert encoder.encode(encoder.load({"species": 2.0})).item() == 2
-        assert encoder.encode(encoder.load({"species": None})).item() == -100
+
+    with_ignore = LabelEncoder(name="species", column="species", classes=["cat", "dog", "zebra"], ignore_index=-100)
+    ignore_info = with_ignore.fit(pd.DataFrame({"species": ["cat", None]}))
+    assert ignore_info.ignore_index == -100
+    assert with_ignore.encode(with_ignore.load({"species": None})).item() == -100
 
 
 def test_label_encoder_validates_train_and_eval_splits_upfront() -> None:
@@ -40,9 +44,8 @@ def test_label_encoder_validates_train_and_eval_splits_upfront() -> None:
     with pytest.raises(DataError, match="unknown class"):
         encoder.validate(pd.DataFrame({"y": ["fox"]}))
 
-    strict = LabelEncoder(name="y", column="y", classes=["cat", "dog"], ignore_index=None)
-    with pytest.raises(DataError, match="missing label"):
-        strict.fit(pd.DataFrame({"y": ["cat", None]}))
+    with pytest.raises(DataError, match=r"missing label.*ignore_index"):
+        encoder.fit(pd.DataFrame({"y": ["cat", None]}))
 
 
 def test_label_encoder_refuses_invalid_vocabularies_and_files(tmp_path: Path) -> None:

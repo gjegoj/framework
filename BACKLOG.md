@@ -15,3 +15,9 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **What's needed:**
   - Lift the single-input restriction in `src/mlfw/pipeline/build.py` once multi-input models are supported.
   - Route `Geometry.MASK` encoders declared in `data.inputs` (`MaskInputEncoder`) through `ImageTransformPipeline.resolve_targets(...)` and `AlbumentationsPipeline` (removing the fail-fast `ConfigError` guard in `_build_transforms`), so input masks stay spatially aligned with their paired image inputs.
+
+### On-Device Batch Normalization (`uint8` H2D -> GPU Normalize)
+- **Why:** Reduce DataLoader shared-memory RAM and host-to-device PCIe bandwidth by 4x on discrete CUDA GPUs with large inputs (`512x512+`, video/3D, high `num_workers`), and optionally fold `uint8 -> float` normalization directly into exported ONNX/TorchScript models.
+- **What's needed:**
+  - Support keeping `uint8` tensors out of CPU sample transforms (`ToTensorV2` without `A.Normalize`) and applying device-side normalization (e.g., `albumentations.batch.InputNormalizer` or a model-bound normalization module) after accelerator transfer.
+  - Enforce a single source of truth for normalization stats so normalization is never applied twice during training or skipped during inference/export.

@@ -7,6 +7,8 @@ import pytest
 
 from mlfw.core import (
     Batch,
+    BatchTransform,
+    BatchTransformPipeline,
     Category,
     ConfigError,
     DataError,
@@ -109,12 +111,17 @@ def test_sample_transform_protocol_accepts_structural_implementation() -> None:
         def __call__(self, sample: Sample) -> Sample:
             return sample
 
+    class CustomBatchTransform:
+        def __call__(self, batch: Batch) -> Batch:
+            return batch
+
     assert isinstance(CustomTransform(), SampleTransform)
+    assert isinstance(CustomBatchTransform(), BatchTransform)
 
 
 @pytest.mark.parametrize(
     "abstract_cls",
-    [SplitStrategy, ExperimentTracker, TargetEncoder, ImageTransformPipeline],
+    [SplitStrategy, ExperimentTracker, TargetEncoder, ImageTransformPipeline, BatchTransformPipeline],
 )
 def test_incomplete_abc_extension_point_refuses_instantiation(abstract_cls: type[object]) -> None:
     class Incomplete(abstract_cls):  # type: ignore[valid-type, misc]

@@ -13,6 +13,8 @@ from mlfw.core.entities import (
 )
 from mlfw.core.errors import ConfigError, DataError, FrameworkError, ModelError, RegistryError
 from mlfw.core.ports import (
+    BatchTransform,
+    BatchTransformPipeline,
     DataSource,
     ExperimentTracker,
     ImageTransformPipeline,
@@ -30,6 +32,8 @@ __all__ = [
     "CATALOG",
     "BackboneOutput",
     "Batch",
+    "BatchTransform",
+    "BatchTransformPipeline",
     "Category",
     "ComponentCatalog",
     "ConfigError",

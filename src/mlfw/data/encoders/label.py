@@ -34,8 +34,8 @@ class LabelEncoder(TargetEncoder):
         column (str): Table column containing class labels.
         classes (Sequence[str] | Mapping[int, str] | str | Path): Ordered class names, contiguous
             ``0..N-1`` index mapping, or path to a file with one class name per line.
-        ignore_index (int | None): Index emitted for missing cells; set ``None`` to forbid missing
-            labels. Defaults to ``-100``.
+        ignore_index (int | None): Index emitted for missing cells; ``None`` forbids missing labels
+            with a ``DataError``. Defaults to ``None``.
     """
 
     def __init__(
@@ -44,7 +44,7 @@ class LabelEncoder(TargetEncoder):
         column: str,
         *,
         classes: ClassVocabulary,
-        ignore_index: int | None = -100,
+        ignore_index: int | None = None,
     ) -> None:
         context = f"LabelEncoder '{name}'"
         self.name = name
@@ -73,7 +73,10 @@ class LabelEncoder(TargetEncoder):
         for raw in frame[self.column].tolist():
             if is_missing(raw):
                 if self.ignore_index is None:
-                    raise DataError(f"{context}: missing label in column '{self.column}'.")
+                    raise DataError(
+                        f"{context}: missing label in column '{self.column}'; "
+                        "set ignore_index (e.g., -100) to ignore missing labels.",
+                    )
                 continue
             label = normalize_label(raw)
             if label not in self._lookup:
@@ -97,7 +100,10 @@ class LabelEncoder(TargetEncoder):
         """Encode one label cell into a scalar ``int64`` tensor."""
         if is_missing(value):
             if self.ignore_index is None:
-                raise DataError(f"LabelEncoder '{self.name}': missing label in column '{self.column}'.")
+                raise DataError(
+                    f"LabelEncoder '{self.name}': missing label in column '{self.column}'; "
+                    "set ignore_index (e.g., -100) to ignore missing labels.",
+                )
             return torch.tensor(self.ignore_index, dtype=torch.long)
         label = normalize_label(value)
         idx = self._lookup.get(label)

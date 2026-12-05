@@ -24,7 +24,7 @@ make pre-commit   # run all pre-commit hooks across tracked files
 - **Understand before changing:** read the existing code, name what is wrong and why, propose trade-offs honestly, and wait for the owner's go-ahead on architectural decisions.
 - **Work in small, reviewable steps:** finish each increment with a green gate (`ruff`, `mypy`, `pytest`) and a concise report of what changed and what remains.
 - **Rethink rather than transcribe:** legacy code or external references define the *problem*, not the implementation. Re-derive each piece cleanly in this codebase's terms.
-- **Nothing without a consumer:** introduce a class, protocol, field, or config option only alongside the code that uses it and the test that pins it.
+- **Nothing without a consumer:** introduce a class, protocol, field, or config option only alongside the code that uses it and the test that pins it. Record valid deferred ideas in `BACKLOG.md` (in English, dated) instead of adding speculative code.
 - **Measure instead of assuming:** settle library behavior, API signatures, and edge cases with a quick experiment before building on them.
 
 ## Architecture and design
@@ -32,9 +32,10 @@ make pre-commit   # run all pre-commit hooks across tracked files
 - **Dependency rule:** dependencies point inward toward `src/mlfw/core/`. Configuration (`src/mlfw/config/`) stays independent of ML frameworks; third-party libraries live behind narrow boundaries inside their own capability packages; the composition root (`src/mlfw/pipeline/`) wires concrete parts together.
 - **Reuse before wrapping:** use standard library, PyTorch, TorchMetrics, Albumentations, and timm primitives directly via registry lookup and module fallbacks. Add a custom class or base class only when it provides real shared logic or behavior the library lacks — never write pass-through wrappers.
 - **Deep, cohesive modules:** favor deep modules with simple interfaces over shallow class hierarchies. Split distinct entities into focused files so extending the framework means adding a file rather than growing a monolith.
-- **Explicit over implicit:** declare every transform and training choice explicitly, derive shared facts once (never duplicate them across config sections), and fail fast at construction time with actionable messages.
+- **Explicit over implicit:** declare every transform and training choice explicitly, derive shared facts once (never duplicate them across config sections), and fail fast at construction time with actionable messages using the framework's core error hierarchy rather than leaking raw stdlib or library exceptions.
+- **Validate at boundaries:** enforce config and data invariants centrally at entry points (config schema, encoders, composition root), and trust internal contracts downstream instead of scattering redundant format or range checks.
 - **Idiomatic Python:** prefer `Protocol` for external-library and structural contracts, use `ABC` for framework-owned extension points (e.g., `DataSource`, `SplitStrategy`, `ExperimentTracker`), prefer explicit dependency injection over hidden global state, and express domain choices with standard types (`StrEnum`, frozen dataclasses).
-- **Readable domain naming:** name concepts after standard ML/domain terminology, keep one name per concept across packages, and write comments/docstrings only for design intent (*why*), never to restate code (*what*).
+- **Readable domain naming:** name concepts after standard ML/domain terminology, keep one name per concept across packages, and write concise Google-style docstrings with explicit parameter types (`arg (type): ...`, using `| None` rather than `, optional`, wrapped at 120 chars) for design intent (*why*), never to restate code (*what*).
 
 ## Tests as specification
 

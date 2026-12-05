@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from mlfw.core.entities import BackboneOutput, InputInfo, ModelOutput, Sample, TargetInfo
+from mlfw.core.entities import BackboneOutput, Batch, DatasetInfo, InputInfo, ModelOutput, Sample, TargetInfo
 from mlfw.core.taxonomy import Geometry
 
 if TYPE_CHECKING:
@@ -106,6 +106,25 @@ class ImageTransformPipeline(ABC):
     @abstractmethod
     def __call__(self, sample: Sample) -> Sample:
         """Apply image and mask transforms to a single decoded `Sample`."""
+
+
+@runtime_checkable
+class BatchTransform(Protocol):
+    """Transforms a collated `Batch`."""
+
+    def __call__(self, batch: Batch) -> Batch: ...
+
+
+class BatchTransformPipeline(ABC):
+    """Batch transform pipeline that resolves its inputs and target contracts against `DatasetInfo`."""
+
+    @abstractmethod
+    def resolve_targets(self, dataset_info: DatasetInfo) -> BatchTransform:
+        """Return a transform bound to concrete image inputs and compatible dataset targets."""
+
+    @abstractmethod
+    def __call__(self, batch: Batch) -> Batch:
+        """Apply the batch transform to a collated `Batch`."""
 
 
 @runtime_checkable
