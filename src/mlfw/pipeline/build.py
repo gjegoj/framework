@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
+import torch
 from lightning.pytorch.callbacks import Callback
 from torch.optim import Optimizer
 from torch.optim.optimizer import ParamsT
@@ -14,7 +15,6 @@ from mlfw.config import (
     ComponentConfig,
     ExperimentConfig,
     instantiate,
-    instantiate_with_context,
     validate_experiment_components,
 )
 from mlfw.core import (
@@ -27,14 +27,15 @@ from mlfw.core import (
     ImageAligned,
     ImageTransformPipeline,
     InputEncoder,
+    Layout,
     SampleTransform,
     Stage,
     TargetEncoder,
     TensorInfo,
 )
 from mlfw.data import prepare_table_data
+from mlfw.models import FeatureKey, Head, Model
 from mlfw.pipeline.bootstrap import load_builtin_packages
-from mlfw.pipeline.model import build_model
 from mlfw.tasks import Objective
 from mlfw.training import TrainingData, TrainingModule
 
@@ -58,10 +59,9 @@ def _reject_unsupported(config: ExperimentConfig) -> None:
 
 
 def _group_masks_by_image_input(
-    inputs: Mapping[str, InputEncoder],
+    image_inputs: Sequence[str],
     mask_sources: Mapping[str, InputEncoder | TargetEncoder],
 ) -> dict[str, tuple[str, ...]]:
-    image_inputs = [name for name, encoder in inputs.items() if encoder.geometry is Geometry.IMAGE]
     masks_by_image: dict[str, list[str]] = {}
 
     for mask_name, encoder in mask_sources.items():
@@ -72,13 +72,13 @@ def _group_masks_by_image_input(
             if len(image_inputs) != 1:
                 raise ConfigError(
                     f"Mask '{mask_name}' requires explicit 'image_input' when dataset has "
-                    f"{len(image_inputs)} image inputs ({image_inputs}).",
+                    f"{len(image_inputs)} image inputs ({list(image_inputs)}).",
                 )
             target_image = image_inputs[0]
         elif target_image not in image_inputs:
             raise ConfigError(
                 f"Mask '{mask_name}' references unknown or non-image input '{target_image}'; "
-                f"available image inputs: {image_inputs}.",
+                f"available image inputs: {list(image_inputs)}.",
             )
         masks_by_image.setdefault(target_image, []).append(mask_name)
 
@@ -98,8 +98,8 @@ def _build_transforms(
             f"Mask inputs {mask_inputs} are not supported in data.inputs; declare auxiliary masks under data.aux.",
         )
     image_inputs = tuple(name for name, encoder in inputs.items() if encoder.geometry is Geometry.IMAGE)
-    masks_by_image = _group_masks_by_image_input(inputs, targets)
-    aux_masks_by_image = _group_masks_by_image_input(inputs, aux or {})
+    masks_by_image = _group_masks_by_image_input(image_inputs, targets)
+    aux_masks_by_image = _group_masks_by_image_input(image_inputs, aux or {})
     registry = catalog.registry(Category.TRANSFORMS)
 
     transforms: dict[str, tuple[SampleTransform, ...]] = {}
@@ -174,35 +174,141 @@ def _build_tasks(
             elif task_config.loss.params()["ignore_index"] != target_info.ignore_index:
                 raise ConfigError(f"Task '{task_name}' loss ignore_index disagrees with its target encoder.")
         loss = (
-            instantiate_with_context(task_config.loss, catalog.registry(Category.LOSSES), **loss_context)
+            instantiate(task_config.loss, catalog.registry(Category.LOSSES), context=loss_context)
             if task_config.loss is not None
             else None
         )
-        objective = cast(
-            Objective,
-            instantiate_with_context(
-                task_config,
-                catalog.registry(Category.TASKS),
-                name=task_name,
-                weight=task_config.weight,
-                loss=loss,
-                target_info=target_info,
-            ),
+        objective = instantiate(
+            task_config,
+            catalog.registry(Category.TASKS),
+            context={
+                "name": task_name,
+                "weight": task_config.weight,
+                "loss": loss,
+                "target_info": target_info,
+            },
         )
+        if not isinstance(objective, Objective):
+            raise ConfigError(f"Task '{task_name}' must build an mlfw.tasks.Objective.")
         objectives[task_name] = objective
         predictions[task_name] = objective.prediction_info(target_info)
-        metric_ctx = objective.metric_context(target_info)
+        metric_context = objective.metric_context(target_info)
         if task_config.metrics:
             metrics[task_name] = {
-                metric_name: instantiate_with_context(
-                    metric_config,
-                    catalog.registry(Category.METRICS),
-                    **metric_ctx,
-                )
+                metric_name: instantiate(metric_config, catalog.registry(Category.METRICS), context=metric_context)
                 for metric_name, metric_config in task_config.metrics.items()
             }
 
     return objectives, predictions, metrics
+
+
+def _probe_feature_info(
+    model: Model,
+    example_inputs: Callable[[], Mapping[str, Any]],
+    sources_to_probe: Mapping[str, str],
+) -> dict[str, TensorInfo]:
+    modes = {module: module.training for module in model.modules()}
+    try:
+        model.eval()
+        with torch.no_grad():
+            probed = model.forward_features(example_inputs())
+    finally:
+        for module, training in modes.items():
+            module.training = training
+
+    resolved: dict[str, TensorInfo] = {}
+    for source, task_name in sources_to_probe.items():
+        value = probed[source]
+        if value.ndim not in (2, 4):
+            raise ConfigError(
+                f"Task '{task_name}' reads '{source}' with shape {tuple(value.shape)}; "
+                "declare in_features for a custom head."
+            )
+        resolved[source] = TensorInfo(Layout.GLOBAL if value.ndim == 2 else Layout.SPATIAL, value.shape[1])
+    return resolved
+
+
+def _attach_heads(
+    model: Model,
+    config: ExperimentConfig,
+    catalog: ComponentCatalog,
+    data: TrainingData,
+    predictions: Mapping[str, TensorInfo],
+) -> None:
+    known: dict[str, TensorInfo | None] = dict(model.available_features)
+    head_plans = []
+    sources_to_probe: dict[str, str] = {}
+    for task_name, prediction in predictions.items():
+        head_config = config.tasks[task_name].head
+        default_source = FeatureKey.DECODER if prediction.layout == Layout.SPATIAL else FeatureKey.EMBEDDING
+        source = (head_config.source if head_config else None) or default_source
+        if source not in known:
+            raise ConfigError(f"Task '{task_name}' reads unknown feature '{source}'. Available: {sorted(known)}.")
+        provided = head_config.in_features if head_config else None
+        if known[source] is None and provided is None:
+            sources_to_probe.setdefault(source, task_name)
+        head_plans.append((task_name, prediction, head_config, source, provided))
+
+    if sources_to_probe:
+        known.update(_probe_feature_info(model, data.example_inputs, sources_to_probe))
+
+    for task_name, prediction, head_config, source, provided in head_plans:
+        feature = known[source]
+        if feature is not None and provided is not None and provided != feature.channels:
+            raise ConfigError(
+                f"Task '{task_name}' declares in_features={provided} for '{source}', "
+                f"which has {feature.channels} channels."
+            )
+        in_features = feature.channels if feature is not None else provided
+        if in_features is None:
+            raise ConfigError(f"Task '{task_name}' requires explicit in_features for '{source}'.")
+        if head_config is None:
+            head = model.default_head(source, prediction, in_features)
+        else:
+            head = instantiate(
+                head_config,
+                catalog.registry(Category.HEADS),
+                in_features=in_features,
+                out_features=prediction.channels,
+            )
+        if not isinstance(head, Head):
+            raise ConfigError(f"Task '{task_name}' must build an mlfw.models.Head.")
+        try:
+            head.validate_layout(feature, prediction)
+        except ConfigError as exc:
+            raise ConfigError(f"Task '{task_name}', feature '{source}': {exc}") from exc
+        model.add_head(
+            task_name,
+            source,
+            head,
+            features=head_config.features if head_config else None,
+            in_features=provided,
+        )
+
+
+def _build_model(
+    config: ExperimentConfig,
+    catalog: ComponentCatalog,
+    data: TrainingData,
+    predictions: Mapping[str, TensorInfo],
+) -> Model:
+    model = instantiate(config.model, catalog.registry(Category.MODELS))
+    if not isinstance(model, Model):
+        raise ConfigError(f"model '{config.model.target}' must build an mlfw.models.Model.")
+    model.resolve_inputs(data.dataset_info.inputs, config.model.input_name)
+
+    projection = None
+    if declared := config.model.projection:
+        pooled = model.feature_info.get(FeatureKey.POOLED)
+        if pooled is None or pooled.layout != Layout.GLOBAL:
+            raise ConfigError("model.projection requires a global 'pooled' feature.")
+        out_features = declared.params().get("out_features")
+        if type(out_features) is not int or out_features < 1:
+            raise ConfigError("model.projection.out_features must be a positive integer.")
+        projection = instantiate(declared, catalog.registry(Category.PROJECTIONS), in_features=pooled.channels)
+    model.configure_features(config.model.features, projection)
+    _attach_heads(model, config, catalog, data, predictions)
+    return model
 
 
 def _build_optimization(
@@ -243,7 +349,7 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CA
 
     data = _build_data(config, catalog)
     objectives, predictions, metrics = _build_tasks(config, catalog, data.dataset_info)
-    model = build_model(config, catalog, data, predictions)
+    model = _build_model(config, catalog, data, predictions)
     optimizer_factory, scheduler_factory = _build_optimization(config, catalog)
 
     training_module = TrainingModule(

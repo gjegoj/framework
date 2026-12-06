@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -21,28 +23,29 @@ from mlfw.config import (
     load_config,
     validate_experiment_components,
 )
-from mlfw.core import CATALOG, ComponentCatalog, ConfigError, DataError, FrameworkError, ModelError, RegistryError
+from mlfw.core import CATALOG, ComponentCatalog, FrameworkError, RegistryError
 from mlfw.pipeline import YAML_THEME, Palette, global_rank, load_builtin_packages, run_experiment
 
-_ERROR_LABELS: tuple[tuple[type[FrameworkError], str], ...] = (
-    (ConfigError, "Config error"),
-    (DataError, "Data error"),
-    (ModelError, "Model error"),
-    (RegistryError, "Registry error"),
-)
+
+@contextmanager
+def _exit_on_error(console: Console) -> Iterator[None]:
+    try:
+        yield
+    except FrameworkError as exc:
+        console.print(f"[{Palette.ERROR}]{exc.label}:[/{Palette.ERROR}] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
 
 
-def _error_label(exc: FrameworkError) -> str:
-    for error_type, label in _ERROR_LABELS:
-        if isinstance(exc, error_type):
-            return label
-    return "Error"
-
-
-def _show_config(cfg: ExperimentConfig, console: Console) -> None:
+def _show_config(experiment_config: ExperimentConfig, console: Console) -> None:
     console.print(
         Panel(
-            Syntax(format_config_yaml(cfg), "yaml", theme=YAML_THEME, background_color="default", word_wrap=True),
+            Syntax(
+                format_config_yaml(experiment_config),
+                "yaml",
+                theme=YAML_THEME,
+                background_color="default",
+                word_wrap=True,
+            ),
             title="Run",
             border_style=Palette.MUTED,
             expand=False,
@@ -57,18 +60,17 @@ def _resolve_catalog(catalog: ComponentCatalog | None) -> ComponentCatalog:
     return CATALOG
 
 
-def _require_category(catalog: ComponentCatalog, category: str, console: Console) -> None:
+def _require_category(catalog: ComponentCatalog, category: str) -> None:
     categories = catalog.categories()
     if category not in categories:
         available = ", ".join(categories) or "<none>"
-        console.print(f"[{Palette.ERROR}]Unknown category '{category}'.[/{Palette.ERROR}] Available: {available}")
-        raise typer.Exit(code=1)
+        raise RegistryError(f"Unknown category '{category}'. Available: {available}.")
 
 
 def _render_component_list(catalog: ComponentCatalog, category: str | None, console: Console) -> None:
     categories = catalog.categories()
     if category is not None:
-        _require_category(catalog, category, console)
+        _require_category(catalog, category)
         categories = [category]
 
     if not categories:
@@ -80,33 +82,28 @@ def _render_component_list(catalog: ComponentCatalog, category: str | None, cons
     table.add_column("Name / Namespace", style=Palette.SUCCESS)
     table.add_column("Description")
 
-    for cat in categories:
-        reg = catalog.registry(cat)
-        for name, target in reg.entries().items():
-            table.add_row(cat, name, inspect_callable(target).description or "-")
-        for mod_name in reg.fallback_modules:
-            table.add_row(cat, f"{mod_name}.*", f"Direct lookup from `{mod_name}`")
+    for category_name in categories:
+        registry = catalog.registry(category_name)
+        for name, target in registry.entries().items():
+            table.add_row(category_name, name, inspect_callable(target).description or "-")
+        for module_name in registry.fallback_modules:
+            table.add_row(category_name, f"{module_name}.*", f"Direct lookup from `{module_name}`")
 
     console.print(table)
 
 
 def _render_component_inspect(catalog: ComponentCatalog, category: str, name: str, console: Console) -> None:
-    _require_category(catalog, category, console)
-
-    try:
-        target = catalog.registry(category).get(name)
-    except RegistryError as exc:
-        console.print(f"[{Palette.ERROR}]{escape(str(exc))}[/{Palette.ERROR}]")
-        raise typer.Exit(code=1) from exc
-
+    _require_category(catalog, category)
+    target = catalog.registry(category).get(name)
     summary = inspect_callable(target)
+
     table = Table(title=f"{category}.{name}", border_style=Palette.MUTED)
     table.add_column("Parameter", style=Palette.ACCENT)
     table.add_column("Type", style=Palette.WARNING)
     table.add_column("Default", style=Palette.SUCCESS)
 
-    for param in summary.parameters:
-        table.add_row(param.name, param.type_repr, param.default_repr)
+    for parameter in summary.parameters:
+        table.add_row(parameter.name, parameter.type_repr, parameter.default_repr)
 
     if summary.description:
         console.print(summary.description, markup=False)
@@ -114,7 +111,7 @@ def _render_component_inspect(catalog: ComponentCatalog, category: str, name: st
 
 
 def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
-    """Build the `mlfw` Typer CLI bound to an explicit catalog (or bootstrapped global default)."""
+    """Build the `mlfw` Typer CLI using an explicit catalog (or bootstrapped global default)."""
     cli = typer.Typer(name="mlfw", help="ML Framework v3 CLI", no_args_is_help=True)
 
     @cli.command()
@@ -124,22 +121,21 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
     ) -> None:
         """Resolve and validate an experiment configuration without running training."""
         console = get_console()
-        try:
-            cfg = load_config(config, overrides=overrides)
-            validate_experiment_components(cfg, _resolve_catalog(catalog))
-        except FrameworkError as exc:
-            console.print(f"[{Palette.ERROR}]{_error_label(exc)}:[/{Palette.ERROR}] {escape(str(exc))}")
-            raise typer.Exit(code=1) from exc
+        with _exit_on_error(console):
+            experiment_config = load_config(config, overrides=overrides)
+            validate_experiment_components(experiment_config, _resolve_catalog(catalog))
 
         console.print(f"[{Palette.SUCCESS}]Configuration is valid.[/{Palette.SUCCESS}]")
-        _show_config(cfg, console)
+        _show_config(experiment_config, console)
 
     @cli.command(name="list")
     def list_components(
         category: Annotated[str | None, typer.Argument(help="Optional component category to filter by.")] = None,
     ) -> None:
         """List registered components and fallback namespaces across categories."""
-        _render_component_list(_resolve_catalog(catalog), category, get_console())
+        console = get_console()
+        with _exit_on_error(console):
+            _render_component_list(_resolve_catalog(catalog), category, console)
 
     @cli.command()
     def inspect(
@@ -147,7 +143,9 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
         name: Annotated[str, typer.Argument(help="Registered or fallback component name.")],
     ) -> None:
         """Show constructor parameters, types, and defaults for a component."""
-        _render_component_inspect(_resolve_catalog(catalog), category, name, get_console())
+        console = get_console()
+        with _exit_on_error(console):
+            _render_component_inspect(_resolve_catalog(catalog), category, name, console)
 
     @cli.command()
     def schema(
@@ -169,25 +167,20 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
     ) -> None:
         """Train, validate, and optionally test an experiment configuration."""
         console = get_console()
-        try:
-            cfg = load_config(config, overrides=overrides)
+        with _exit_on_error(console):
+            experiment_config = load_config(config, overrides=overrides)
             if global_rank() == 0:
-                _show_config(cfg, console)
-            run_experiment(cfg, catalog=_resolve_catalog(catalog))
-        except FrameworkError as exc:
-            console.print(f"[{Palette.ERROR}]{_error_label(exc)}:[/{Palette.ERROR}] {escape(str(exc))}")
-            raise typer.Exit(code=1) from exc
+                _show_config(experiment_config, console)
+            run_experiment(experiment_config, catalog=_resolve_catalog(catalog))
 
     @cli.command()
     def export(
         checkpoint: Annotated[Path, typer.Option("--checkpoint", help="Path to trained checkpoint.")],
         config: Annotated[Path, typer.Option("--config", help="Path to experiment YAML configuration.")],
     ) -> None:
-        """Export a trained checkpoint (implemented in Stage 4)."""
+        """Export a trained checkpoint (not yet implemented)."""
         del checkpoint, config
-        get_console().print(
-            f"[{Palette.WARNING}]`mlfw export` is not yet implemented (scheduled for Stage 4).[/{Palette.WARNING}]",
-        )
+        get_console().print(f"[{Palette.WARNING}]`mlfw export` is not implemented yet.[/{Palette.WARNING}]")
         raise typer.Exit(code=2)
 
     return cli

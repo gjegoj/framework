@@ -227,7 +227,7 @@ def test_validate_experiment_components_honors_registry_injected_params(
     validate_experiment_components(load_config(write_yaml("custom_head.yaml", yaml_text)), catalog)
 
 
-def test_loader_and_training_configs_forward_extra_kwargs_and_refuse_owned_or_settled() -> None:
+def test_loader_and_training_configs_forward_extra_kwargs_and_refuse_reserved_keys() -> None:
     loader = LoaderConfig.model_validate(
         {"batch_size": 16, "drop_last": True, "prefetch_factor": 2, "persistent_workers": True},
     )

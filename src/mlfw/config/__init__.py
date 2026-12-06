@@ -3,8 +3,6 @@
 from mlfw.config.instantiate import (
     ComponentConfig,
     instantiate,
-    instantiate_with_context,
-    locate_target,
     resolve_callable,
     validate_component,
 )
@@ -45,10 +43,8 @@ __all__ = [
     "format_config_yaml",
     "inspect_callable",
     "instantiate",
-    "instantiate_with_context",
     "load_config",
     "load_raw_config",
-    "locate_target",
     "read_parameters",
     "resolve_callable",
     "validate_component",

@@ -78,6 +78,7 @@ def test_cli_validate_rejects_invalid_schema(
     bad_path = write_yaml("bad.yaml", "unknown: true\n")
     res = runner.invoke(isolated_cli, ["validate", str(bad_path)])
     assert res.exit_code == 1
+    assert "Config error:" in res.stdout
 
 
 def test_cli_validate_rejects_invalid_component_parameters(
@@ -138,6 +139,7 @@ def test_cli_inspect_shows_parameters(isolated_cli: typer.Typer, name: str, expe
 def test_cli_inspect_rejects_unknown_component(isolated_cli: typer.Typer) -> None:
     res = runner.invoke(isolated_cli, ["inspect", "optimizers", "NoSuchOptim"])
     assert res.exit_code == 1
+    assert "Registry error:" in res.stdout
 
 
 def test_cli_inspect_native_albumentations_transform() -> None:

@@ -13,7 +13,7 @@ from mlfw.config.instantiate import ComponentConfig, validate_component
 from mlfw.config.loader import load_raw_config
 from mlfw.core.errors import ConfigError
 from mlfw.core.registry import CATALOG, ComponentCatalog, Registry
-from mlfw.core.taxonomy import Category
+from mlfw.core.taxonomy import Category, Stage
 
 PRUNE_NULL_SECTIONS: tuple[str, ...] = (Category.CALLBACKS, Category.EXPORT, Category.TRACKING)
 
@@ -33,22 +33,18 @@ class RunConfig(BaseModel):
 
 
 class ForwardSection(BaseModel):
-    """Schema section forwarding unknown keys verbatim while blocking framework-owned keys."""
+    """Schema section forwarding unknown keys verbatim while blocking framework-reserved keys."""
 
     model_config = ConfigDict(extra="allow")
 
-    owned: ClassVar[Mapping[str, str]] = {}
-    settled: ClassVar[Mapping[str, str]] = {}
+    reserved_keys: ClassVar[Mapping[str, str]] = {}
 
     @model_validator(mode="after")
     def _reject_reserved_extra_keys(self) -> Self:
         extras = self.params()
-        for key, location in self.owned.items():
+        for key, reason in self.reserved_keys.items():
             if key in extras:
-                raise ValueError(f"Declare '{key}' once, at {location}.")
-        for key, reason in self.settled.items():
-            if key in extras:
-                raise ValueError(f"'{key}' is managed by the framework: {reason}.")
+                raise ValueError(f"Key '{key}' is managed by the framework ({reason}).")
         return self
 
     def params(self) -> dict[str, Any]:
@@ -59,11 +55,9 @@ class ForwardSection(BaseModel):
 class LoaderConfig(ForwardSection):
     """DataLoader runtime settings; extra keys forward directly to `torch.utils.data.DataLoader`."""
 
-    owned: ClassVar[Mapping[str, str]] = {
-        "dataset": "data.source / data.inputs",
-        "collate_fn": "the framework batch collator",
-    }
-    settled: ClassVar[Mapping[str, str]] = {
+    reserved_keys: ClassVar[Mapping[str, str]] = {
+        "dataset": "configured via data.source and data.inputs",
+        "collate_fn": "managed by the framework batch collator",
         "shuffle": "training shuffles unless a sampler is declared; evaluation preserves order",
         "batch_sampler": "use data.loader.sampler with batch_size instead",
     }
@@ -127,19 +121,39 @@ class TransformsConfig(BaseModel):
 
 
 class ModelConfig(ComponentConfig):
-    """Family options are forwarded to the native library factory."""
+    """Model declaration with extra options forwarded to the underlying model constructor."""
 
-    features: dict[str, str] = Field(default_factory=dict)
-    input_name: str | None = None
-    projection: ComponentConfig | None = None
+    features: dict[str, str] = Field(
+        default_factory=dict,
+        description="Named intermediate module hooks (`feature_name -> module.path`).",
+    )
+    input_name: str | None = Field(
+        default=None,
+        description="Explicit dataset image input name for single-image models with multiple image streams.",
+    )
+    projection: ComponentConfig | None = Field(
+        default=None,
+        description="Optional shared projection (`pooled -> embedding`) component.",
+    )
 
 
 class HeadConfig(ComponentConfig):
-    """The source feature and published activations belong to model assembly."""
+    """Task prediction head declaration, source feature routing, and optional head hooks."""
 
-    source: str | None = None
-    in_features: int | None = Field(default=None, gt=0, strict=True)
-    features: dict[str, str] = Field(default_factory=dict)
+    source: str | None = Field(
+        default=None,
+        description="Model feature key feeding this head (defaults to 'embedding' or 'decoder').",
+    )
+    in_features: int | None = Field(
+        default=None,
+        gt=0,
+        strict=True,
+        description="Optional explicit input channel count (skips probing for hooked or untyped features).",
+    )
+    features: dict[str, str] = Field(
+        default_factory=dict,
+        description="Named intermediate head hooks (`feature_name -> submodule.path`).",
+    )
 
 
 class TaskConfig(ComponentConfig):
@@ -175,10 +189,10 @@ class SchedulerConfig(ComponentConfig):
 class TrainingConfig(ForwardSection):
     """Optimizer, scheduler, and trainer settings; extra keys forward to `lightning.Trainer`."""
 
-    owned: ClassVar[Mapping[str, str]] = {
-        "default_root_dir": "run.output_dir",
-        "callbacks": "top-level callbacks",
-        "logger": "top-level tracking",
+    reserved_keys: ClassVar[Mapping[str, str]] = {
+        "default_root_dir": "configured via run.output_dir",
+        "callbacks": "configured via top-level callbacks",
+        "logger": "configured via top-level tracking",
     }
 
     optimizer: ComponentConfig = Field(description="Optimizer component (`_target_` and optimizer kwargs).")
@@ -238,18 +252,16 @@ def load_config(path: str | Path, overrides: Sequence[str] | None = None) -> Exp
 
 def _iter_transform_slots(transforms: TransformsConfig) -> list[tuple[str, Category, ComponentConfig]]:
     slots: list[tuple[str, Category, ComponentConfig]] = []
-    for split_name, declared in (
-        ("train", transforms.train),
-        ("val", transforms.val),
-        ("test", transforms.test),
-    ):
+    for stage in Stage:
+        declared = getattr(transforms, stage)
         if declared is None:
             continue
         if isinstance(declared, ComponentConfig):
-            slots.append((f"transforms.{split_name}", Category.TRANSFORMS, declared))
+            slots.append((f"transforms.{stage}", Category.TRANSFORMS, declared))
         else:
             slots.extend(
-                (f"transforms.{split_name}[{idx}]", Category.TRANSFORMS, comp) for idx, comp in enumerate(declared)
+                (f"transforms.{stage}[{index}]", Category.TRANSFORMS, component)
+                for index, component in enumerate(declared)
             )
     return slots
 
@@ -269,21 +281,21 @@ def _iter_component_slots(config: ExperimentConfig) -> list[tuple[str, Category,
     if config.training.scheduler is not None:
         slots.append(("training.scheduler", Category.SCHEDULERS, config.training.scheduler))
 
-    slots.extend((f"data.inputs.{name}", Category.INPUTS, comp) for name, comp in config.data.inputs.items())
-    slots.extend((f"data.aux.{name}", Category.INPUTS, comp) for name, comp in config.data.aux.items())
+    slots.extend((f"data.inputs.{name}", Category.INPUTS, component) for name, component in config.data.inputs.items())
+    slots.extend((f"data.aux.{name}", Category.INPUTS, component) for name, component in config.data.aux.items())
     slots.extend(_iter_transform_slots(config.transforms))
 
-    for task_name, task_cfg in config.tasks.items():
-        slots.append((f"tasks.{task_name}", Category.TASKS, task_cfg))
-        if task_cfg.target_encoder is not None:
-            slots.append((f"tasks.{task_name}.target_encoder", Category.TARGETS, task_cfg.target_encoder))
-        if task_cfg.head is not None:
-            slots.append((f"tasks.{task_name}.head", Category.HEADS, task_cfg.head))
-        if task_cfg.loss is not None:
-            slots.append((f"tasks.{task_name}.loss", Category.LOSSES, task_cfg.loss))
+    for task_name, task_config in config.tasks.items():
+        slots.append((f"tasks.{task_name}", Category.TASKS, task_config))
+        if task_config.target_encoder is not None:
+            slots.append((f"tasks.{task_name}.target_encoder", Category.TARGETS, task_config.target_encoder))
+        if task_config.head is not None:
+            slots.append((f"tasks.{task_name}.head", Category.HEADS, task_config.head))
+        if task_config.loss is not None:
+            slots.append((f"tasks.{task_name}.loss", Category.LOSSES, task_config.loss))
         slots.extend(
-            (f"tasks.{task_name}.metrics.{m_name}", Category.METRICS, m_cfg)
-            for m_name, m_cfg in task_cfg.metrics.items()
+            (f"tasks.{task_name}.metrics.{metric_name}", Category.METRICS, metric_config)
+            for metric_name, metric_config in task_config.metrics.items()
         )
 
     for section_category, mapping in (
@@ -291,7 +303,7 @@ def _iter_component_slots(config: ExperimentConfig) -> list[tuple[str, Category,
         (Category.TRACKING, config.tracking),
         (Category.EXPORT, config.export),
     ):
-        slots.extend((f"{section_category}.{name}", section_category, comp) for name, comp in mapping.items())
+        slots.extend((f"{section_category}.{name}", section_category, component) for name, component in mapping.items())
 
     return slots
 
@@ -305,8 +317,8 @@ def validate_experiment_components(
     """Resolve and signature-check declared components against loaded registries or dotted paths."""
     known = set(catalog.categories())
     overrides = injected_by_category or {}
-    for section, category, comp in _iter_component_slots(config):
-        reg: Registry[Any] | None = catalog.registry(category) if category in known else None
-        injected = set(reg.injected_params) if reg is not None else set()
+    for section, category, component in _iter_component_slots(config):
+        registry: Registry[Any] | None = catalog.registry(category) if category in known else None
+        injected = set(registry.injected_params) if registry is not None else set()
         injected.update(overrides.get(category, ()))
-        validate_component(comp, reg, section=section, injected=injected)
+        validate_component(component, registry, section=section, injected=injected)

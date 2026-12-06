@@ -11,8 +11,8 @@ from mlfw.core.errors import RegistryError
 type TypeCoercer = Callable[[Any], Any]
 
 
-def _normalize_modules(modules: str | Sequence[str]) -> list[str]:
-    items = [modules] if isinstance(modules, str) else list(modules)
+def _normalize_strings(values: str | Collection[str]) -> list[str]:
+    items = [values] if isinstance(values, str) else list(values)
     return list(dict.fromkeys(items))
 
 
@@ -25,18 +25,23 @@ class Registry[T]:
         *,
         fallback_modules: str | Sequence[str] = (),
         fallback_filter: Callable[[Any], bool] | None = None,
-        injected_params: Collection[str] = (),
+        injected_params: str | Collection[str] = (),
     ) -> None:
         self.category = str(category)
         self._entries: dict[str, Callable[..., T]] = {}
-        self._fallback_modules: list[str] = _normalize_modules(fallback_modules)
+        self._fallback_modules: list[str] = _normalize_strings(fallback_modules)
         self._fallback_filter = fallback_filter
-        self._injected_params: set[str] = set(injected_params)
+        self._injected_params: set[str] = set(_normalize_strings(injected_params))
 
     @property
     def fallback_modules(self) -> tuple[str, ...]:
         """Module paths searched when a name is not explicitly registered."""
         return tuple(self._fallback_modules)
+
+    @property
+    def fallback_filter(self) -> Callable[[Any], bool] | None:
+        """Predicate filtering callables resolved via `fallback_modules`."""
+        return self._fallback_filter
 
     @property
     def injected_params(self) -> frozenset[str]:
@@ -45,17 +50,17 @@ class Registry[T]:
 
     def add_fallback_modules(self, modules: str | Sequence[str]) -> None:
         """Append fallback module paths idempotently."""
-        for mod in _normalize_modules(modules):
-            if mod not in self._fallback_modules:
-                self._fallback_modules.append(mod)
+        for module_name in _normalize_strings(modules):
+            if module_name not in self._fallback_modules:
+                self._fallback_modules.append(module_name)
 
     def set_fallback_filter(self, predicate: Callable[[Any], bool] | None) -> None:
         """Set or replace the predicate filtering fallback-resolved callables."""
         self._fallback_filter = predicate
 
-    def add_injected_params(self, params: Collection[str]) -> None:
+    def add_injected_params(self, params: str | Collection[str]) -> None:
         """Record framework-injected constructor parameter names idempotently."""
-        self._injected_params.update(params)
+        self._injected_params.update(_normalize_strings(params))
 
     def register(self, name: str) -> Callable[[Callable[..., T]], Callable[..., T]]:
         """Return a class/callable decorator registering under `name`."""
@@ -81,11 +86,11 @@ class Registry[T]:
             return self._entries[cleaned]
 
         if not cleaned.startswith("_"):
-            for mod_name in self._fallback_modules:
+            for module_name in self._fallback_modules:
                 try:
-                    module = importlib.import_module(mod_name)
+                    module = importlib.import_module(module_name)
                 except ModuleNotFoundError as exc:
-                    if exc.name is not None and (mod_name == exc.name or mod_name.startswith(f"{exc.name}.")):
+                    if exc.name is not None and (module_name == exc.name or module_name.startswith(f"{exc.name}.")):
                         continue
                     raise
                 candidate = getattr(module, cleaned, None)
@@ -124,7 +129,7 @@ class ComponentCatalog:
         *,
         fallback_modules: str | Sequence[str] = (),
         fallback_filter: Callable[[Any], bool] | None = None,
-        injected_params: Collection[str] = (),
+        injected_params: str | Collection[str] = (),
     ) -> Registry[Any]:
         """Get or create a category registry, attaching any fallback modules, filter, or injected params."""
         key = str(category)
@@ -164,15 +169,15 @@ class ComponentCatalog:
     def merge(self, other: ComponentCatalog) -> None:
         """Copy registries, fallbacks, filters, injected params, and coercers from `other`."""
         for category in other.categories():
-            src = other.registry(category)
-            dst = self.registry(
+            source_registry = other.registry(category)
+            target_registry = self.registry(
                 category,
-                fallback_modules=src.fallback_modules,
-                fallback_filter=src._fallback_filter,
-                injected_params=src.injected_params,
+                fallback_modules=source_registry.fallback_modules,
+                fallback_filter=source_registry.fallback_filter,
+                injected_params=source_registry.injected_params,
             )
-            for name, target in src.entries().items():
-                dst.register(name)(target)
+            for name, target in source_registry.entries().items():
+                target_registry.register(name)(target)
         for target_type, coercer in other.type_coercers().items():
             self.register_type_coercer(target_type, coercer)
 

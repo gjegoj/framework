@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from mlfw.config import ComponentConfig, inspect_callable, instantiate, instantiate_with_context, validate_component
+from mlfw.config import ComponentConfig, inspect_callable, instantiate, validate_component
 from mlfw.core import ConfigError, Registry
 
 
@@ -112,21 +112,20 @@ def test_instantiate_applies_injected_type_coercers() -> None:
     assert built == _NeedsPath(location=Path("data/birds.csv"))
 
 
-def test_instantiate_with_context_passes_only_accepted_parameters(optimizer_registry: Registry[object]) -> None:
-    built = instantiate_with_context(
+def test_instantiate_context_passes_only_accepted_parameters(optimizer_registry: Registry[object]) -> None:
+    built = instantiate(
         ComponentConfig(target="sgd", lr=0.05),
         optimizer_registry,
-        momentum=0.8,
-        unused_context_arg="ignored",
+        context={"momentum": 0.8, "unused_context_arg": "ignored"},
     )
     assert built == _DummyOptimizer(lr=0.05, momentum=0.8)
 
 
-def test_instantiate_with_context_rejects_collision_with_yaml_param(
+def test_instantiate_context_rejects_collision_with_yaml_param(
     optimizer_registry: Registry[object],
 ) -> None:
     with pytest.raises(ConfigError, match="conflicting framework-injected parameter"):
-        instantiate_with_context(ComponentConfig(target="sgd", lr=0.05), optimizer_registry, lr=0.1)
+        instantiate(ComponentConfig(target="sgd", lr=0.05), optimizer_registry, context={"lr": 0.1})
 
 
 @pytest.mark.parametrize(
