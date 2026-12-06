@@ -43,7 +43,7 @@ def _validation_catalog() -> ComponentCatalog:
         (Category.SOURCES, "table"),
         (Category.SPLITS, "random"),
         (Category.INPUTS, "image"),
-        (Category.BACKBONES, "timm"),
+        (Category.MODELS, "timm"),
         (Category.TASKS, "classification"),
     ):
         catalog.registry(category).register(name)(_FlexibleComponent)
@@ -68,8 +68,7 @@ data:
   source: {{ _target_: table, path: train.csv }}
   split: {{ _target_: random }}
   inputs: {{ image: {{ _target_: image, column: image_path }} }}
-{transforms_block}model:
-  backbone: {backbone}
+{transforms_block}model: {backbone}
 tasks:
   y:
     _target_: classification
@@ -101,8 +100,7 @@ transforms:
       - _target_: Resize
         height: ${vars.size}
         width: ${vars.size}
-model:
-  backbone: { _target_: timm, name: resnet18 }
+model: { _target_: timm, name: resnet18 }
 tasks:
   contrastive:
     _target_: my_pkg.tasks.CustomContrastiveTask
@@ -147,8 +145,7 @@ data:
   source: { _target_: table, path: train.csv }
   split: { _target_: stratified, column: "${tasks.breed.target_encoder.column}" }
   inputs: { image: { _target_: image, column: image_path } }
-model:
-  backbone: { _target_: timm, name: resnet18 }
+model: { _target_: timm, name: resnet18 }
 tasks:
   breed:
     _target_: classification
@@ -197,7 +194,7 @@ def test_validate_experiment_components_accepts_valid_loaded_and_dotted_componen
     [
         ({"optimizer": "{ _target_: sgd, unknown_arg: 1 }"}, r"\[training\.optimizer\].*does not accept"),
         ({"optimizer": "{ _target_: nonexistent_opt }"}, r"\[training\.optimizer\].*Unknown component"),
-        ({"backbone": "{ _target_: missing_pkg_xyz.backbone.Net }"}, r"\[model\.backbone\].*Failed to import module"),
+        ({"backbone": "{ _target_: missing_pkg_xyz.backbone.Net }"}, r"\[model\].*Failed to import module"),
     ],
 )
 def test_validate_experiment_components_rejects_invalid_components(

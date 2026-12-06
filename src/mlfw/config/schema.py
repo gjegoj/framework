@@ -126,12 +126,20 @@ class TransformsConfig(BaseModel):
     )
 
 
-class ModelConfig(BaseModel):
-    """Model backbone configuration."""
+class ModelConfig(ComponentConfig):
+    """Family options are forwarded to the native library factory."""
 
-    model_config = ConfigDict(extra="forbid")
+    features: dict[str, str] = Field(default_factory=dict)
+    input_name: str | None = None
+    projection: ComponentConfig | None = None
 
-    backbone: ComponentConfig = Field(description="Feature-extractor backbone component.")
+
+class HeadConfig(ComponentConfig):
+    """The source feature and published activations belong to model assembly."""
+
+    source: str | None = None
+    in_features: int | None = Field(default=None, gt=0, strict=True)
+    features: dict[str, str] = Field(default_factory=dict)
 
 
 class TaskConfig(ComponentConfig):
@@ -143,7 +151,7 @@ class TaskConfig(ComponentConfig):
     )
     weight: float = Field(default=1.0, ge=0.0, description="Scalar loss weight in multi-task summation.")
     lr: float | None = Field(default=None, gt=0.0, description="Optional per-task learning rate override.")
-    head: ComponentConfig | None = Field(default=None, description="Optional task head override.")
+    head: HeadConfig | None = Field(default=None, description="Optional task head override.")
     loss: ComponentConfig | None = Field(default=None, description="Optional loss function override.")
     metrics: dict[str, ComponentConfig] = Field(
         default_factory=dict,
@@ -196,7 +204,7 @@ class ExperimentConfig(BaseModel):
         default_factory=TransformsConfig,
         description="Per-split sample transform pipelines.",
     )
-    model: ModelConfig = Field(description="Model backbone configuration.")
+    model: ModelConfig = Field(description="Model family and native constructor options.")
     tasks: dict[str, TaskConfig] = Field(min_length=1, description="Named training tasks.")
     training: TrainingConfig = Field(description="Optimizer, scheduler, and trainer loop settings.")
     callbacks: dict[str, ComponentConfig] = Field(default_factory=dict, description="Optional trainer callbacks.")
@@ -249,9 +257,11 @@ def _iter_transform_slots(transforms: TransformsConfig) -> list[tuple[str, Categ
 def _iter_component_slots(config: ExperimentConfig) -> list[tuple[str, Category, ComponentConfig]]:
     slots: list[tuple[str, Category, ComponentConfig]] = [
         ("data.source", Category.SOURCES, config.data.source),
-        ("model.backbone", Category.BACKBONES, config.model.backbone),
+        ("model", Category.MODELS, config.model),
         ("training.optimizer", Category.OPTIMIZERS, config.training.optimizer),
     ]
+    if config.model.projection is not None:
+        slots.append(("model.projection", Category.PROJECTIONS, config.model.projection))
     if config.data.split is not None:
         slots.append(("data.split", Category.SPLITS, config.data.split))
     if config.data.loader.sampler is not None:

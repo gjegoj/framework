@@ -1,8 +1,22 @@
-"""Backbones, heads, and the composite model."""
+"""Models, feature contracts, and prediction heads."""
 
-from mlfw.models import backbones as backbones
-from mlfw.models import heads as heads
-from mlfw.models.composite import CompositeModel, as_module_dict
-from mlfw.models.registry import backbone_registry, head_registry
+from mlfw.models.base import FeatureKey, ImageModel, Model
+from mlfw.models.heads import Head, LinearHead, MLPHead, PooledHead
+from mlfw.models.registry import head_registry, model_registry, projection_registry
+from mlfw.models.smp import SmpModel
+from mlfw.models.timm import TimmModel
 
-__all__ = ["CompositeModel", "as_module_dict", "backbone_registry", "head_registry"]
+__all__ = [
+    "FeatureKey",
+    "Head",
+    "ImageModel",
+    "LinearHead",
+    "MLPHead",
+    "Model",
+    "PooledHead",
+    "SmpModel",
+    "TimmModel",
+    "head_registry",
+    "model_registry",
+    "projection_registry",
+]

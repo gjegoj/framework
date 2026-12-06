@@ -20,7 +20,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "tracking": {"core"},
     "data": {"core"},
     "tasks": {"core", "losses", "metrics"},
-    "training": {"core", "data", "models", "tasks"},
+    "training": {"core", "data", "tasks"},
     "export": {"core", "models"},
     "callbacks": {"core", "visualization"},
     "pipeline": {
@@ -54,6 +54,7 @@ THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
     "rich": {"cli", "pipeline"},
     "albumentations": {"transforms"},
     "timm": {"models"},
+    "segmentation_models_pytorch": {"models"},
     "torchmetrics": {"metrics", "training"},
     "pandas": {"data"},
     "sklearn": {"data"},

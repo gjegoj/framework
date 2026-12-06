@@ -24,7 +24,7 @@ def test_load_builtin_packages_populates_fresh_isolated_catalog() -> None:
         Category.TARGETS,
         Category.SAMPLERS,
         Category.TRANSFORMS,
-        Category.BACKBONES,
+        Category.MODELS,
         Category.HEADS,
         Category.TASKS,
         Category.LOSSES,
@@ -38,7 +38,7 @@ def test_load_builtin_packages_populates_fresh_isolated_catalog() -> None:
 
     assert catalog.registry(Category.SOURCES).get("table") is not None
     assert catalog.registry(Category.TARGETS).get("label") is not None
-    assert catalog.registry(Category.BACKBONES).get("timm") is not None
+    assert catalog.registry(Category.MODELS).get("timm") is not None
     assert catalog.registry(Category.HEADS).get("linear") is not None
     assert catalog.registry(Category.TASKS).get("classification") is not None
     assert catalog.registry(Category.LOSSES).get("focal") is not None
@@ -54,13 +54,13 @@ def test_load_builtin_packages_is_idempotent_on_isolated_catalog() -> None:
     catalog = ComponentCatalog()
     load_builtin_packages(catalog)
     load_builtin_packages(catalog)
-    assert catalog.registry(Category.TASKS).names() == ["classification"]
+    assert catalog.registry(Category.TASKS).names() == ["classification", "segmentation"]
 
     catalog.clear()
     assert catalog.categories() == []
 
     load_builtin_packages(catalog)
-    assert catalog.registry(Category.TASKS).names() == ["classification"]
+    assert catalog.registry(Category.TASKS).names() == ["classification", "segmentation"]
 
 
 @pytest.mark.parametrize(
@@ -86,7 +86,7 @@ def test_timm_backbone_introspection_does_not_leak_partial_docstring() -> None:
     catalog = ComponentCatalog()
     load_builtin_packages(catalog)
 
-    summary = inspect_callable(catalog.registry(Category.BACKBONES).get("timm"))
+    summary = inspect_callable(catalog.registry(Category.MODELS).get("timm"))
     assert summary.description
     assert not summary.description.startswith("partial(")
 

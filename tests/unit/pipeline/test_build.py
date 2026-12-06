@@ -8,12 +8,23 @@ import pandas as pd
 import pytest
 import torch
 from PIL import Image
-from torch import nn
+from torch import Tensor, nn
 
-from mlfw.config import ExperimentConfig
-from mlfw.core import ComponentCatalog, ConfigError, InputEncoder, InputInfo, Modality, Stage
+from mlfw.config import ComponentConfig, ExperimentConfig, ModelConfig
+from mlfw.config.schema import HeadConfig
+from mlfw.core import (
+    ComponentCatalog,
+    ConfigError,
+    InputEncoder,
+    InputInfo,
+    Layout,
+    Modality,
+    ModelError,
+    Stage,
+    TensorInfo,
+)
 from mlfw.data import TableDataset
-from mlfw.models import CompositeModel
+from mlfw.models import LinearHead, Model
 from mlfw.pipeline.build import build_experiment
 from mlfw.transforms import AlbumentationsPipeline
 
@@ -32,11 +43,13 @@ class _VectorEncoder(InputEncoder):
         return torch.tensor([value], dtype=torch.float32)
 
 
-class _TinyBackbone(nn.Module):
-    num_features = 1
+class _TinyModel(Model):
+    @property
+    def feature_info(self) -> dict[str, TensorInfo]:
+        return {"pooled": TensorInfo(Layout.GLOBAL, 1)}
 
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return inputs
+    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        return {"pooled": next(iter(inputs.values()))}
 
 
 def make_config(tmp_path: Path) -> ExperimentConfig:
@@ -56,7 +69,7 @@ def make_config(tmp_path: Path) -> ExperimentConfig:
                 "inputs": {"features": {"_target_": f"{__name__}._VectorEncoder", "column": "feature"}},
                 "loader": {"batch_size": 4, "num_workers": 0},
             },
-            "model": {"backbone": {"_target_": f"{__name__}._TinyBackbone"}},
+            "model": {"_target_": f"{__name__}._TinyModel"},
             "tasks": {
                 "label": {
                     "_target_": "classification",
@@ -80,9 +93,10 @@ def test_build_prepares_data_and_assembles_heads_metrics_and_optimization(tmp_pa
 
     assert built.data.dataset_info.targets["label"].num_classes == 2
     assert built.data.dataset_info.split_sizes[Stage.TRAIN] == 12
-    head = cast(CompositeModel, built.training_module.model).heads["label"]
-    assert isinstance(head, nn.Linear)
-    assert (head.in_features, head.out_features) == (1, 2)
+    head = cast(Model, built.training_module.model).heads["label"]
+    assert isinstance(head, LinearHead)
+    assert isinstance(head.fc, nn.Linear)
+    assert (head.fc.in_features, head.fc.out_features) == (1, 2)
     metric_ids = {id(built.training_module.metrics[stage]["label"]["accuracy"]) for stage in Stage}
     assert len(metric_ids) == 3
 
@@ -96,13 +110,10 @@ def test_build_prepares_data_and_assembles_heads_metrics_and_optimization(tmp_pa
     assert optimized_parameters == {id(parameter) for parameter in built.training_module.parameters()}
 
 
-@pytest.mark.parametrize("unsupported", ["multi_input", "task_lr", "tracking", "export"])
+@pytest.mark.parametrize("unsupported", ["task_lr", "tracking", "export"])
 def test_build_rejects_unsupported_features_before_fitting(tmp_path: Path, unsupported: str) -> None:
     config = make_config(tmp_path)
-    if unsupported == "multi_input":
-        config.data.inputs["other"] = config.data.inputs["features"]
-        match = "exactly one input"
-    elif unsupported == "task_lr":
+    if unsupported == "task_lr":
         config.tasks["label"].lr = 0.01
         match = "per-task learning rates"
     elif unsupported == "tracking":
@@ -140,7 +151,7 @@ def test_build_supports_isolated_catalog_and_unseeded_albumentations_pipeline(tm
                 },
                 "val": {"_target_": "albumentations", "steps": [{"_target_": "ToTensorV2"}]},
             },
-            "model": {"backbone": {"_target_": f"{__name__}._TinyBackbone"}},
+            "model": {"_target_": f"{__name__}._TinyModel"},
             "tasks": {
                 "label": {
                     "_target_": "classification",
@@ -194,10 +205,16 @@ def test_build_wires_data_aux_without_leaking_into_model_inputs(tmp_path: Path) 
                 "loader": {"batch_size": 2, "num_workers": 0},
             },
             "transforms": {
-                "train": {"_target_": "albumentations", "steps": [{"_target_": "ToTensorV2"}]},
-                "val": {"_target_": "albumentations", "steps": [{"_target_": "ToTensorV2"}]},
+                "train": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
+                "val": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
             },
-            "model": {"backbone": {"_target_": f"{__name__}._TinyBackbone"}},
+            "model": {"_target_": f"{__name__}._TinyModel"},
             "tasks": {
                 "label": {
                     "_target_": "classification",
@@ -308,3 +325,220 @@ def test_build_transforms_binds_shared_separate_and_mask_aligned_pipelines(tmp_p
             {"image": ImageEncoder("img")},
             {"y": LabelEncoder("y", "label", classes=["a", "b"])},
         )
+
+
+class VectorModel(Model):
+    def __init__(self) -> None:
+        super().__init__()
+        self.encoder = nn.Linear(1, 4)
+        self.calls = 0
+
+    @property
+    def feature_info(self) -> dict[str, TensorInfo]:
+        return {"pooled": TensorInfo(Layout.GLOBAL, 4)}
+
+    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
+        self.calls += 1
+        return {"pooled": self.encoder(inputs["features"])}
+
+
+def routed_config(tmp_path: Path) -> ExperimentConfig:
+    config = make_config(tmp_path)
+    config.model = ModelConfig(target=f"{__name__}.VectorModel", features={"early": "encoder"})
+    config.tasks["label"].head = HeadConfig(target="linear", source="early")
+    return config
+
+
+def test_probe_sizes_two_heads_once_and_restores_mode(tmp_path: Path) -> None:
+    config = routed_config(tmp_path)
+    config.tasks["second"] = config.tasks["label"].model_copy(deep=True)
+    model = build_experiment(config).training_module.model
+    assert isinstance(model, VectorModel)
+    assert model.calls == 1
+    assert model.training and model.encoder.training
+    output = model({"features": torch.ones(3, 1)})
+    assert output.outputs["second"].shape == (3, 2)
+    assert output.outputs["label"].shape == (3, 2)
+    assert model.calls == 2
+
+
+def test_explicit_width_skips_probe_and_names_mismatched_source(tmp_path: Path) -> None:
+    config = routed_config(tmp_path)
+    assert config.tasks["label"].head is not None
+    config.tasks["label"].head.in_features = 3
+    model = build_experiment(config).training_module.model
+    assert isinstance(model, VectorModel)
+    assert model.calls == 0
+    with pytest.raises(ModelError, match=r"label.*early"):
+        model({"features": torch.ones(3, 1)})
+
+
+def test_projection_and_its_published_hidden_layer_are_on_the_prediction_path(tmp_path: Path) -> None:
+    config = routed_config(tmp_path)
+    config.model.projection = ComponentConfig(target="mlp", out_features=2, hidden_features=[3])
+    config.model.features = {"teacher_target": "projection.fc1"}
+    config.tasks["label"].head = None
+    model = build_experiment(config).training_module.model
+    output = model({"features": torch.ones(3, 1)})
+    assert output.features["teacher_target"].shape == (3, 3)
+    assert output.features["embedding"].shape == (3, 2)
+    output.outputs["label"].sum().backward()
+    assert model.get_parameter("projection.fc1.weight").grad is not None
+
+
+def test_image_input_is_explicit_only_when_ambiguous(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.model = ModelConfig(target="timm", model_name="resnet18", pretrained=False)
+    for name in ("left", "right"):
+        config.data.inputs[name] = ComponentConfig(target="image", column="feature")
+    with pytest.raises(ConfigError, match=r"input_name.*left.*right"):
+        build_experiment(config)
+    config.model.input_name = "right"
+    model = build_experiment(config).training_module.model.eval()
+    with torch.no_grad():
+        output = model({"left": "unselected", "right": torch.randn(1, 3, 32, 32)})
+    assert output.outputs["label"].shape == (1, 2)
+
+
+def test_mobilenet_student_uses_one_projected_embedding_for_ce_and_mse(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.data.inputs = {"photo": ComponentConfig(target="image", column="feature")}
+    config.model = ModelConfig(
+        target="timm",
+        model_name="mobilenetv3_small_100",
+        pretrained=False,
+        projection=ComponentConfig(target="linear", out_features=512),
+    )
+    model = build_experiment(config).training_module.model.eval()
+    output = model({"photo": torch.randn(2, 3, 32, 32)})
+    student = output.features["embedding"]
+    head = model.get_submodule("heads.label")
+    projection = model.get_submodule("projection")
+    assert isinstance(projection, LinearHead) and projection.fc.weight.shape == (512, 1024)
+    assert student.shape == (2, 512)
+    torch.testing.assert_close(output.outputs["label"], head(student))
+    mse = nn.functional.mse_loss(student, torch.ones_like(student))
+    ce = nn.functional.cross_entropy(output.outputs["label"], torch.tensor([0, 1]))
+    encoder_weight = model.get_parameter("encoder.conv_stem.weight")
+    for loss in (mse, ce):
+        gradients = torch.autograd.grad(loss, (projection.fc.weight, encoder_weight), retain_graph=True)
+        assert all(gradient.abs().sum() > 0 for gradient in gradients)
+    assert output.features["pooled"].shape == (2, 1024)
+
+
+def test_build_rejects_projection_with_pooling(tmp_path: Path) -> None:
+    config = routed_config(tmp_path)
+    config.model.projection = ComponentConfig(target="mlp", out_features=2, hidden_features=[3], pooling="avg")
+    config.tasks["label"].head = None
+    with pytest.raises(ConfigError, match="pooling"):
+        build_experiment(config)
+
+
+def test_build_rejects_input_name_on_non_image_model(tmp_path: Path) -> None:
+    config = routed_config(tmp_path)
+    config.model.input_name = "features"
+    with pytest.raises(ConfigError, match="input_name"):
+        build_experiment(config)
+
+
+@pytest.mark.parametrize("first", ["missing_pool", "probed"])
+def test_build_validates_shared_probed_alias_independent_of_task_order(tmp_path: Path, first: str) -> None:
+    img_path = tmp_path / "img.png"
+    Image.new("RGB", (32, 32), color=(10, 20, 30)).save(img_path)
+    csv_path = tmp_path / "spatial.csv"
+    pd.DataFrame({"img": ["img.png"] * 4, "label": ["a", "a", "b", "b"]}).to_csv(csv_path, index=False)
+
+    missing_pool = {
+        "_target_": "classification",
+        "target_encoder": {"_target_": "label", "column": "label", "classes": ["a", "b"]},
+        "head": {"_target_": "linear", "source": "early", "in_features": 128},
+    }
+    probed = {
+        "_target_": "classification",
+        "target_encoder": {"_target_": "label", "column": "label", "classes": ["a", "b"]},
+        "head": {"_target_": "linear", "source": "early", "pooling": "avg"},
+    }
+    tasks = (
+        {"missing_pool": missing_pool, "probed": probed}
+        if first == "missing_pool"
+        else {"probed": probed, "missing_pool": missing_pool}
+    )
+    config = ExperimentConfig.model_validate(
+        {
+            "run": {"output_dir": tmp_path / "run"},
+            "data": {
+                "source": {"_target_": "table", "path": csv_path},
+                "split": {"_target_": "random", "val_size": 0.5, "seed": 0},
+                "inputs": {"image": {"_target_": "image", "column": "img", "root_dir": tmp_path}},
+                "loader": {"batch_size": 2, "num_workers": 0},
+            },
+            "transforms": {
+                "train": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
+                "val": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
+            },
+            "model": {
+                "_target_": "timm",
+                "model_name": "resnet18",
+                "pretrained": False,
+                "features": {"early": "encoder.layer2"},
+            },
+            "tasks": tasks,
+            "training": {"optimizer": {"_target_": "SGD", "lr": 0.01}, "max_epochs": 1},
+        },
+    )
+    with pytest.raises(ConfigError, match="pooling"):
+        build_experiment(config)
+
+
+class _TokenClsHead(LinearHead):
+    def __init__(self, in_features: int, out_features: int) -> None:
+        super().__init__(in_features, out_features)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        out: Tensor = self.fc(inputs[:, 0])
+        return out
+
+
+def test_build_allows_custom_head_on_vit_unpooled_with_explicit_width(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.data.inputs = {"photo": ComponentConfig(target="image", column="feature")}
+    config.model = ModelConfig(target="timm", model_name="vit_tiny_patch16_224", pretrained=False)
+    config.tasks["label"].head = HeadConfig(
+        target=f"{__name__}._TokenClsHead",
+        source="unpooled",
+        in_features=192,
+    )
+    model = build_experiment(config).training_module.model.eval()
+    with torch.no_grad():
+        output = model({"photo": torch.randn(1, 3, 224, 224)})
+    assert output.outputs["label"].shape == (1, 2)
+
+
+def test_example_inputs_prefers_val_over_train() -> None:
+    from torch.utils.data import Dataset
+
+    from mlfw.core import DatasetInfo, Sample
+    from mlfw.training import TrainingData
+
+    class _MarkerDataset(Dataset[Sample]):
+        def __init__(self, marker: float) -> None:
+            self.marker = marker
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, idx: int) -> Sample:
+            return Sample(inputs={"x": torch.tensor([self.marker])})
+
+    info = DatasetInfo(inputs={}, targets={})
+    with_val = TrainingData({Stage.TRAIN: _MarkerDataset(1.0), Stage.VAL: _MarkerDataset(2.0)}, info=info)
+    torch.testing.assert_close(with_val.example_inputs()["x"], torch.tensor([[2.0]]))
+
+    train_only = TrainingData({Stage.TRAIN: _MarkerDataset(1.0)}, info=info)
+    torch.testing.assert_close(train_only.example_inputs()["x"], torch.tensor([[1.0]]))

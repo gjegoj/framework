@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from mlfw.core.entities import BackboneOutput, Batch, DatasetInfo, InputInfo, ModelOutput, Sample, TargetInfo
+from mlfw.core.entities import Batch, DatasetInfo, InputInfo, Sample, TargetInfo
 from mlfw.core.taxonomy import Geometry
 
 if TYPE_CHECKING:
@@ -69,8 +69,8 @@ class TargetEncoder(ABC):
 
 
 @runtime_checkable
-class SpatialMaskTarget(Protocol):
-    """Target encoder that can explicitly bind to one named image input stream."""
+class ImageAligned(Protocol):
+    """Encoder spatially aligned to a specific named image input stream."""
 
     @property
     def image_input(self) -> str | None: ...
@@ -125,15 +125,6 @@ class BatchTransformPipeline(ABC):
     @abstractmethod
     def __call__(self, batch: Batch) -> Batch:
         """Apply the batch transform to a collated `Batch`."""
-
-
-@runtime_checkable
-class Model(Protocol):
-    """Contract for trainable composite models."""
-
-    def forward(self, inputs: dict[str, Any]) -> ModelOutput: ...
-
-    def extract_features(self, inputs: dict[str, Any]) -> BackboneOutput: ...
 
 
 class ExperimentTracker(ABC):

@@ -12,14 +12,20 @@ from torch.optim.optimizer import ParamsT
 from torchmetrics import Metric, MetricCollection
 
 from mlfw.core import Batch, ConfigError, ModelOutput, Stage
-from mlfw.models import as_module_dict
 from mlfw.tasks import Objective
+
+
+def _as_module_dict(modules: Mapping[str, nn.Module], *, label: str) -> nn.ModuleDict:
+    for name in modules:
+        if not name or "." in name or hasattr(nn.ModuleDict(), name):
+            raise ConfigError(f"Invalid or reserved PyTorch {label} name {name!r}. Rename it.")
+    return nn.ModuleDict(modules)
 
 
 def _to_metric_collection(declared: MetricCollection | Mapping[str, Metric]) -> MetricCollection:
     if isinstance(declared, MetricCollection):
         return declared
-    as_module_dict(declared, label="metric")
+    _as_module_dict(declared, label="metric")
     return MetricCollection(dict(declared))
 
 
@@ -39,7 +45,7 @@ class TrainingModule(lightning.LightningModule):
         if not objectives:
             raise ConfigError("TrainingModule requires at least one objective.")
         self.model = model
-        self.objectives = as_module_dict(objectives, label="task")
+        self.objectives = _as_module_dict(objectives, label="task")
 
         declared = dict(metrics or {})
         unknown_tasks = sorted(set(declared) - set(objectives))
@@ -67,7 +73,7 @@ class TrainingModule(lightning.LightningModule):
         total: Tensor | None = None
         for name, module in self.objectives.items():
             objective = cast(Objective, module)
-            result = objective.compute(model_output.outputs, batch, stage, features=model_output.features)
+            result = objective.compute(model_output, batch, stage)
             weighted = result.loss * objective.weight
             total = weighted if total is None else total + weighted
 

@@ -38,9 +38,9 @@ def test_classification_run_updates_weights_and_saves_complete_checkpoint(
 
     checkpoint = torch.load(result.best_checkpoint, map_location="cpu", weights_only=False)
     state = checkpoint["state_dict"]
-    assert any(name.startswith("model.backbone.") for name in state)
+    assert any(name.startswith("model.encoder.") for name in state)
     assert any(name.startswith("model.heads.shade.") for name in state)
-    assert not torch.equal(state["model.backbone.conv1.weight"], initial_backbone["conv1.weight"])
+    assert not torch.equal(state["model.encoder.conv1.weight"], initial_backbone["conv1.weight"])
 
 
 def test_cli_train_runs_same_config_and_installed_command_is_available(

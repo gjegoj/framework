@@ -34,7 +34,7 @@ def isolated_cli() -> typer.Typer:
         ("sources", "table"),
         ("splits", "random"),
         ("inputs", "image"),
-        ("backbones", "timm"),
+        ("models", "timm"),
         ("tasks", "classification"),
     ):
         catalog.registry(category).register(name)(_FlexibleComponent)
@@ -56,8 +56,7 @@ data:
   source: { _target_: table, path: train.csv }
   split: { _target_: random }
   inputs: { image: { _target_: image, column: path } }
-model:
-  backbone: { _target_: timm, name: resnet18 }
+model: { _target_: timm, name: resnet18 }
 tasks:
   y:
     _target_: classification
@@ -99,8 +98,7 @@ transforms:
       - _target_: Resize
         bad_height_param: 224
         width: 224
-model:
-  backbone: { _target_: timm, name: resnet18 }
+model: { _target_: timm, name: resnet18 }
 tasks:
   y:
     _target_: classification

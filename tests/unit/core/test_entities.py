@@ -2,6 +2,7 @@
 
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,20 +17,21 @@ from mlfw.core import (
     ExperimentTracker,
     FrameworkError,
     Geometry,
+    ImageAligned,
     ImageTransformPipeline,
     InputInfo,
+    Layout,
     Modality,
     ModelError,
     RegistryError,
     RunResult,
     Sample,
     SampleTransform,
-    SpatialMaskTarget,
     SplitStrategy,
     Stage,
     TargetEncoder,
     TargetInfo,
-    TaskContext,
+    TensorInfo,
 )
 
 
@@ -48,7 +50,8 @@ def test_taxonomy_enums_work_as_strings_and_closed_sets() -> None:
         Category.TARGETS,
         Category.SAMPLERS,
         Category.TRANSFORMS,
-        Category.BACKBONES,
+        Category.MODELS,
+        Category.PROJECTIONS,
         Category.HEADS,
         Category.TASKS,
         Category.LOSSES,
@@ -85,12 +88,10 @@ def test_dataset_task_and_run_entities_defaults() -> None:
         },
         split_sizes={Stage.TRAIN: 80, Stage.VAL: 20},
     )
-    ctx = TaskContext(task_name="species", target_info=info.targets["species"], in_features=512)
     batch = Batch(inputs={"image": "placeholder"})
     result = RunResult(run_dir=Path("outputs/exp"))
 
     assert info.targets["species"].num_classes == 3
-    assert ctx.feature_channels is None
     assert batch.targets == {}
     assert result.best_checkpoint is None
     assert result.exported == {}
@@ -170,7 +171,7 @@ def test_target_encoder_isp_keeps_optional_protocols_separate() -> None:
         def image_input(self) -> str | None:
             return "photo"
 
-    assert isinstance(_MaskLike(), SpatialMaskTarget)
+    assert isinstance(_MaskLike(), ImageAligned)
 
 
 def test_error_hierarchy_inherits_standard_python_exception_bases() -> None:
@@ -178,3 +179,18 @@ def test_error_hierarchy_inherits_standard_python_exception_bases() -> None:
     assert issubclass(DataError, (FrameworkError, ValueError))
     assert issubclass(RegistryError, (FrameworkError, LookupError))
     assert issubclass(ModelError, (FrameworkError, RuntimeError))
+
+
+@pytest.mark.parametrize(
+    ("layout", "channels"),
+    [("volume", 16), ("tokens", 16), (Layout.SPATIAL, 0), (Layout.GLOBAL, True), (Layout.GLOBAL, 3.5)],
+)
+def test_tensor_metadata_rejects_invalid_layout_and_width(layout: Any, channels: Any) -> None:
+    with pytest.raises(ConfigError, match=r"layout|channels"):
+        TensorInfo(layout, channels)
+
+
+def test_tensor_info_accepts_all_layouts() -> None:
+    for layout in (Layout.GLOBAL, Layout.SPATIAL, Layout.TOKENS):
+        info = TensorInfo(layout, 16)
+        assert info.layout is layout and info.channels == 16

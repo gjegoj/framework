@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mlfw.core.errors import ConfigError, DataError
-from mlfw.core.taxonomy import Geometry, Modality
+from mlfw.core.taxonomy import Geometry, Layout, Modality
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -60,20 +60,27 @@ class DatasetInfo:
 
 
 @dataclass(frozen=True, slots=True)
-class BackboneOutput:
-    """Standardized output returned by model backbones."""
+class TensorInfo:
+    """Common shape contract at the model and objective extension boundaries."""
 
-    embedding: Tensor | None = None
-    feature_maps: tuple[Tensor, ...] | None = None
-    modalities: dict[str, Tensor] = field(default_factory=dict)
+    layout: Layout
+    channels: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.layout, Layout):
+            allowed = ", ".join(repr(item.value) for item in Layout)
+            raise ConfigError(f"{type(self).__name__}.layout must be a Layout ({allowed}), got {self.layout!r}.")
+        if type(self.channels) is not int or self.channels < 1:
+            raise ConfigError(f"{type(self).__name__}.channels must be a positive integer, got {self.channels!r}.")
 
 
 @dataclass(frozen=True, slots=True)
 class ModelOutput:
-    """Standardized forward output carrying task predictions alongside backbone features."""
+    """Task predictions and activations captured during the same forward pass."""
 
     outputs: dict[str, Tensor]
-    features: BackboneOutput
+    features: dict[str, Tensor] = field(default_factory=dict)
+    head_features: dict[str, dict[str, Tensor]] = field(default_factory=dict)
 
 
 def _infer_batch_size(*mappings: Mapping[str, Any]) -> int | None:
@@ -140,16 +147,6 @@ class Batch:
             meta=self.meta,
             size=self.size,
         )
-
-
-@dataclass(frozen=True, slots=True)
-class TaskContext:
-    """Explicit build context passed to tasks and heads."""
-
-    task_name: str
-    target_info: TargetInfo
-    in_features: int
-    feature_channels: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

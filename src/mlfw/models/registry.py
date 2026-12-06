@@ -1,4 +1,4 @@
-"""Backbone and prediction head component registries."""
+"""Model family, projection and prediction head registries."""
 
 from __future__ import annotations
 
@@ -6,8 +6,6 @@ from torch import nn
 
 from mlfw.core import CATALOG, Category, Registry
 
-backbone_registry: Registry[nn.Module] = CATALOG.registry(Category.BACKBONES)
-head_registry: Registry[nn.Module] = CATALOG.registry(
-    Category.HEADS,
-    injected_params=("in_features", "out_features"),
-)
+model_registry: Registry[nn.Module] = CATALOG.registry(Category.MODELS)
+head_registry: Registry[nn.Module] = CATALOG.registry(Category.HEADS, injected_params=("in_features", "out_features"))
+projection_registry: Registry[nn.Module] = CATALOG.registry(Category.PROJECTIONS, injected_params=("in_features",))

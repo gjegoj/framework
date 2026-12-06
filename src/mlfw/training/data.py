@@ -10,7 +10,7 @@ import torch
 from lightning.pytorch.overrides.distributed import UnrepeatedDistributedSampler
 from torch.utils.data import DataLoader, Dataset, Sampler
 
-from mlfw.core import ConfigError, DatasetInfo, Sample, Stage
+from mlfw.core import Batch, ConfigError, DatasetInfo, Sample, Stage
 from mlfw.data import collate_batch, single_threaded_cv2
 
 
@@ -40,6 +40,12 @@ class TrainingData(lightning.LightningDataModule):
         if options.get("persistent_workers") and not options.get("num_workers", 0):
             options["persistent_workers"] = False
         self._loader_kwargs = options
+
+    def example_inputs(self) -> Mapping[str, Any]:
+        """Get a single collated example (preferring deterministic val transforms) without starting workers."""
+        dataset = self._datasets.get(Stage.VAL) or self._datasets[Stage.TRAIN]
+        batch: Batch = self._collate_fn([dataset[0]])
+        return batch.inputs
 
     def train_dataloader(self) -> DataLoader[Sample]:
         """Build the training DataLoader, shuffling unless a custom sampler is attached."""

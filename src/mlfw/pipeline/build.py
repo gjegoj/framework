@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from lightning.pytorch.callbacks import Callback
-from torch import nn
 from torch.optim import Optimizer
 from torch.optim.optimizer import ParamsT
 
@@ -25,17 +24,17 @@ from mlfw.core import (
     ConfigError,
     DatasetInfo,
     Geometry,
+    ImageAligned,
     ImageTransformPipeline,
     InputEncoder,
-    ModelError,
     SampleTransform,
-    SpatialMaskTarget,
     Stage,
     TargetEncoder,
+    TensorInfo,
 )
 from mlfw.data import prepare_table_data
-from mlfw.models import CompositeModel
 from mlfw.pipeline.bootstrap import load_builtin_packages
+from mlfw.pipeline.model import build_model
 from mlfw.tasks import Objective
 from mlfw.training import TrainingData, TrainingModule
 
@@ -50,8 +49,6 @@ class BuiltExperiment:
 
 
 def _reject_unsupported(config: ExperimentConfig) -> None:
-    if len(config.data.inputs) != 1:
-        raise ConfigError("The classification pipeline requires exactly one input.")
     if any(task.lr is not None for task in config.tasks.values()):
         raise ConfigError("per-task learning rates are not supported; configure one training.optimizer.")
     if config.tracking:
@@ -70,7 +67,7 @@ def _group_masks_by_image_input(
     for mask_name, encoder in mask_sources.items():
         if encoder.geometry is not Geometry.MASK:
             continue
-        target_image = encoder.image_input if isinstance(encoder, SpatialMaskTarget) else None
+        target_image = encoder.image_input if isinstance(encoder, ImageAligned) else None
         if target_image is None:
             if len(image_inputs) != 1:
                 raise ConfigError(
@@ -157,30 +154,29 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> Training
     )
 
 
-def _build_backbone(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[nn.Module, int]:
-    backbone = instantiate(config.model.backbone, catalog.registry(Category.BACKBONES))
-    num_features = getattr(backbone, "num_features", None)
-    if isinstance(num_features, bool) or not isinstance(num_features, int) or num_features <= 0:
-        raise ModelError("Model backbone must expose a positive integer 'num_features'.")
-    return backbone, num_features
-
-
-def _build_tasks_and_heads(
+def _build_tasks(
     config: ExperimentConfig,
     catalog: ComponentCatalog,
     dataset_info: DatasetInfo,
-    num_features: int,
-) -> tuple[dict[str, Objective], dict[str, nn.Module], dict[str, dict[str, Any]]]:
+) -> tuple[dict[str, Objective], dict[str, TensorInfo], dict[str, dict[str, Any]]]:
     objectives: dict[str, Objective] = {}
-    heads: dict[str, nn.Module] = {}
+    predictions: dict[str, TensorInfo] = {}
     metrics: dict[str, dict[str, Any]] = {}
 
     for task_name, task_config in config.tasks.items():
         if task_name not in dataset_info.targets:
             raise ConfigError(f"Task '{task_name}' requires a target_encoder for this pipeline.")
         target_info = dataset_info.targets[task_name]
+        loss_context: dict[str, Any] = {}
+        if target_info.ignore_index is not None and task_config.loss is not None:
+            if "ignore_index" not in task_config.loss.params():
+                loss_context["ignore_index"] = target_info.ignore_index
+            elif task_config.loss.params()["ignore_index"] != target_info.ignore_index:
+                raise ConfigError(f"Task '{task_name}' loss ignore_index disagrees with its target encoder.")
         loss = (
-            instantiate(task_config.loss, catalog.registry(Category.LOSSES)) if task_config.loss is not None else None
+            instantiate_with_context(task_config.loss, catalog.registry(Category.LOSSES), **loss_context)
+            if task_config.loss is not None
+            else None
         )
         objective = cast(
             Objective,
@@ -190,17 +186,11 @@ def _build_tasks_and_heads(
                 name=task_name,
                 weight=task_config.weight,
                 loss=loss,
+                target_info=target_info,
             ),
         )
         objectives[task_name] = objective
-        out_features = objective.out_features(target_info)
-        head_config = task_config.head or ComponentConfig(target=objective.default_head_target())
-        heads[task_name] = instantiate_with_context(
-            head_config,
-            catalog.registry(Category.HEADS),
-            in_features=num_features,
-            out_features=out_features,
-        )
+        predictions[task_name] = objective.prediction_info(target_info)
         metric_ctx = objective.metric_context(target_info)
         if task_config.metrics:
             metrics[task_name] = {
@@ -212,7 +202,7 @@ def _build_tasks_and_heads(
                 for metric_name, metric_config in task_config.metrics.items()
             }
 
-    return objectives, heads, metrics
+    return objectives, predictions, metrics
 
 
 def _build_optimization(
@@ -252,11 +242,8 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CA
     validate_experiment_components(config, catalog)
 
     data = _build_data(config, catalog)
-    backbone, num_features = _build_backbone(config, catalog)
-    objectives, heads, metrics = _build_tasks_and_heads(config, catalog, data.dataset_info, num_features)
-
-    input_name = next(iter(config.data.inputs))
-    model = CompositeModel(backbone, heads, input_name=input_name)
+    objectives, predictions, metrics = _build_tasks(config, catalog, data.dataset_info)
+    model = build_model(config, catalog, data, predictions)
     optimizer_factory, scheduler_factory = _build_optimization(config, catalog)
 
     training_module = TrainingModule(

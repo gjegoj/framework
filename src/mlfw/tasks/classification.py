@@ -1,11 +1,10 @@
 """Single-label classification objective."""
 
-from collections.abc import Mapping
 from typing import Any
 
-from torch import Tensor, nn
+from torch import nn
 
-from mlfw.core import BackboneOutput, Batch, ConfigError, Stage, TargetInfo
+from mlfw.core import Batch, ConfigError, Geometry, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.tasks.base import Objective, ObjectiveResult
 from mlfw.tasks.registry import task_registry
 
@@ -18,19 +17,15 @@ class ClassificationObjective(Objective):
         super().__init__(name=name, weight=weight)
         self.loss = loss if loss is not None else nn.CrossEntropyLoss()
 
-    def out_features(self, target: TargetInfo) -> int:
+    def prediction_info(self, target: TargetInfo) -> TensorInfo:
+        if target.geometry is not Geometry.NONE:
+            raise ConfigError(f"Classification objective '{self.name}' requires a global target.")
         if target.num_classes is None:
             raise ConfigError(f"Classification objective '{self.name}' requires TargetInfo.num_classes.")
-        return target.num_classes
+        return TensorInfo(Layout.GLOBAL, target.num_classes)
 
     def metric_context(self, target: TargetInfo) -> dict[str, Any]:
         return {"num_classes": target.num_classes}
 
-    def compute(
-        self,
-        model_outputs: Mapping[str, Tensor],
-        batch: Batch,
-        stage: Stage,
-        features: BackboneOutput | None = None,
-    ) -> ObjectiveResult:
-        return ObjectiveResult(loss=self.loss(model_outputs[self.name], batch.targets[self.name]))
+    def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> ObjectiveResult:
+        return ObjectiveResult(loss=self.loss(model_output.outputs[self.name], batch.targets[self.name]))

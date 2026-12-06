@@ -29,6 +29,14 @@ class Geometry(StrEnum):
     MASK = "mask"
 
 
+class Layout(StrEnum):
+    """Tensor rank contract at model and objective boundaries."""
+
+    GLOBAL = "global"  # [B, C] — one vector per sample
+    SPATIAL = "spatial"  # [B, C, H, W] — dense 2D feature or logit map
+    TOKENS = "tokens"  # [B, N, C] — sequence of token vectors
+
+
 class Category(StrEnum):
     """Canonical component registry categories shared across config, capabilities, and pipeline."""
 
@@ -38,7 +46,8 @@ class Category(StrEnum):
     TARGETS = "targets"
     SAMPLERS = "samplers"
     TRANSFORMS = "transforms"
-    BACKBONES = "backbones"
+    MODELS = "models"
+    PROJECTIONS = "projections"
     HEADS = "heads"
     TASKS = "tasks"
     LOSSES = "losses"

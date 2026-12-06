@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from torchmetrics import Metric
 
-from mlfw.core import BackboneOutput, Batch, ConfigError, ModelOutput, Stage, TargetInfo
+from mlfw.core import Batch, ConfigError, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.tasks import Objective, ObjectiveResult
 from mlfw.training import TrainingModule
 
@@ -26,21 +26,20 @@ class _ConstantObjective(Objective):
         super().__init__(name=name, weight=weight)
         self.value = value
         self.extra_metrics = extra_metrics or {}
-        self.seen_features: list[BackboneOutput | None] = []
+        self.seen_outputs: list[ModelOutput] = []
         self.loss = nn.Identity()
 
-    def out_features(self, target: TargetInfo) -> int:
-        return 1
+    def prediction_info(self, target: TargetInfo) -> TensorInfo:
+        return TensorInfo(layout=Layout.GLOBAL, channels=1)
 
     def compute(
         self,
-        model_outputs: Mapping[str, torch.Tensor],
+        model_output: ModelOutput,
         batch: Batch,
         stage: Stage,
-        features: BackboneOutput | None = None,
     ) -> ObjectiveResult:
-        self.seen_features.append(features)
-        prediction = model_outputs[self.name]
+        self.seen_outputs.append(model_output)
+        prediction = model_output.outputs[self.name]
         return ObjectiveResult(
             loss=self.loss(prediction.sum() * 0.0 + self.value),
             metrics=dict(self.extra_metrics),
@@ -86,7 +85,8 @@ class _TinyModel(nn.Module):
         value = self.linear(inputs["image"])
         return ModelOutput(
             outputs={"first": value, "second": value},
-            features=BackboneOutput(embedding=inputs["image"]),
+            features={"embedding": inputs["image"]},
+            head_features={"first": {"hidden": value}},
         )
 
 
@@ -189,10 +189,9 @@ def test_training_module_forwards_backbone_features_logs_objective_metrics_and_b
         module.validation_step(_batch(), 0)
         module.on_validation_epoch_end()
 
-    assert len(objective.seen_features) == 1
-    assert objective.seen_features[0] is not None
-    assert objective.seen_features[0].embedding is not None
-    assert objective.seen_features[0].embedding.shape == (2, 2)
+    assert len(objective.seen_outputs) == 1
+    assert objective.seen_outputs[0].features["embedding"].shape == (2, 2)
+    assert objective.seen_outputs[0].head_features["first"]["hidden"] is objective.seen_outputs[0].outputs["first"]
 
     logged = {call.args[0]: call for call in log.call_args_list}
     assert "val/first/margin" in logged

@@ -45,7 +45,7 @@ def classification_config(tmp_path: Path) -> Callable[[], Path]:
                 }
                 for stage in ("train", "val", "test")
             },
-            "model": {"backbone": {"_target_": "timm", "model_name": "resnet18", "pretrained": False}},
+            "model": {"_target_": "timm", "model_name": "resnet18", "pretrained": False},
             "tasks": {
                 "shade": {
                     "_target_": "classification",

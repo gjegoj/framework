@@ -47,8 +47,7 @@ transforms:
       - { _target_: ToTensorV2 }
   test: ${transforms.val}
 
-model:
-  backbone: { _target_: timm, model_name: resnet18, pretrained: false }
+model: { _target_: timm, model_name: resnet18, pretrained: false }
 
 tasks:
   label:

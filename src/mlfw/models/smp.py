@@ -1,0 +1,93 @@
+"""Image model backed by segmentation-models-pytorch."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from functools import partial
+from typing import Any
+
+import segmentation_models_pytorch as smp
+from segmentation_models_pytorch.base.heads import SegmentationHead
+from segmentation_models_pytorch.base.initialization import initialize_head
+from segmentation_models_pytorch.decoders.dpt.decoder import DPTSegmentationHead
+from torch import Tensor, nn
+
+from mlfw.core import ConfigError, Layout, ModelError, TensorInfo
+from mlfw.models.base import FeatureKey, ImageModel
+from mlfw.models.heads import Head
+from mlfw.models.registry import model_registry
+
+
+class _SmpHead(SegmentationHead, Head):
+    """Use the native SMP sequential head as a framework prediction head."""
+
+
+class _DPTHead(DPTSegmentationHead, Head):
+    """Preserve DPT's native dropout, projection and final interpolation."""
+
+
+def _build_native_head_factory(native: Any) -> tuple[int, Callable[..., Head]]:
+    head = native.segmentation_head
+    if isinstance(head, DPTSegmentationHead):
+        factory: Callable[..., Head] = _DPTHead
+        conv, scale = head.head[0], head.upsampling_factor
+    else:
+        factory = _SmpHead
+        conv = head[0]
+        scale = head[1].scale_factor if isinstance(head[1], nn.Upsample) else 1
+    return int(conv.in_channels), partial(factory, kernel_size=conv.kernel_size[0], upsampling=scale, activation=None)
+
+
+@model_registry.register("smp")
+class SmpModel(ImageModel):
+    """Share one SMP encoder pass between the native decoder and a pooled image feature."""
+
+    def __init__(
+        self, arch: str, encoder_name: str = "resnet34", encoder_weights: str | None = None, **options: Any
+    ) -> None:
+        super().__init__()
+        for key in ("classes", "num_classes", "aux_params", "activation"):
+            if key in options:
+                raise ConfigError(
+                    f"SMP option '{key}' conflicts with framework prediction heads; models must output raw logits."
+                )
+        try:
+            native = smp.create_model(
+                arch, classes=1, encoder_name=encoder_name, encoder_weights=encoder_weights, **options
+            )
+        except (RuntimeError, ValueError, TypeError, KeyError, AssertionError) as exc:
+            raise ConfigError(
+                f"Could not build SMP architecture '{arch}' with encoder '{encoder_name}': {exc}"
+            ) from exc
+        self.encoder = native.encoder
+        self.decoder = native.decoder
+        self._stride = native.encoder.output_stride if native.requires_divisible_input_shape else 1
+        self._dpt = isinstance(native, smp.DPT)
+        decoder_channels, self._new_head = _build_native_head_factory(native)
+        self._feature_info: dict[str, TensorInfo] = {
+            FeatureKey.DECODER: TensorInfo(Layout.SPATIAL, decoder_channels),
+            FeatureKey.POOLED: TensorInfo(Layout.GLOBAL, self.encoder.out_channels[-1]),
+        }
+
+    @property
+    def feature_info(self) -> Mapping[str, TensorInfo]:
+        return self._feature_info
+
+    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
+        image = self._image(inputs)
+        if any(size % self._stride for size in image.shape[-2:]):
+            raise ModelError(f"SMP input height and width must be divisible by {self._stride}, got {image.shape[-2:]}.")
+        if self._dpt:
+            stages, prefix_tokens = self.encoder(image)
+            decoded = self.decoder(stages, prefix_tokens)
+        else:
+            stages = self.encoder(image)
+            decoded = self.decoder(stages)
+        return {FeatureKey.DECODER: decoded, FeatureKey.POOLED: stages[-1].mean(dim=(-2, -1))}
+
+    def default_head(self, source: str, prediction: TensorInfo, in_features: int) -> Head:
+        if source == FeatureKey.DECODER and prediction.layout == Layout.SPATIAL:
+            native = self._new_head(in_channels=in_features, out_channels=prediction.channels)
+            initialize_head(native)
+            return native
+        return super().default_head(source, prediction, in_features)
