@@ -34,6 +34,7 @@ data:
 transforms:
   train:
     _target_: albumentations
+    seed: "${vars.seed}"
     steps:
       - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
       - { _target_: HorizontalFlip, p: 0.5 }
@@ -41,6 +42,7 @@ transforms:
       - { _target_: ToTensorV2 }
   val:
     _target_: albumentations
+    seed: "${vars.seed}"
     steps:
       - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
       - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }

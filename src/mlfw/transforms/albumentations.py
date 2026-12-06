@@ -53,11 +53,19 @@ def _resolve_mask_keys(
     explicit: tuple[str, ...],
     by_image: Mapping[str, Sequence[str]] | None,
     resolved_inputs: Sequence[str],
+    *,
+    field: str,
 ) -> tuple[str, ...]:
-    if explicit:
-        return explicit
     mask_map = by_image or {}
-    return tuple(dict.fromkeys(mask for key in resolved_inputs for mask in mask_map.get(key, ())))
+    aligned = tuple(dict.fromkeys(mask for key in resolved_inputs for mask in mask_map.get(key, ())))
+    if not explicit:
+        return aligned
+    if invalid := [key for key in explicit if key not in aligned]:
+        raise ConfigError(
+            f"AlbumentationsPipeline {field} {invalid} are not aligned with selected inputs "
+            f"{list(resolved_inputs)}; aligned {field}: {list(aligned)}.",
+        )
+    return explicit
 
 
 def _build_compose(
@@ -143,8 +151,8 @@ class AlbumentationsPipeline(ImageTransformPipeline):
         return AlbumentationsPipeline(
             self.steps,
             inputs=resolved_inputs,
-            masks=_resolve_mask_keys(self.masks, masks_by_image, resolved_inputs),
-            aux_masks=_resolve_mask_keys(self.aux_masks, aux_masks_by_image, resolved_inputs),
+            masks=_resolve_mask_keys(self.masks, masks_by_image, resolved_inputs, field="masks"),
+            aux_masks=_resolve_mask_keys(self.aux_masks, aux_masks_by_image, resolved_inputs, field="aux_masks"),
             **self.compose_kwargs,
         )
 

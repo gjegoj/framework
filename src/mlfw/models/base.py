@@ -75,6 +75,16 @@ class Model(nn.Module, ABC):
             raise ConfigError(f"No default head for source {source!r} and {prediction.layout} prediction.")
         return LinearHead(in_features, prediction.channels)
 
+    def infer_feature_info(self, source: str, tensor: Tensor) -> TensorInfo:
+        """Infer shape contract for a probed feature tensor whose layout was not statically declared."""
+        if tensor.ndim == 2:
+            return TensorInfo(Layout.GLOBAL, tensor.shape[1])
+        if tensor.ndim == 4:
+            return TensorInfo(Layout.SPATIAL, tensor.shape[1])
+        raise ConfigError(
+            f"Feature '{source}' has shape {tuple(tensor.shape)}; declare in_features for a custom head.",
+        )
+
     @property
     def available_features(self) -> Mapping[str, TensorInfo | None]:
         """All addressable model features: native outputs, shared embedding, and hooked features."""

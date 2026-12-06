@@ -26,12 +26,14 @@ class Registry[T]:
         fallback_modules: str | Sequence[str] = (),
         fallback_filter: Callable[[Any], bool] | None = None,
         injected_params: str | Collection[str] = (),
+        catalog: ComponentCatalog | None = None,
     ) -> None:
         self.category = str(category)
         self._entries: dict[str, Callable[..., T]] = {}
         self._fallback_modules: list[str] = _normalize_strings(fallback_modules)
         self._fallback_filter = fallback_filter
         self._injected_params: set[str] = set(_normalize_strings(injected_params))
+        self._catalog = catalog
 
     @property
     def fallback_modules(self) -> tuple[str, ...]:
@@ -47,6 +49,10 @@ class Registry[T]:
     def injected_params(self) -> frozenset[str]:
         """Constructor parameter names supplied by the framework at build time."""
         return frozenset(self._injected_params)
+
+    def type_coercers(self) -> dict[type, TypeCoercer]:
+        """Return parameter type coercers from the owning catalog, falling back to ``CATALOG``."""
+        return self._catalog.type_coercers() if self._catalog is not None else CATALOG.type_coercers()
 
     def add_fallback_modules(self, modules: str | Sequence[str]) -> None:
         """Append fallback module paths idempotently."""
@@ -139,6 +145,7 @@ class ComponentCatalog:
                 fallback_modules=fallback_modules,
                 fallback_filter=fallback_filter,
                 injected_params=injected_params,
+                catalog=self,
             )
         else:
             if fallback_modules:

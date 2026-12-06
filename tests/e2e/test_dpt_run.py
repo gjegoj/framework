@@ -44,7 +44,7 @@ def test_dinov3_dpt_yaml_matches_native_forward(classification_config: Callable[
             "target_encoder": {
                 "_target_": "mask",
                 "column": "mask",
-                "num_classes": 3,
+                "classes": ["background", "head", "body"],
             },
         }
     }

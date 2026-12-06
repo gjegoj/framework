@@ -26,7 +26,7 @@ def test_table_dataset_transforms_image_and_canonical_masks_in_lockstep(tmp_path
     Image.fromarray(mask_arr, mode="L").save(tmp_path / "mask.png")
 
     frame = pd.DataFrame({"img": ["img.png"], "mask": ["mask.png"]})
-    mask_encoder = MaskEncoder(name="seg", column="mask", num_classes=2, root_dir=tmp_path)
+    mask_encoder = MaskEncoder(name="seg", column="mask", classes=["bg", "fg"], root_dir=tmp_path)
     mask_encoder.fit(frame)
 
     pipeline = AlbumentationsPipeline([albumentations.HorizontalFlip(p=1.0)]).resolve_targets(
@@ -182,7 +182,7 @@ def test_table_dataset_loads_aux_for_transforms_and_drops_before_batch(tmp_path:
         {"image": ("seg",)},
         {"image": ("roi_mask",)},
     )
-    seg_enc = MaskEncoder(name="seg", column="seg", num_classes=3, root_dir=tmp_path)
+    seg_enc = MaskEncoder(name="seg", column="seg", classes=["bg", "cat", "dog"], root_dir=tmp_path)
     seg_enc.fit(frame)
 
     dataset = TableDataset(

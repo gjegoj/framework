@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from mlfw.core import ConfigError, InputEncoder, InputInfo, Modality
-from mlfw.data.encoders.base import input_registry, is_missing, read_required_cell, validate_column
+from mlfw.core import InputEncoder, InputInfo, Modality
+from mlfw.data.encoders.base import input_registry, read_cell, validate_column
 
 
 @input_registry.register("raw")
@@ -15,12 +15,13 @@ class RawEncoder(InputEncoder):
 
     Args:
         column (str): Table column name.
-        allow_missing (bool): Whether missing/NA cells are returned as ``None`` instead of raising
-            ``DataError``. Defaults to ``False``.
+        allow_missing (bool): Whether missing/NA cells are returned as ``None`` instead of raising ``DataError``.
+            Defaults to ``False``.
     """
 
     def __init__(self, column: str, *, allow_missing: bool = False) -> None:
-        self.column = validate_column(column, context="RawEncoder")
+        self._context = "RawEncoder"
+        self.column = validate_column(column, context=self._context)
         self.allow_missing = allow_missing
 
     def describe(self, name: str) -> InputInfo:
@@ -29,9 +30,4 @@ class RawEncoder(InputEncoder):
 
     def load(self, row: Mapping[str, Any]) -> Any:
         """Read ``row[self.column]`` preserving its Python type."""
-        if self.allow_missing:
-            if self.column not in row:
-                raise ConfigError(f"RawEncoder: column '{self.column}' not found in dataset row.")
-            value = row[self.column]
-            return None if is_missing(value) else value
-        return read_required_cell(row, self.column, context="RawEncoder")
+        return read_cell(row, self.column, context=self._context, allow_missing=self.allow_missing)

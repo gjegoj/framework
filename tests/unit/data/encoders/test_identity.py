@@ -16,7 +16,8 @@ def test_identity_encoder_learns_train_ids_and_interns_unseen_eval_ids() -> None
     encoder = IdentityEncoder(name="person", column="person")
     info = encoder.fit(train_df)
     assert info.open_set is True
-    assert info.class_names == ("alice", "bob")
+    assert info.classes == ("alice", "bob")
+    assert encoder.classes == ("alice", "bob")
     assert info.num_classes == 2
 
     encoder.validate(val_df)

@@ -58,6 +58,14 @@ def test_table_source_concatenates_path_sequence_and_disambiguates_colliding_ste
     assert isinstance(disambiguated, pd.DataFrame)
     assert disambiguated[SOURCE_COLUMN].tolist() == ["open/train", "local/train"]
 
+    same_dir_csv = tmp_path / "one.csv"
+    same_dir_tsv = tmp_path / "one.tsv"
+    pd.DataFrame({"id": [1]}).to_csv(same_dir_csv, index=False)
+    pd.DataFrame({"id": [2]}).to_csv(same_dir_tsv, sep="\t", index=False)
+    by_ext = TableSource([same_dir_csv, same_dir_tsv]).load()
+    assert isinstance(by_ext, pd.DataFrame)
+    assert by_ext[SOURCE_COLUMN].tolist() == ["one.csv", "one.tsv"]
+
 
 def test_table_source_loads_presplit_mapping_and_named_sources_preserving_existing_column(tmp_path: Path) -> None:
     train_open = tmp_path / "open_train.csv"

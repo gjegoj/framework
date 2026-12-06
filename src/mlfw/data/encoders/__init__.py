@@ -1,7 +1,6 @@
 """Input and target encoders for tabular vision and multimodal datasets."""
 
 from mlfw.data.encoders.base import (
-    ClassVocabulary,
     TargetEncoder,
     input_registry,
     single_threaded_cv2,
@@ -16,6 +15,7 @@ from mlfw.data.encoders.mask import MaskEncoder, MaskInputEncoder
 from mlfw.data.encoders.multilabel import MultilabelEncoder
 from mlfw.data.encoders.raw import RawEncoder
 from mlfw.data.encoders.text import TextEncoder
+from mlfw.data.encoders.vocabulary import ClassVocabulary
 
 __all__ = [
     "ClassVocabulary",

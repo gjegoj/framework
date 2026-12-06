@@ -9,7 +9,7 @@ from mlfw.tasks import SegmentationObjective
 
 
 def test_mask_metadata_drives_prediction_loss_and_metrics() -> None:
-    target = TargetInfo(name="mask", geometry=Geometry.MASK, num_classes=2, ignore_index=255)
+    target = TargetInfo(name="mask", geometry=Geometry.MASK, classes=("bg", "fg"), ignore_index=255)
     objective = SegmentationObjective(name="mask", target_info=target)
     logits = torch.tensor([[[[0.0, 7.0]], [[2.0, -3.0]]]], requires_grad=True)
     mask = torch.tensor([[[1, 255]]])
@@ -29,7 +29,7 @@ def test_mask_metadata_drives_prediction_loss_and_metrics() -> None:
 @pytest.mark.parametrize(
     ("target", "error"),
     [
-        (TargetInfo(name="mask", num_classes=2), "mask"),
+        (TargetInfo(name="mask", classes=("bg", "fg")), "mask"),
         (TargetInfo(name="mask", geometry=Geometry.MASK), "num_classes"),
     ],
 )
@@ -39,7 +39,7 @@ def test_segmentation_requires_mask_and_class_count(target: TargetInfo, error: s
 
 
 def test_segmentation_rejects_mismatched_logits_and_target_resolution() -> None:
-    target = TargetInfo(name="mask", geometry=Geometry.MASK, num_classes=2)
+    target = TargetInfo(name="mask", geometry=Geometry.MASK, classes=("bg", "fg"))
     objective = SegmentationObjective(name="mask", target_info=target)
     with pytest.raises(ModelError, match=r"mask.*resolution"):
         objective.compute(

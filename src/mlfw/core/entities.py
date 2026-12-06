@@ -27,27 +27,27 @@ class TargetInfo:
     """Objective dataset facts about a target discovered from the training split."""
 
     name: str
-    num_classes: int | None = None
-    class_names: tuple[str, ...] | None = None
+    classes: tuple[str, ...] | None = None
     num_outputs: int | None = None
     ignore_index: int | None = None
     geometry: Geometry = Geometry.NONE
     open_set: bool = False
 
     def __post_init__(self) -> None:
-        if self.class_names is not None:
-            resolved = len(self.class_names)
-            if self.num_classes is None:
-                object.__setattr__(self, "num_classes", resolved)
-            elif self.num_classes != resolved:
-                raise ConfigError(
-                    f"TargetInfo '{self.name}': num_classes ({self.num_classes}) does not match "
-                    f"len(class_names) ({resolved}).",
-                )
-        if self.open_set and self.num_classes is None:
+        if self.classes is not None:
+            if not self.classes or any(not isinstance(item, str) or not item.strip() for item in self.classes):
+                raise ConfigError(f"TargetInfo '{self.name}': classes must be non-empty strings.")
+            if len(set(self.classes)) != len(self.classes):
+                raise ConfigError(f"TargetInfo '{self.name}': classes contain duplicates.")
+        if self.open_set and self.classes is None:
             raise ConfigError(
-                f"TargetInfo '{self.name}': open_set=True requires known training num_classes or class_names.",
+                f"TargetInfo '{self.name}': open_set=True requires known training classes.",
             )
+
+    @property
+    def num_classes(self) -> int | None:
+        """Number of declared classes, or learned training identities when ``open_set`` is True."""
+        return None if self.classes is None else len(self.classes)
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,22 +6,23 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import pandas as pd
 import torch
 
-from mlfw.core import ConfigError, Geometry, InputEncoder, InputInfo, Modality, TargetInfo
+from mlfw.core import DataError, Geometry, InputEncoder, InputInfo, Modality, TargetInfo
 from mlfw.data.encoders.base import (
     TargetEncoder,
     input_registry,
-    load_uint8_image,
-    read_required_cell,
+    load_image_cell,
     require_columns,
-    resolve_path,
     target_registry,
     to_contiguous_tensor,
     validate_column,
+    validate_ignore_index,
 )
+from mlfw.data.encoders.vocabulary import ClassVocabulary, resolve_classes
 
 
 @input_registry.register("mask")
@@ -41,7 +42,8 @@ class MaskInputEncoder(InputEncoder):
         *,
         image_input: str | None = None,
     ) -> None:
-        self.column = validate_column(column, context="MaskInputEncoder")
+        self._context = "MaskInputEncoder"
+        self.column = validate_column(column, context=self._context)
         self.root_dir = Path(root_dir) if root_dir is not None else None
         self._image_input = image_input
 
@@ -59,10 +61,16 @@ class MaskInputEncoder(InputEncoder):
         return InputInfo(name=name, modality=Modality.IMAGE)
 
     def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
-        """Decode grayscale mask into a uint8 ``(H, W)`` array before spatial transforms run."""
-        raw_path = read_required_cell(row, self.column, context="MaskInputEncoder")
-        path = resolve_path(raw_path, self.root_dir)
-        return load_uint8_image(path, mode="L", context="MaskInputEncoder")
+        """Decode single-channel integer mask into a 2D array before spatial transforms run."""
+        mask = load_image_cell(
+            row, self.column, root_dir=self.root_dir, flags=cv2.IMREAD_UNCHANGED, context=self._context
+        )
+        if mask.ndim != 2 or not np.issubdtype(mask.dtype, np.integer):
+            raise DataError(
+                f"{self._context}: mask must be a single-channel integer image (8-bit or 16-bit grayscale), "
+                f"got shape {mask.shape} and dtype {mask.dtype} (paletted or RGB/RGBA masks are not supported).",
+            )
+        return mask
 
     def encode(self, value: Any) -> torch.Tensor:
         """Convert post-transform mask into an ``int64`` tensor."""
@@ -76,7 +84,8 @@ class MaskEncoder(TargetEncoder):
     Args:
         name (str): Task name injected by the registry.
         column (str): Table column containing mask file paths.
-        num_classes (int | None): Number of semantic classes (>= 2) when declared explicitly.
+        classes (ClassVocabulary): Ordered class names, contiguous ``0..N-1`` index mapping, or path to a ``.txt`` file
+            with one class name per line (>= 2 classes).
         root_dir (str | Path | None): Optional base directory prepended to relative mask paths.
         ignore_index (int | None): Optional pixel index ignored by the segmentation loss.
         image_input (str | None): Explicit image input name this mask aligns with in multi-image runs.
@@ -87,23 +96,17 @@ class MaskEncoder(TargetEncoder):
         name: str,
         column: str,
         *,
-        num_classes: int | None = None,
+        classes: ClassVocabulary,
         root_dir: str | Path | None = None,
         ignore_index: int | None = None,
         image_input: str | None = None,
     ) -> None:
-        context = f"MaskEncoder '{name}'"
         self.name = name
-        self.column = validate_column(column, context=context)
-        if num_classes is not None and (
-            isinstance(num_classes, bool) or not isinstance(num_classes, int) or num_classes < 2
-        ):
-            raise ConfigError(f"{context}: 'num_classes' must be an int >= 2, got {num_classes!r}.")
-        if ignore_index is not None and (isinstance(ignore_index, bool) or not isinstance(ignore_index, int)):
-            raise ConfigError(f"{context}: 'ignore_index' must be an int or None, got {ignore_index!r}.")
-        self.num_classes = num_classes
+        self._context = f"MaskEncoder '{name}'"
+        self.column = validate_column(column, context=self._context)
+        self.classes = resolve_classes(classes, context=self._context, min_classes=2)
+        self.ignore_index = validate_ignore_index(ignore_index, context=self._context)
         self.root_dir = Path(root_dir) if root_dir is not None else None
-        self.ignore_index = ignore_index
         self._image_input = image_input
 
     @property
@@ -117,25 +120,43 @@ class MaskEncoder(TargetEncoder):
 
     def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
         """Verify mask column exists and emit ``Geometry.MASK`` ``TargetInfo``."""
-        require_columns(train_frame, (self.column,), context=f"MaskEncoder '{self.name}'")
+        require_columns(train_frame, (self.column,), context=self._context)
         return TargetInfo(
             name=self.name,
-            num_classes=self.num_classes,
+            classes=self.classes,
             ignore_index=self.ignore_index,
             geometry=Geometry.MASK,
         )
 
     def validate(self, frame: pd.DataFrame) -> None:
         """Verify mask column exists on evaluation splits without decoding every file upfront."""
-        require_columns(frame, (self.column,), context=f"MaskEncoder '{self.name}'")
+        require_columns(frame, (self.column,), context=self._context)
 
     def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
-        """Decode grayscale mask into a uint8 ``(H, W)`` array before spatial transforms run."""
-        context = f"MaskEncoder '{self.name}'"
-        raw_path = read_required_cell(row, self.column, context=context)
-        path = resolve_path(raw_path, self.root_dir)
-        return load_uint8_image(path, mode="L", context=context)
+        """Decode single-channel integer mask into a 2D array before spatial transforms run."""
+        mask = load_image_cell(
+            row, self.column, root_dir=self.root_dir, flags=cv2.IMREAD_UNCHANGED, context=self._context
+        )
+        if mask.ndim != 2 or not np.issubdtype(mask.dtype, np.integer):
+            raise DataError(
+                f"{self._context}: mask must be a single-channel integer image (8-bit or 16-bit grayscale), "
+                f"got shape {mask.shape} and dtype {mask.dtype} (paletted or RGB/RGBA masks are not supported).",
+            )
+        return mask
 
     def encode(self, value: Any) -> torch.Tensor:
-        """Convert post-transform mask into an ``int64`` class-index tensor."""
-        return to_contiguous_tensor(value, dtype=torch.long)
+        """Convert post-transform mask into an ``int64`` class-index tensor and verify index bounds."""
+        tensor = to_contiguous_tensor(value, dtype=torch.long)
+        if tensor.numel() > 0:
+            num_classes = len(self.classes)
+            out_of_range = (tensor < 0) | (tensor >= num_classes)
+            if self.ignore_index is not None:
+                out_of_range &= tensor != self.ignore_index
+            if bool(out_of_range.any()):
+                bad = int(tensor[out_of_range][0].item())
+                ignore_note = f" (or ignore_index={self.ignore_index})" if self.ignore_index is not None else ""
+                raise DataError(
+                    f"{self._context}: mask contains out-of-range class index {bad}; "
+                    f"expected 0..{num_classes - 1}{ignore_note}.",
+                )
+        return tensor

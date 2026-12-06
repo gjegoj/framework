@@ -1,37 +1,39 @@
-"""Unit tests for MaskEncoder."""
+"""Unit tests for MaskEncoder and MaskInputEncoder."""
 
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pandas as pd
 import pytest
 import torch
 from PIL import Image
 
-from mlfw.core import ConfigError, Geometry, Modality
+from mlfw.core import ConfigError, DataError, Geometry, Modality
 from mlfw.data.encoders import MaskEncoder, MaskInputEncoder, input_registry
 
 
 @pytest.mark.parametrize(
-    ("num_classes", "raw_pixels"),
+    ("classes", "raw_pixels"),
     [
-        (None, [[0, 1], [1, 0]]),
-        (3, [[0, 1], [2, 0]]),
+        (["bg", "fg"], [[0, 1], [1, 0]]),
+        ({0: "background", 1: "cat", 2: "dog"}, [[0, 1], [2, 0]]),
     ],
 )
 def test_mask_encoder_loads_uint8_and_encodes_negative_stride_view_to_long(
     tmp_path: Path,
-    num_classes: int | None,
+    classes: list[str] | dict[int, str],
     raw_pixels: list[list[int]],
 ) -> None:
     Image.fromarray(np.array(raw_pixels, dtype=np.uint8), mode="L").save(tmp_path / "mask.png")
 
-    encoder = MaskEncoder(name="seg", column="mask", num_classes=num_classes, root_dir=tmp_path)
+    encoder = MaskEncoder(name="seg", column="mask", classes=classes, root_dir=tmp_path)
     info = encoder.fit(pd.DataFrame({"mask": ["mask.png"]}))
 
     assert encoder.geometry is Geometry.MASK
     assert info.geometry is Geometry.MASK
-    assert info.num_classes == num_classes
+    assert info.num_classes == len(classes)
+    assert info.classes == encoder.classes
 
     raw = encoder.load({"mask": "mask.png"})
     assert raw.dtype == np.uint8
@@ -42,9 +44,20 @@ def test_mask_encoder_loads_uint8_and_encodes_negative_stride_view_to_long(
     assert tensor.tolist() == [list(reversed(row)) for row in raw_pixels]
 
 
-def test_mask_encoder_requires_at_least_two_classes_when_specified() -> None:
-    with pytest.raises(ConfigError, match="num_classes"):
-        MaskEncoder(name="seg", column="mask", num_classes=1)
+def test_mask_encoder_resolves_classes_from_file_and_requires_at_least_two(tmp_path: Path) -> None:
+    vocab_file = tmp_path / "classes.txt"
+    vocab_file.write_text("bg\n\nfg\n", encoding="utf-8")
+
+    encoder = MaskEncoder(name="seg", column="mask", classes=vocab_file, ignore_index=255)
+    info = encoder.fit(pd.DataFrame({"mask": ["m.png"]}))
+    assert info.classes == ("bg", "fg")
+    assert info.num_classes == 2
+    assert info.ignore_index == 255
+
+    with pytest.raises(ConfigError, match="at least 2"):
+        MaskEncoder(name="seg", column="mask", classes=["background"])
+    with pytest.raises(ConfigError, match="ignore_index"):
+        MaskEncoder(name="seg", column="mask", classes=["bg", "fg"], ignore_index=True)
 
 
 def test_mask_input_encoder_loads_and_encodes_negative_stride_view(tmp_path: Path) -> None:
@@ -65,3 +78,34 @@ def test_mask_input_encoder_loads_and_encodes_negative_stride_view(tmp_path: Pat
 
     with pytest.raises(ConfigError, match="not found"):
         encoder.load({})
+
+
+def test_mask_encoder_preserves_16bit_indices_and_rejects_paletted_rgb_and_out_of_range(tmp_path: Path) -> None:
+    arr16 = np.array([[0, 1, 2], [2, 1, 0]], dtype=np.uint16)
+    cv2.imwrite(str(tmp_path / "m16.png"), arr16)
+    enc = MaskEncoder(name="seg", column="mask", classes=["bg", "cat", "dog"], root_dir=tmp_path)
+    raw16 = enc.load({"mask": "m16.png"})
+    assert raw16.dtype == np.uint16
+    assert enc.encode(raw16).tolist() == [[0, 1, 2], [2, 1, 0]]
+
+    pal = Image.fromarray(np.array([[0, 1]], dtype=np.uint8), mode="P")
+    pal.putpalette([0, 0, 0, 255, 0, 0] + [0] * 762)
+    pal.save(tmp_path / "pal.png")
+    with pytest.raises(DataError, match="single-channel integer"):
+        enc.load({"mask": "pal.png"})
+
+    Image.fromarray(np.zeros((2, 2, 3), dtype=np.uint8), mode="RGB").save(tmp_path / "rgb.png")
+    with pytest.raises(DataError, match="single-channel integer"):
+        enc.load({"mask": "rgb.png"})
+
+    # Out-of-range pixel values fail on encode unless declared as ignore_index.
+    Image.fromarray(np.array([[0, 255]], dtype=np.uint8), mode="L").save(tmp_path / "ignore.png")
+    with pytest.raises(DataError, match="out-of-range class index 255"):
+        enc.encode(enc.load({"mask": "ignore.png"}))
+    with pytest.raises(DataError, match="out-of-range class index 3"):
+        enc.encode(np.array([[0, 3]], dtype=np.int64))
+
+    with_ignore = MaskEncoder(
+        name="seg", column="mask", classes=["bg", "cat", "dog"], ignore_index=255, root_dir=tmp_path
+    )
+    assert with_ignore.encode(with_ignore.load({"mask": "ignore.png"})).tolist() == [[0, 255]]

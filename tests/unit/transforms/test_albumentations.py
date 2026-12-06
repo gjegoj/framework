@@ -365,3 +365,22 @@ def test_user_data_preserves_key_deletions_spatial_inputs_and_meta_isolation() -
     assert out.aux == {}
     assert out.meta == {"index": 0, "touched": True}
     assert original_meta == {"index": 0}
+
+
+def test_albumentations_pipeline_validates_explicit_masks() -> None:
+    steps = [albumentations.HorizontalFlip(p=0.5)]
+    with pytest.raises(ConfigError, match="not aligned"):
+        AlbumentationsPipeline(steps, inputs="left", masks="typo_mask").resolve_targets(
+            ("left", "right"),
+            {"left": ("left_mask",), "right": ("right_mask",)},
+        )
+    with pytest.raises(ConfigError, match="not aligned"):
+        AlbumentationsPipeline(steps, inputs="left", masks="right_mask").resolve_targets(
+            ("left", "right"),
+            {"left": ("left_mask",), "right": ("right_mask",)},
+        )
+    with pytest.raises(ConfigError, match="not aligned"):
+        AlbumentationsPipeline(steps, inputs="left", aux_masks="right_roi").resolve_targets(
+            ("left", "right"),
+            aux_masks_by_image={"left": ("left_roi",), "right": ("right_roi",)},
+        )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import segmentation_models_pytorch as smp
@@ -16,6 +17,9 @@ from mlfw.core import ConfigError, Layout, ModelError, TensorInfo
 from mlfw.models.base import FeatureKey, ImageModel
 from mlfw.models.heads import Head
 from mlfw.models.registry import model_registry
+from mlfw.models.weights import load_backbone_weights
+
+_SMP_IGNORED_HEAD_PREFIXES = ("segmentation_head.", "classification_head.", "heads.", "projection.")
 
 
 class _SmpHead(SegmentationHead, Head):
@@ -43,9 +47,17 @@ class SmpModel(ImageModel):
     """Share one SMP encoder pass between the native decoder and a pooled image feature."""
 
     def __init__(
-        self, arch: str, encoder_name: str = "resnet34", encoder_weights: str | None = None, **options: Any
+        self,
+        arch: str,
+        encoder_name: str = "resnet34",
+        encoder_weights: str | None = None,
+        *,
+        checkpoint_path: str | Path | None = None,
+        **options: Any,
     ) -> None:
         super().__init__()
+        if encoder_weights is not None and checkpoint_path is not None:
+            raise ConfigError("Specify either encoder_weights or checkpoint_path, not both.")
         for key in ("classes", "num_classes", "aux_params", "activation"):
             if key in options:
                 raise ConfigError(
@@ -68,6 +80,8 @@ class SmpModel(ImageModel):
             FeatureKey.DECODER: TensorInfo(Layout.SPATIAL, decoder_channels),
             FeatureKey.POOLED: TensorInfo(Layout.GLOBAL, self.encoder.out_channels[-1]),
         }
+        if checkpoint_path is not None:
+            load_backbone_weights(self, checkpoint_path, ignored_prefixes=_SMP_IGNORED_HEAD_PREFIXES)
 
     @property
     def feature_info(self) -> Mapping[str, TensorInfo]:

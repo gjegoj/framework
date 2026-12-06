@@ -65,7 +65,7 @@ def test_prepare_table_data_discovers_metadata_and_builds_split_datasets(
         inputs={"image": ImageEncoder("img", root_dir=root)},
         targets={
             "species": LabelEncoder("species", "label", classes=["cat", "dog"]),
-            "seg": MaskEncoder("seg", "mask", num_classes=2, root_dir=root),
+            "seg": MaskEncoder("seg", "mask", classes=["bg", "fg"], root_dir=root),
         },
         split=StratifiedSplit("label", val_size=0.2, test_size=0.2, seed=42),
         transforms={Stage.TRAIN: (val_transform,), Stage.VAL: (val_transform,), Stage.TEST: (val_transform,)},
@@ -73,7 +73,7 @@ def test_prepare_table_data_discovers_metadata_and_builds_split_datasets(
     )
 
     assert prepared.info.inputs["image"].modality is Modality.IMAGE
-    assert prepared.info.targets["species"].class_names == ("cat", "dog")
+    assert prepared.info.targets["species"].classes == ("cat", "dog")
     assert prepared.info.targets["species"].num_classes == 2
     assert prepared.info.targets["seg"].geometry is Geometry.MASK
     assert prepared.info.split_sizes == {Stage.TRAIN: 6, Stage.VAL: 2, Stage.TEST: 2}
@@ -106,7 +106,7 @@ def test_prepare_table_data_validates_closed_set_upfront_and_supports_identity_o
         targets={"y": IdentityEncoder("y", "label")},
     )
     assert opened.info.targets["y"].open_set is True
-    assert opened.info.targets["y"].class_names == ("cat", "dog")
+    assert opened.info.targets["y"].classes == ("cat", "dog")
     assert int(opened.datasets[Stage.VAL][0].targets["y"].item()) == 2
 
 
@@ -123,7 +123,7 @@ def test_prepare_table_data_applies_max_samples_count_and_fraction(
         max_samples=4,
     )
     assert by_count.info.split_sizes == {Stage.TRAIN: 4, Stage.VAL: 4}
-    assert by_count.info.targets["y"].class_names == ("a", "b")
+    assert by_count.info.targets["y"].classes == ("a", "b")
 
     by_frac = prepare_table_data(
         TableSource(csv_path),

@@ -19,7 +19,7 @@ def test_image_encoder_is_registered() -> None:
     ("color_mode", "expected_shape"),
     [
         ("RGB", (8, 10, 3)),
-        ("L", (8, 10)),
+        ("GRAY", (8, 10)),
     ],
 )
 def test_image_encoder_loads_writable_uint8_array_in_expected_mode(

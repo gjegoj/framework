@@ -13,8 +13,10 @@ from torch import Tensor, nn
 from mlfw.config import ComponentConfig, ExperimentConfig, ModelConfig
 from mlfw.config.schema import HeadConfig
 from mlfw.core import (
+    Category,
     ComponentCatalog,
     ConfigError,
+    DataSource,
     InputEncoder,
     InputInfo,
     Layout,
@@ -266,12 +268,12 @@ def test_build_transforms_binds_shared_separate_and_mask_aligned_pipelines(tmp_p
 
     # Ambiguous mask across 2 image inputs fails fast
     two_images = {"left": ImageEncoder("left", root_dir=tmp_path), "right": ImageEncoder("right", root_dir=tmp_path)}
-    ambiguous_mask = {"seg": MaskEncoder("seg", "mask", num_classes=2, root_dir=tmp_path)}
+    ambiguous_mask = {"seg": MaskEncoder("seg", "mask", classes=["bg", "fg"], root_dir=tmp_path)}
     with pytest.raises(ConfigError, match="requires explicit 'image_input'"):
         _build_transforms(base, catalog, two_images, ambiguous_mask)
 
     # Shared + independent AlbumentationsPipeline binding
-    explicit_mask = {"seg": MaskEncoder("seg", "mask", num_classes=2, root_dir=tmp_path, image_input="left")}
+    explicit_mask = {"seg": MaskEncoder("seg", "mask", classes=["bg", "fg"], root_dir=tmp_path, image_input="left")}
     cfg_shared = base.model_copy(
         update={
             "transforms": base.transforms.model_validate(
@@ -542,3 +544,103 @@ def test_example_inputs_prefers_val_over_train() -> None:
 
     train_only = TrainingData({Stage.TRAIN: _MarkerDataset(1.0)}, info=info)
     torch.testing.assert_close(train_only.example_inputs()["x"], torch.tensor([[1.0]]))
+
+
+def test_build_rejects_batch_transform_in_sample_section(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.transforms.train = ComponentConfig(target="MixUp", alpha=0.4)
+    with pytest.raises(ConfigError, match=r"\[transforms\.train\].*Batch transform"):
+        build_experiment(config)
+
+
+def test_build_uses_custom_catalog_type_coercers(tmp_path: Path) -> None:
+    class _PathSource(DataSource):
+        def __init__(self, location: Path) -> None:
+            assert isinstance(location, Path)
+            self.location = location.resolve()
+
+        def load(self) -> pd.DataFrame:
+            return pd.read_csv(self.location)
+
+    csv_path = tmp_path / "data.csv"
+    img_arr = torch.zeros((4, 4, 3), dtype=torch.uint8).numpy()
+    img_arr[:, 0, :] = 255
+    Image.fromarray(img_arr).save(tmp_path / "img.png")
+    pd.DataFrame({"img": ["img.png"] * 4, "label": ["a", "b", "a", "b"]}).to_csv(csv_path, index=False)
+
+    custom_catalog = ComponentCatalog()
+    custom_catalog.registry(Category.SOURCES).register("path_source")(_PathSource)
+    custom_catalog.register_type_coercer(Path, Path)
+
+    config = ExperimentConfig.model_validate(
+        {
+            "run": {"name": "coercer", "seed": 1, "output_dir": tmp_path / "out"},
+            "data": {
+                "source": {"_target_": "path_source", "location": str(csv_path)},
+                "split": {"_target_": "random", "val_size": 0.5, "seed": 0},
+                "inputs": {"image": {"_target_": "image", "column": "img", "root_dir": tmp_path}},
+                "loader": {"batch_size": 2, "num_workers": 0},
+            },
+            "transforms": {
+                "train": {
+                    "_target_": "albumentations",
+                    "seed": 1,
+                    "steps": [{"_target_": "HorizontalFlip", "p": 0.5}, {"_target_": "ToTensorV2"}],
+                },
+                "val": {"_target_": "albumentations", "steps": [{"_target_": "ToTensorV2"}]},
+            },
+            "model": {"_target_": "timm", "model_name": "resnet18", "pretrained": False},
+            "tasks": {
+                "label": {
+                    "_target_": "classification",
+                    "target_encoder": {"_target_": "label", "column": "label", "classes": ["a", "b"]},
+                },
+            },
+            "training": {"optimizer": {"_target_": "SGD", "lr": 0.01}, "max_epochs": 1},
+        },
+    )
+    built = build_experiment(config, catalog=custom_catalog)
+    assert built.data.dataset_info.targets["label"].num_classes == 2
+
+
+def test_build_refuses_4d_hook_probing_on_nhwc_swin_backbone(tmp_path: Path) -> None:
+    Image.new("RGB", (224, 224), color=(10, 20, 30)).save(tmp_path / "img.png")
+    csv_path = tmp_path / "data.csv"
+    pd.DataFrame({"img": ["img.png"] * 4, "label": ["a", "b", "a", "b"]}).to_csv(csv_path, index=False)
+    config = ExperimentConfig.model_validate(
+        {
+            "run": {"name": "swin-hook", "seed": 0, "output_dir": tmp_path / "out"},
+            "data": {
+                "source": {"_target_": "table", "path": csv_path},
+                "split": {"_target_": "random", "val_size": 0.5, "seed": 0},
+                "inputs": {"image": {"_target_": "image", "column": "img", "root_dir": tmp_path}},
+                "loader": {"batch_size": 2, "num_workers": 0},
+            },
+            "transforms": {
+                "train": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
+                "val": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
+            },
+            "model": {
+                "_target_": "timm",
+                "model_name": "swin_tiny_patch4_window7_224",
+                "pretrained": False,
+                "features": {"stage": "encoder.layers.3"},
+            },
+            "tasks": {
+                "label": {
+                    "_target_": "classification",
+                    "target_encoder": {"_target_": "label", "column": "label", "classes": ["a", "b"]},
+                    "head": {"_target_": "mlp", "source": "stage", "pooling": "avg", "hidden_features": [16]},
+                },
+            },
+            "training": {"optimizer": {"_target_": "SGD", "lr": 0.01}, "max_epochs": 1},
+        },
+    )
+    with pytest.raises(ConfigError, match="NHWC"):
+        build_experiment(config)

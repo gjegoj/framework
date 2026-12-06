@@ -31,7 +31,7 @@ def _classification_info(
 ) -> DatasetInfo:
     inputs = {"image": InputInfo("image", Modality.IMAGE), **(extra_inputs or {})}
     targets = {
-        "species": TargetInfo("species", class_names=("cat", "dog", "bird"), ignore_index=ignore_index),
+        "species": TargetInfo("species", classes=("cat", "dog", "bird"), ignore_index=ignore_index),
         **(extra_targets or {}),
     }
     return DatasetInfo(inputs=inputs, targets=targets)
@@ -110,7 +110,9 @@ def test_mixup_masks_ignore_index_pairs_to_zero_without_breaking_losses() -> Non
 def test_cutmix_patches_images_and_segmentation_masks_and_matches_surviving_area() -> None:
     torch.manual_seed(3)
     info = _classification_info(
-        extra_targets={"seg": TargetInfo("seg", num_classes=4, ignore_index=255, geometry=Geometry.MASK)},
+        extra_targets={
+            "seg": TargetInfo("seg", classes=("bg", "a", "b", "c"), ignore_index=255, geometry=Geometry.MASK)
+        },
     )
     cutmix = CutMix(alpha=1.0).resolve_targets(info)
 
@@ -159,7 +161,9 @@ def test_batch_one_of_instantiates_from_registry_and_respects_weights_and_probab
     assert isinstance(combo, BatchOneOf)
 
     # Fails if MixUp child is resolved against segmentation mask.
-    seg_info = _classification_info(extra_targets={"seg": TargetInfo("seg", num_classes=2, geometry=Geometry.MASK)})
+    seg_info = _classification_info(
+        extra_targets={"seg": TargetInfo("seg", classes=("bg", "fg"), geometry=Geometry.MASK)}
+    )
     with pytest.raises(ConfigError, match="CutMix"):
         combo.resolve_targets(seg_info)
 
@@ -209,7 +213,7 @@ def test_batch_transforms_refuse_incompatible_targets_unresolved_calls_and_shape
 
     open_set_info = DatasetInfo(
         inputs={"image": InputInfo("image", Modality.IMAGE)},
-        targets={"person": TargetInfo("person", num_classes=5, open_set=True)},
+        targets={"person": TargetInfo("person", classes=("p0", "p1", "p2", "p3", "p4"), open_set=True)},
     )
     with pytest.raises(ConfigError, match="open-set"):
         MixUp().resolve_targets(open_set_info)
@@ -221,12 +225,14 @@ def test_batch_transforms_refuse_incompatible_targets_unresolved_calls_and_shape
 
     no_image_info = DatasetInfo(
         inputs={"text": InputInfo("text", Modality.TEXT)},
-        targets={"species": TargetInfo("species", class_names=("a", "b"))},
+        targets={"species": TargetInfo("species", classes=("a", "b"))},
     )
     with pytest.raises(ConfigError, match="at least one image input"):
         MixUp().resolve_targets(no_image_info)
 
-    seg_info = _classification_info(extra_targets={"seg": TargetInfo("seg", num_classes=2, geometry=Geometry.MASK)})
+    seg_info = _classification_info(
+        extra_targets={"seg": TargetInfo("seg", classes=("bg", "fg"), geometry=Geometry.MASK)}
+    )
     cutmix = CutMix().resolve_targets(seg_info)
     bad_mask_batch = Batch(
         inputs={"image": torch.zeros(2, 3, 8, 8)},
@@ -234,3 +240,17 @@ def test_batch_transforms_refuse_incompatible_targets_unresolved_calls_and_shape
     )
     with pytest.raises(DataError, match="spatial shape"):
         cutmix(bad_mask_batch)
+
+    two_img_seg = DatasetInfo(
+        inputs={"left": InputInfo("left", Modality.IMAGE), "right": InputInfo("right", Modality.IMAGE)},
+        targets={"seg": TargetInfo("seg", classes=("bg", "fg"), geometry=Geometry.MASK)},
+    )
+    with pytest.raises(ConfigError, match="image input subset"):
+        CutMix(inputs="left").resolve_targets(two_img_seg)
+
+    mixup = MixUp().resolve_targets(info)
+    uint8_batch = Batch(
+        inputs={"image": torch.zeros(2, 3, 4, 4, dtype=torch.uint8)}, targets={"species": torch.tensor([0, 1])}
+    )
+    with pytest.raises(DataError, match="floating-point"):
+        mixup(uint8_batch)

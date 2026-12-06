@@ -126,10 +126,15 @@ class _BatchMix(BatchTransformPipeline):
         if open_set:
             raise ConfigError(f"{context} cannot mix open-set identity target(s) {open_set}.")
 
-        if not self._supports_masks:
-            dense = [name for name, info in dataset_info.targets.items() if info.geometry is Geometry.MASK]
-            if dense:
+        dense = [name for name, info in dataset_info.targets.items() if info.geometry is Geometry.MASK]
+        if dense:
+            if not self._supports_masks:
                 raise ConfigError(f"{context} cannot mix segmentation mask target(s) {dense}; use CutMix instead.")
+            if set(resolved_inputs) != set(image_inputs):
+                raise ConfigError(
+                    f"{context} cannot mix image input subset {list(resolved_inputs)} while dataset has "
+                    f"segmentation mask target(s) {dense}; mix all image inputs {list(image_inputs)} or omit 'inputs'.",
+                )
 
         return type(self)(
             alpha=self.alpha,
@@ -158,16 +163,26 @@ class _BatchMix(BatchTransformPipeline):
     def _draw_lambda(self) -> float:
         return float(self._beta.sample())
 
-    def _require_image_tensors(self, batch: Batch, input_names: tuple[str, ...]) -> dict[str, Tensor]:
+    def _require_image_tensors(
+        self,
+        batch: Batch,
+        input_names: tuple[str, ...],
+        *,
+        require_float: bool = False,
+    ) -> dict[str, Tensor]:
         images: dict[str, Tensor] = {}
+        context = type(self).__name__
         for name in input_names:
             if name not in batch.inputs:
-                raise DataError(
-                    f"{type(self).__name__}: missing input '{name}' in batch inputs {sorted(batch.inputs)}.",
-                )
+                raise DataError(f"{context}: missing input '{name}' in batch inputs {sorted(batch.inputs)}.")
             value = batch.inputs[name]
             if not isinstance(value, Tensor):
-                raise DataError(f"{type(self).__name__}: input '{name}' must be a Tensor, got {type(value).__name__}.")
+                raise DataError(f"{context}: input '{name}' must be a Tensor, got {type(value).__name__}.")
+            if require_float and not value.is_floating_point():
+                raise DataError(
+                    f"{context} requires floating-point image tensors (e.g., after Normalize/ToTensorV2), "
+                    f"got {value.dtype} for input '{name}'.",
+                )
             images[name] = value
         return images
 
@@ -200,10 +215,9 @@ class MixUp(_BatchMix):
         input_names: tuple[str, ...],
         targets: Mapping[str, TargetInfo],
     ) -> Batch:
-        images = self._require_image_tensors(batch, input_names)
+        images = self._require_image_tensors(batch, input_names, require_float=True)
         lam = self._draw_lambda()
-        ref_dtype = next(iter(images.values())).dtype
-        target_dtype = ref_dtype if ref_dtype.is_floating_point else torch.float32
+        target_dtype = next(iter(images.values())).dtype
 
         mixed_inputs = {name: torch.lerp(img.roll(_PAIR_SHIFT, 0), img, lam) for name, img in images.items()}
         mixed_targets = {

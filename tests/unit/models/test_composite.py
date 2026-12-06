@@ -11,7 +11,7 @@ from torch import Tensor, nn
 
 from mlfw.core import ConfigError, Layout, ModelError, TensorInfo
 from mlfw.models.base import Model
-from mlfw.models.heads import Head, LinearHead, MLPHead
+from mlfw.models.heads import ConvHead, Head, LinearHead, MLPHead
 
 
 class _Fusion(Model):
@@ -264,6 +264,31 @@ def test_configure_features_rejects_reconfiguration_after_adding_heads() -> None
     model.add_head("score", "merged", LinearHead(2, 1))
     with pytest.raises(ConfigError, match="after heads have been added"):
         model.configure_features({})
+
+
+@pytest.mark.parametrize("kernel_size", [1, 3])
+def test_conv_head_preserves_resolution_and_supports_bias_flag(kernel_size: int) -> None:
+    head = ConvHead(8, 3, kernel_size=kernel_size, bias=False)
+    assert set(head.state_dict()) == {"conv.weight"}
+    head.validate_layout(TensorInfo(Layout.SPATIAL, 8), TensorInfo(Layout.SPATIAL, 3))
+    features = torch.randn(2, 8, 12, 16)
+    assert head(features).shape == (2, 3, 12, 16)
+
+
+@pytest.mark.parametrize("bad_kernel", [0, -1, 2, 4, True])
+def test_conv_head_rejects_non_odd_positive_kernel_size(bad_kernel: Any) -> None:
+    with pytest.raises(ConfigError, match="kernel_size"):
+        ConvHead(8, 3, kernel_size=bad_kernel)
+
+
+def test_conv_head_rejects_non_spatial_layout_and_rank() -> None:
+    head = ConvHead(8, 3)
+    with pytest.raises(ConfigError, match="spatial logits"):
+        head.validate_layout(TensorInfo(Layout.SPATIAL, 8), TensorInfo(Layout.GLOBAL, 3))
+    with pytest.raises(ConfigError, match="spatial feature map"):
+        head.validate_layout(TensorInfo(Layout.GLOBAL, 8), TensorInfo(Layout.SPATIAL, 3))
+    with pytest.raises(ModelError, match=r"\[B,C,H,W\]"):
+        head(torch.randn(2, 8))
 
 
 def test_mlp_normalizes_pooled_channels_and_drops_only_before_output() -> None:

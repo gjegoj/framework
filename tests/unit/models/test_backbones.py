@@ -1,5 +1,6 @@
 """Library parity for framework image models."""
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -129,3 +130,84 @@ def test_swin_unpooled_converts_nhwc_to_nchw_and_keeps_native_pooled() -> None:
         torch.testing.assert_close(extracted["unpooled"], native.forward_features(image).permute(0, 3, 1, 2))
         torch.testing.assert_close(extracted["pooled"], native(image))
     assert extracted["unpooled"].shape == (1, 768, 7, 7)
+
+
+def test_timm_checkpoint_path_loads_native_and_lightning_weights(tmp_path: Path) -> None:
+    torch.manual_seed(17)
+    native: Any = timm.create_model("resnet18", pretrained=False, num_classes=10).eval()
+    native_path = tmp_path / "timm_resnet18.pt"
+    torch.save(native.state_dict(), native_path)
+
+    loaded = CATALOG.registry("models").get("timm")(model_name="resnet18", checkpoint_path=native_path).eval()
+    image = torch.randn(1, 3, 32, 32)
+    with torch.no_grad():
+        expected = native.forward_head(native.forward_features(image), pre_logits=True)
+        torch.testing.assert_close(loaded.extract_features({"image": image})["pooled"], expected)
+
+    lightning_path = tmp_path / "lightning.ckpt"
+    lightning_state = {
+        **{f"model.{k}": v for k, v in loaded.state_dict().items()},
+        "model.heads.label.fc.weight": torch.zeros(3, 512),
+        "objectives.label.loss.weight": torch.ones(3),
+    }
+    torch.save({"state_dict": lightning_state}, lightning_path)
+    from_ckpt = CATALOG.registry("models").get("timm")(model_name="resnet18", checkpoint_path=lightning_path).eval()
+    with torch.no_grad():
+        torch.testing.assert_close(from_ckpt.extract_features({"image": image})["pooled"], expected)
+
+
+def test_smp_checkpoint_path_loads_native_and_lightning_weights(tmp_path: Path) -> None:
+    torch.manual_seed(23)
+    native = smp.create_model("unet", encoder_name="resnet18", encoder_weights=None, classes=4).eval()
+    native_path = tmp_path / "smp_unet.pt"
+    torch.save(native.state_dict(), native_path)
+
+    loaded = (
+        CATALOG.registry("models").get("smp")(arch="unet", encoder_name="resnet18", checkpoint_path=native_path).eval()
+    )
+    image = torch.randn(1, 3, 32, 32)
+    with torch.no_grad():
+        expected_decoder = native.decoder(native.encoder(image))
+        torch.testing.assert_close(loaded.extract_features({"image": image})["decoder"], expected_decoder)
+
+    lightning_path = tmp_path / "smp_lightning.ckpt"
+    lightning_state = {
+        **{f"model.{k}": v for k, v in loaded.state_dict().items()},
+        "model.heads.mask.0.weight": torch.zeros(4, 16, 3, 3),
+        "model.projection.fc.weight": torch.zeros(64, 512),
+    }
+    torch.save({"state_dict": lightning_state}, lightning_path)
+    from_ckpt = (
+        CATALOG.registry("models")
+        .get("smp")(arch="unet", encoder_name="resnet18", checkpoint_path=lightning_path)
+        .eval()
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(from_ckpt.extract_features({"image": image})["decoder"], expected_decoder)
+
+
+def test_checkpoint_path_rejects_invalid_mismatched_and_conflicting_configs(tmp_path: Path) -> None:
+    timm_factory = CATALOG.registry("models").get("timm")
+    smp_factory = CATALOG.registry("models").get("smp")
+
+    missing = tmp_path / "does_not_exist.pt"
+    with pytest.raises(ConfigError, match="not found"):
+        timm_factory(model_name="resnet18", checkpoint_path=missing)
+
+    with pytest.raises(ConfigError, match="not both"):
+        timm_factory(model_name="resnet18", pretrained=True, checkpoint_path=missing)
+    with pytest.raises(ConfigError, match="not both"):
+        smp_factory(arch="unet", encoder_weights="imagenet", checkpoint_path=missing)
+
+    wrong_arch_path = tmp_path / "resnet34.pt"
+    torch.save(timm.create_model("resnet34", pretrained=False, num_classes=0).state_dict(), wrong_arch_path)
+    with pytest.raises(ConfigError, match="unexpected"):
+        timm_factory(model_name="resnet18", checkpoint_path=wrong_arch_path)
+
+    wrong_shape_path = tmp_path / "gray_resnet18.pt"
+    torch.save(
+        timm.create_model("resnet18", pretrained=False, num_classes=0, in_chans=1).state_dict(),
+        wrong_shape_path,
+    )
+    with pytest.raises(ConfigError, match="incompatible tensor shapes"):
+        timm_factory(model_name="resnet18", checkpoint_path=wrong_shape_path)

@@ -63,7 +63,7 @@ def multitask_config(
             "_target_": "mask",
             "column": "mask",
             "root_dir": str(tmp_path),
-            "num_classes": 2,
+            "classes": ["background", "foreground"],
             "ignore_index": 255,
         },
         "metrics": {"iou": {"_target_": "MulticlassJaccardIndex"}},
@@ -71,7 +71,12 @@ def multitask_config(
     raw["tasks"]["parts"] = {
         "_target_": "segmentation",
         "weight": 0.75,
-        "target_encoder": {"_target_": "mask", "column": "parts", "root_dir": str(tmp_path), "num_classes": 3},
+        "target_encoder": {
+            "_target_": "mask",
+            "column": "parts",
+            "root_dir": str(tmp_path),
+            "classes": ["background", "head", "body"],
+        },
         "metrics": {"accuracy": {"_target_": "MulticlassAccuracy"}},
     }
     raw["callbacks"] = {}

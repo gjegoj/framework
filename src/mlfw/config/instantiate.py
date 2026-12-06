@@ -90,7 +90,11 @@ def instantiate(
     """
     factory = resolve_callable(config, registry)
     parameters = read_parameters(factory)
-    active_coercers = CATALOG.type_coercers() if coercers is None else coercers
+    active_coercers = (
+        (registry.type_coercers() if registry is not None else CATALOG.type_coercers())
+        if coercers is None
+        else coercers
+    )
 
     accepted_context = (
         {

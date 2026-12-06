@@ -87,7 +87,12 @@ def cap_frame(
 
 
 def _disambiguate_source_names(paths: Sequence[Path]) -> list[str]:
-    names = [path.stem for path in paths]
+    stem_groups: dict[tuple[Path, str], int] = {}
+    for path in paths:
+        key = (path.parent, path.stem)
+        stem_groups[key] = stem_groups.get(key, 0) + 1
+    leaves = [path.name if stem_groups[(path.parent, path.stem)] > 1 else path.stem for path in paths]
+    names = list(leaves)
     if len(set(names)) == len(names):
         return names
     max_depth = max(len(path.parts) for path in paths)
@@ -98,8 +103,8 @@ def _disambiguate_source_names(paths: Sequence[Path]) -> list[str]:
         if all(count == 1 for count in counts.values()):
             return names
         names = [
-            "/".join((*path.parent.parts[-(depth - 1) :], path.stem)) if counts[name] > 1 else name
-            for path, name in zip(paths, names, strict=True)
+            "/".join((*path.parent.parts[-(depth - 1) :], leaf)) if counts[name] > 1 else name
+            for path, leaf, name in zip(paths, leaves, names, strict=True)
         ]
     return names
 

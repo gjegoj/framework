@@ -15,7 +15,7 @@ def test_classification_objective_derives_head_width_and_uses_native_cross_entro
 
     result = objective.compute(ModelOutput(outputs=outputs), Batch(inputs={}, targets={"breed": targets}), Stage.TRAIN)
 
-    assert objective.prediction_info(TargetInfo(name="breed", num_classes=3)) == TensorInfo(
+    assert objective.prediction_info(TargetInfo(name="breed", classes=("a", "b", "c"))) == TensorInfo(
         layout=Layout.GLOBAL, channels=3
     )
     assert torch.allclose(result.loss, nn.CrossEntropyLoss()(outputs["breed"], targets))
@@ -41,7 +41,7 @@ def test_classification_objective_reads_its_named_output_and_target() -> None:
 
 def test_classification_objective_exposes_metric_context_and_inputs() -> None:
     objective = ClassificationObjective(name="breed")
-    info = TargetInfo(name="breed", num_classes=3)
+    info = TargetInfo(name="breed", classes=("a", "b", "c"))
     logits = torch.tensor([[1.0, 2.0, 3.0]])
     targets = torch.tensor([2])
     model_output = ModelOutput(outputs={"breed": logits})

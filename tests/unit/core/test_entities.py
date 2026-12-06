@@ -65,13 +65,17 @@ def test_taxonomy_enums_work_as_strings_and_closed_sets() -> None:
 
 
 def test_target_info_derives_num_classes_and_validates_invariants() -> None:
-    info = TargetInfo(name="species", class_names=("cat", "dog", "fox"))
+    info = TargetInfo(name="species", classes=("cat", "dog", "fox"))
+    assert info.classes == ("cat", "dog", "fox")
     assert info.num_classes == 3
     assert info.geometry is Geometry.NONE
     assert info.open_set is False
 
-    with pytest.raises(ConfigError, match="does not match"):
-        TargetInfo(name="species", num_classes=2, class_names=("cat", "dog", "fox"))
+    with pytest.raises(ConfigError, match="non-empty"):
+        TargetInfo(name="species", classes=())
+
+    with pytest.raises(ConfigError, match="duplicates"):
+        TargetInfo(name="species", classes=("cat", "cat"))
 
     with pytest.raises(ConfigError, match="open_set=True"):
         TargetInfo(name="identity", open_set=True)
@@ -83,7 +87,7 @@ def test_dataset_task_and_run_entities_defaults() -> None:
         targets={
             "species": TargetInfo(
                 name="species",
-                num_classes=3,
+                classes=("cat", "dog", "fox"),
             ),
         },
         split_sizes={Stage.TRAIN: 80, Stage.VAL: 20},

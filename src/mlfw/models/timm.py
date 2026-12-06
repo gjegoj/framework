@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import timm
@@ -12,6 +13,7 @@ from torch import Tensor
 from mlfw.core import ConfigError, Layout, ModelError, TensorInfo
 from mlfw.models.base import FeatureKey, ImageModel
 from mlfw.models.registry import model_registry
+from mlfw.models.weights import load_backbone_weights
 
 
 def _has_spatial_unpooled(encoder: Any) -> bool:
@@ -22,12 +24,30 @@ def _has_spatial_unpooled(encoder: Any) -> bool:
     return any(isinstance(module, SelectAdaptivePool2d) for module in (pool, head_pool))
 
 
+def _classifier_prefixes(encoder: Any) -> tuple[str, ...]:
+    classifier = getattr(encoder, "default_cfg", {}).get("classifier")
+    if isinstance(classifier, str) and classifier:
+        return (f"{classifier}.",)
+    if isinstance(classifier, Sequence):
+        return tuple(f"{name}." for name in classifier if isinstance(name, str) and name)
+    return ()
+
+
 @model_registry.register("timm")
 class TimmModel(ImageModel):
     """Expose the native timm feature tensor and its headless pooled prediction."""
 
-    def __init__(self, model_name: str, pretrained: bool = False, **options: Any) -> None:
+    def __init__(
+        self,
+        model_name: str,
+        pretrained: bool = False,
+        *,
+        checkpoint_path: str | Path | None = None,
+        **options: Any,
+    ) -> None:
         super().__init__()
+        if pretrained and checkpoint_path is not None:
+            raise ConfigError("Specify either pretrained=True or checkpoint_path, not both.")
         for key in ("classes", "num_classes", "features_only"):
             if key in options:
                 raise ConfigError(f"timm option '{key}' conflicts with model feature extraction.")
@@ -44,6 +64,14 @@ class TimmModel(ImageModel):
         channels = getattr(self.encoder, "num_features", None)
         if not isinstance(channels, int) or channels < 1:
             raise ConfigError(f"timm model '{model_name}' must expose a positive integer num_features.")
+        if checkpoint_path is not None:
+            load_backbone_weights(
+                self.encoder,
+                checkpoint_path,
+                strip_prefixes=("encoder.",),
+                ignored_prefixes=_classifier_prefixes(self.encoder),
+            )
+        self._model_name = model_name
         self._nhwc_unpooled = getattr(self.encoder, "output_fmt", None) == "NHWC"
         is_spatial = self._nhwc_unpooled or _has_spatial_unpooled(self.encoder)
         self._feature_info: dict[str, TensorInfo | None] = {
@@ -54,6 +82,16 @@ class TimmModel(ImageModel):
     @property
     def feature_info(self) -> Mapping[str, TensorInfo | None]:
         return self._feature_info
+
+    def infer_feature_info(self, source: str, tensor: Tensor) -> TensorInfo:
+        """Reject blind NCHW probing on NHWC timm backbones where internal 4D layers may be channels-last."""
+        if self._nhwc_unpooled and tensor.ndim == 4:
+            raise ConfigError(
+                f"Hooked feature '{source}' on NHWC timm model '{self._model_name}' produces 4D tensor "
+                f"{tuple(tensor.shape)} whose axis order cannot be assumed to be NCHW; "
+                "use built-in 'unpooled'/'pooled' features or a custom Model subclass.",
+            )
+        return super().infer_feature_info(source, tensor)
 
     def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
         raw = self.encoder.forward_features(self._image(inputs))

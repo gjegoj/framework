@@ -1,4 +1,4 @@
-"""Shared validation, vocabulary resolution, image decoding, and encoder registries."""
+"""Shared column validation, cell parsing, image decoding, and encoder registries."""
 
 from __future__ import annotations
 
@@ -11,17 +11,9 @@ import numpy as np
 import pandas as pd
 import torch
 
-from mlfw.core import (
-    CATALOG,
-    Category,
-    ConfigError,
-    DataError,
-    InputEncoder,
-    Registry,
-    TargetEncoder,
-)
+from mlfw.core import CATALOG, Category, ConfigError, DataError, InputEncoder, Registry, TargetEncoder
 
-type ClassVocabulary = Sequence[str] | Mapping[int, str] | str | Path
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
 
 
 def validate_column(column: str, *, context: str) -> str:
@@ -29,6 +21,25 @@ def validate_column(column: str, *, context: str) -> str:
     if not isinstance(column, str) or not column.strip():
         raise ConfigError(f"{context}: 'column' must be a non-empty string, got {column!r}.")
     return column
+
+
+def validate_columns(columns: Sequence[str], *, context: str, unique: bool = False) -> tuple[str, ...]:
+    """Ensure a sequence of column names is non-empty, valid, and optionally duplicate-free."""
+    if isinstance(columns, (str, bytes, bytearray)):
+        raise ConfigError(f"{context}: expected a sequence of column names, got {type(columns).__name__}.")
+    validated = tuple(validate_column(col, context=context) for col in columns)
+    if not validated:
+        raise ConfigError(f"{context}: column sequence cannot be empty.")
+    if unique and len(set(validated)) != len(validated):
+        raise ConfigError(f"{context}: columns contain duplicates.")
+    return validated
+
+
+def validate_ignore_index(ignore_index: int | None, *, context: str) -> int | None:
+    """Ensure ``ignore_index`` is either ``None`` or a plain integer (not ``bool``)."""
+    if ignore_index is not None and type(ignore_index) is not int:
+        raise ConfigError(f"{context}: 'ignore_index' must be an int or None, got {ignore_index!r}.")
+    return ignore_index
 
 
 def is_missing(value: Any) -> bool:
@@ -47,93 +58,6 @@ def normalize_label(raw: Any) -> str:
     return str(raw).strip()
 
 
-def _load_classes_from_file(path: Path, *, context: str) -> list[str]:
-    if not path.is_file():
-        raise DataError(f"{context}: class file does not exist or is not a file: '{path}'.")
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise DataError(f"{context}: failed to read class file '{path}': {exc}") from exc
-    return [line.strip() for line in text.splitlines() if line.strip()]
-
-
-def _extract_mapping_classes(mapping: Mapping[Any, Any], *, context: str) -> list[str]:
-    by_index: dict[int, str] = {}
-    for raw_key, raw_name in mapping.items():
-        if isinstance(raw_key, bool):
-            raise ConfigError(f"{context}: class mapping key cannot be a boolean, got {raw_key!r}.")
-        if isinstance(raw_key, int):
-            idx = raw_key
-        elif isinstance(raw_key, str) and raw_key.strip().isdecimal():
-            idx = int(raw_key.strip())
-        else:
-            raise ConfigError(f"{context}: class mapping keys must be non-negative integers, got {raw_key!r}.")
-        if idx in by_index:
-            raise ConfigError(f"{context}: duplicate class index {idx} in class mapping.")
-        by_index[idx] = str(raw_name).strip()
-    if not by_index:
-        raise ConfigError(f"{context}: classes cannot be empty.")
-    expected = list(range(len(by_index)))
-    if sorted(by_index) != expected:
-        raise ConfigError(
-            f"{context}: class mapping indices must be contiguous 0..{len(by_index) - 1}, got {sorted(by_index)}.",
-        )
-    return [by_index[i] for i in expected]
-
-
-def _extract_class_names(classes: ClassVocabulary, *, context: str) -> list[str]:
-    if isinstance(classes, str):
-        stripped = classes.strip()
-        if not stripped:
-            raise ConfigError(f"{context}: class file path cannot be empty.")
-        return _load_classes_from_file(Path(stripped), context=context)
-    if isinstance(classes, Path):
-        return _load_classes_from_file(classes, context=context)
-    if isinstance(classes, Mapping):
-        return _extract_mapping_classes(classes, context=context)
-    if isinstance(classes, Sequence) and not isinstance(classes, (bytes, bytearray)):
-        return [str(name).strip() for name in classes]
-    raise ConfigError(
-        f"{context}: classes must be a sequence, index mapping, or file path, got {type(classes).__name__}.",
-    )
-
-
-def resolve_classes(classes: ClassVocabulary, *, context: str) -> tuple[str, ...]:
-    """Resolve an explicit class vocabulary from a list, ``{index: name}`` mapping, or text file.
-
-    Args:
-        classes (Sequence[str] | Mapping[int, str] | str | Path): Ordered class names, contiguous
-            ``0..N-1`` index mapping, or path to a file with one class name per line.
-        context (str): Caller prefix for error messages.
-
-    Returns:
-        tuple[str, ...]: Stripped, unique class names ordered by class index.
-
-    Raises:
-        ConfigError: If the specification is empty, has blank/duplicate names, non-contiguous indices,
-            or a class name spelling a different class's index.
-        DataError: If a class file does not exist or cannot be read.
-    """
-    names = _extract_class_names(classes, context=context)
-    if not names:
-        raise ConfigError(f"{context}: classes cannot be empty.")
-    if any(not name for name in names):
-        raise ConfigError(f"{context}: class names cannot be empty.")
-    if len(set(names)) != len(names):
-        raise ConfigError(f"{context}: classes contain duplicates.")
-    ambiguous = [f"{idx}: {name!r}" for idx, name in enumerate(names) if name.isdecimal() and int(name) != idx]
-    if ambiguous:
-        raise ConfigError(
-            f"{context}: class name cannot spell another class's index ({', '.join(ambiguous)}).",
-        )
-    return tuple(names)
-
-
-def build_class_lookup(classes: tuple[str, ...]) -> dict[str, int]:
-    """Map both class names and their stringified indices (``'0'``, ``'1'``, ...) to class indices."""
-    return {name: idx for idx, name in enumerate(classes)} | {str(idx): idx for idx in range(len(classes))}
-
-
 def require_columns(frame: pd.DataFrame, columns: Sequence[str], *, context: str) -> None:
     """Verify every expected column exists on ``frame`` or raise ``ConfigError``."""
     missing = [col for col in columns if col not in frame.columns]
@@ -141,51 +65,70 @@ def require_columns(frame: pd.DataFrame, columns: Sequence[str], *, context: str
         raise ConfigError(f"{context}: column(s) {missing} not found in table columns {list(frame.columns)}.")
 
 
-def read_required_cell(row: Mapping[str, Any], column: str, *, context: str) -> Any:
-    """Read a non-missing cell from ``row[column]``, distinguishing schema vs row errors."""
+def read_cell(row: Mapping[str, Any], column: str, *, context: str, allow_missing: bool = False) -> Any:
+    """Read ``row[column]``, raising ``ConfigError`` on missing column and ``DataError`` on NA unless allowed."""
     if column not in row:
         raise ConfigError(f"{context}: column '{column}' not found in dataset row.")
     value = row[column]
     if is_missing(value):
+        if allow_missing:
+            return None
         raise DataError(f"{context}: missing value in column '{column}'.")
     return value
 
 
-def resolve_path(raw_path: Any, root_dir: Path | None) -> Path:
-    """Join a relative path with ``root_dir`` without touching the filesystem."""
+def parse_finite_float(
+    raw: Any,
+    column: str,
+    *,
+    context: str,
+    allow_bool: bool = False,
+    check_float32: bool = False,
+) -> float:
+    """Parse one numeric cell into a finite ``float``, rejecting missing, non-numeric, and out-of-range values."""
+    if is_missing(raw):
+        raise DataError(f"{context}: missing value in column '{column}'.")
+    if not allow_bool and isinstance(raw, bool):
+        raise DataError(f"{context}: boolean value '{raw}' in numeric column '{column}'.")
+    try:
+        num = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise DataError(f"{context}: non-numeric value '{raw}' in column '{column}'.") from exc
+    if not np.isfinite(num):
+        raise DataError(f"{context}: non-finite value '{raw}' in column '{column}'.")
+    if check_float32 and abs(num) > _FLOAT32_MAX:
+        raise DataError(f"{context}: value '{raw}' in column '{column}' overflows float32.")
+    return num
+
+
+def _resolve_path(raw_path: Any, root_dir: Path | None) -> Path:
     candidate = Path(str(raw_path))
     return candidate if candidate.is_absolute() or root_dir is None else root_dir / candidate
+
+
+def load_image_cell(
+    row: Mapping[str, Any],
+    column: str,
+    *,
+    root_dir: Path | None,
+    flags: int,
+    context: str,
+) -> np.ndarray[Any, Any]:
+    """Read an image path cell from ``row`` and decode it via ``cv2.imread(..., flags)``."""
+    raw_path = read_cell(row, column, context=context)
+    path = _resolve_path(raw_path, root_dir)
+    image = cv2.imread(str(path), flags)
+    if image is None:
+        if not path.exists():
+            raise DataError(f"{context}: file does not exist: '{path}'.")
+        raise DataError(f"{context}: Could not decode image file: '{path}'.")
+    return image
 
 
 def single_threaded_cv2(worker_id: int) -> None:
     """Disable OpenCV's internal thread pool inside DataLoader workers to avoid thread contention."""
     del worker_id
     cv2.setNumThreads(0)
-
-
-def load_uint8_image(path: Path, *, mode: str, context: str = "Image") -> np.ndarray[Any, Any]:
-    """Decode an image file via OpenCV into a uint8 NumPy array (``RGB`` or ``L``).
-
-    Args:
-        path (Path): Image file path.
-        mode (str): Color mode, ``'RGB'`` or ``'L'``.
-        context (str): Caller prefix for error messages.
-
-    Returns:
-        np.ndarray[Any, Any]: Decoded uint8 image array.
-    """
-    if mode == "L":
-        image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-    elif mode == "RGB":
-        bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
-        image = None if bgr is None else cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    else:
-        raise ConfigError(f"{context}: unsupported image color mode '{mode}'; expected 'RGB' or 'L'.")
-    if image is None:
-        if not path.exists():
-            raise DataError(f"{context}: file does not exist: '{path}'.")
-        raise DataError(f"{context}: Could not decode image file: '{path}'.")
-    return image
 
 
 def to_contiguous_tensor(value: Any, *, dtype: torch.dtype | None = None) -> torch.Tensor:

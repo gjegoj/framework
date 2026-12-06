@@ -25,7 +25,7 @@ def test_continuous_encoder_encodes_scalar_and_multi_output() -> None:
     assert vec.tolist() == pytest.approx([1.0, 2.5])
 
 
-@pytest.mark.parametrize("bad_value", ["not_a_number", float("inf"), None, True])
+@pytest.mark.parametrize("bad_value", ["not_a_number", float("inf"), 1e40, None, True])
 def test_continuous_encoder_rejects_invalid_values_on_validate_and_load(bad_value: object) -> None:
     encoder = ContinuousEncoder(name="age", column="age")
     encoder.fit(pd.DataFrame({"age": [1.0]}))

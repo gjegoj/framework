@@ -20,7 +20,8 @@ def test_label_encoder_supports_list_mapping_file_and_index_cells(tmp_path: Path
     train_df = pd.DataFrame({"species": [" zebra ", "cat", 1]})
     for encoder in (by_list, by_mapping, by_file):
         info = encoder.fit(train_df)
-        assert info.class_names == ("cat", "dog", "zebra")
+        assert info.classes == ("cat", "dog", "zebra")
+        assert encoder.classes == ("cat", "dog", "zebra")
         assert info.num_classes == 3
         assert info.ignore_index is None
         assert info.geometry is Geometry.NONE

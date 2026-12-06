@@ -164,3 +164,27 @@ class MLPHead(PooledHead):
         for name in self._step_names:
             value = getattr(self, name)(value)
         return value
+
+
+@head_registry.register("conv")
+class ConvHead(Head):
+    """Spatial 2D convolutional predictor preserving feature-map resolution."""
+
+    def __init__(self, in_features: int, out_features: int, kernel_size: int = 1, bias: bool = True) -> None:
+        super().__init__()
+        if type(kernel_size) is not int or kernel_size < 1 or kernel_size % 2 == 0:
+            raise ConfigError(f"ConvHead kernel_size must be a positive odd integer, got {kernel_size!r}.")
+        self.out_features = out_features
+        self.conv = nn.Conv2d(in_features, out_features, kernel_size=kernel_size, padding=kernel_size // 2, bias=bias)
+
+    def validate_layout(self, feature: TensorInfo | None, prediction: TensorInfo) -> None:
+        if prediction.layout is not Layout.SPATIAL:
+            raise ConfigError(f"{type(self).__name__} produces spatial logits.")
+        if feature is not None and feature.layout is not Layout.SPATIAL:
+            raise ConfigError(f"{type(self).__name__} requires a spatial feature map, got {feature.layout}.")
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        if inputs.ndim != 4:
+            raise ModelError(f"{type(self).__name__} expects [B,C,H,W] features, got {tuple(inputs.shape)}.")
+        output: Tensor = self.conv(inputs)
+        return output

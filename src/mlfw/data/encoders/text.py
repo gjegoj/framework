@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from mlfw.core import InputEncoder, InputInfo, Modality
-from mlfw.data.encoders.base import input_registry, read_required_cell, validate_column
+from mlfw.data.encoders.base import input_registry, read_cell, validate_column
 
 
 @input_registry.register("text")
@@ -18,7 +18,8 @@ class TextEncoder(InputEncoder):
     """
 
     def __init__(self, column: str) -> None:
-        self.column = validate_column(column, context="TextEncoder")
+        self._context = "TextEncoder"
+        self.column = validate_column(column, context=self._context)
 
     def describe(self, name: str) -> InputInfo:
         """Describe this input stream as ``Modality.TEXT``."""
@@ -26,4 +27,4 @@ class TextEncoder(InputEncoder):
 
     def load(self, row: Mapping[str, Any]) -> str:
         """Read ``row[self.column]`` as a string, refusing missing values."""
-        return str(read_required_cell(row, self.column, context="TextEncoder"))
+        return str(read_cell(row, self.column, context=self._context))

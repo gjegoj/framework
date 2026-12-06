@@ -19,6 +19,7 @@ from mlfw.config import (
 )
 from mlfw.core import (
     CATALOG,
+    BatchTransformPipeline,
     Category,
     ComponentCatalog,
     ConfigError,
@@ -111,6 +112,10 @@ def _build_transforms(
         resolved: list[SampleTransform] = []
         for item in items:
             transform = instantiate(item, registry)
+            if isinstance(transform, BatchTransformPipeline):
+                raise ConfigError(
+                    f"[transforms.{stage}] Batch transform '{item.target}' cannot be placed in sample transforms.",
+                )
             if isinstance(transform, ImageTransformPipeline):
                 transform = transform.resolve_targets(image_inputs, masks_by_image, aux_masks_by_image)
             resolved.append(transform)
@@ -218,13 +223,10 @@ def _probe_feature_info(
 
     resolved: dict[str, TensorInfo] = {}
     for source, task_name in sources_to_probe.items():
-        value = probed[source]
-        if value.ndim not in (2, 4):
-            raise ConfigError(
-                f"Task '{task_name}' reads '{source}' with shape {tuple(value.shape)}; "
-                "declare in_features for a custom head."
-            )
-        resolved[source] = TensorInfo(Layout.GLOBAL if value.ndim == 2 else Layout.SPATIAL, value.shape[1])
+        try:
+            resolved[source] = model.infer_feature_info(source, probed[source])
+        except ConfigError as exc:
+            raise ConfigError(f"Task '{task_name}': {exc}") from exc
     return resolved
 
 

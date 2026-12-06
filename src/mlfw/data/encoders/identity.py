@@ -14,6 +14,7 @@ from mlfw.data.encoders.base import (
     TargetEncoder,
     is_missing,
     normalize_label,
+    read_cell,
     require_columns,
     target_registry,
     validate_column,
@@ -27,8 +28,8 @@ class IdentityEncoder(TargetEncoder):
     """Learns open-set identity indices from the training split and interns unseen eval identities.
 
     Training identities are sorted deterministically so prototype indices stay reproducible. Calling
-    ``validate(frame)`` on evaluation splits pre-registers unseen identities above the training
-    range before DataLoader workers spawn, without mutating ``TargetInfo``.
+    ``validate(frame)`` on evaluation splits pre-registers unseen identities above the training range before DataLoader
+    workers spawn, without mutating ``TargetInfo``.
 
     Args:
         name (str): Task name injected by the registry.
@@ -37,36 +38,35 @@ class IdentityEncoder(TargetEncoder):
 
     def __init__(self, name: str, column: str) -> None:
         self.name = name
-        self.column = validate_column(column, context=f"IdentityEncoder '{name}'")
-        self._classes: tuple[str, ...] = ()
+        self._context = f"IdentityEncoder '{name}'"
+        self.column = validate_column(column, context=self._context)
+        self.classes: tuple[str, ...] = ()
         self._train_to_idx: dict[str, int] = {}
         self._eval_to_idx: dict[str, int] = {}
 
     def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
         """Discover sorted unique identities strictly from ``train_frame``."""
-        context = f"IdentityEncoder '{self.name}'"
-        require_columns(train_frame, (self.column,), context=context)
+        require_columns(train_frame, (self.column,), context=self._context)
 
         identities = sorted(self._read_column_identities(train_frame))
         if not identities:
-            raise DataError(f"{context}: no identities found in training split.")
+            raise DataError(f"{self._context}: no identities found in training split.")
 
-        self._classes = tuple(identities)
-        self._train_to_idx = {identity: idx for idx, identity in enumerate(self._classes)}
+        self.classes = tuple(identities)
+        self._train_to_idx = {identity: idx for idx, identity in enumerate(self.classes)}
         self._eval_to_idx = {}
-        log.info("IdentityEncoder '%s': learned %d training identities", self.name, len(self._classes))
+        log.info("IdentityEncoder '%s': learned %d training identities", self.name, len(self.classes))
         return TargetInfo(
             name=self.name,
-            class_names=self._classes,
+            classes=self.classes,
             open_set=True,
         )
 
     def validate(self, frame: pd.DataFrame) -> None:
         """Deterministically intern unseen evaluation identities before workers spawn."""
-        context = f"IdentityEncoder '{self.name}'"
         if not self._train_to_idx:
-            raise ConfigError(f"{context} must be fitted before validate().")
-        require_columns(frame, (self.column,), context=context)
+            raise ConfigError(f"{self._context} must be fitted before validate().")
+        require_columns(frame, (self.column,), context=self._context)
 
         unseen = sorted(
             identity
@@ -81,21 +81,17 @@ class IdentityEncoder(TargetEncoder):
 
     def load(self, row: Mapping[str, Any]) -> str:
         """Read and normalize one identity cell from ``row``."""
-        context = f"IdentityEncoder '{self.name}'"
-        if self.column not in row:
-            raise ConfigError(f"{context}: column '{self.column}' not found in row.")
-        return self._require_identity(row[self.column])
+        return self._require_identity(read_cell(row, self.column, context=self._context, allow_missing=True))
 
     def encode(self, value: Any) -> torch.Tensor:
         """Encode one normalized identity into its scalar ``int64`` index tensor."""
-        context = f"IdentityEncoder '{self.name}'"
         if not self._train_to_idx:
-            raise ConfigError(f"{context} must be fitted before encoding.")
+            raise ConfigError(f"{self._context} must be fitted before encoding.")
         identity = self._require_identity(value)
         idx = self._train_to_idx.get(identity, self._eval_to_idx.get(identity))
         if idx is None:
             raise DataError(
-                f"{context}: unknown identity '{identity}'; call validate() on eval splits before encoding.",
+                f"{self._context}: unknown identity '{identity}'; call validate() on eval splits before encoding.",
             )
         return torch.tensor(idx, dtype=torch.long)
 
@@ -104,8 +100,8 @@ class IdentityEncoder(TargetEncoder):
 
     def _require_identity(self, raw: Any) -> str:
         if is_missing(raw):
-            raise DataError(f"IdentityEncoder '{self.name}': missing identity in column '{self.column}'.")
+            raise DataError(f"{self._context}: missing identity in column '{self.column}'.")
         identity = normalize_label(raw)
         if not identity:
-            raise DataError(f"IdentityEncoder '{self.name}': empty identity in column '{self.column}'.")
+            raise DataError(f"{self._context}: empty identity in column '{self.column}'.")
         return identity
