@@ -95,7 +95,11 @@ def build_class_lookup(classes: tuple[str, ...], *, context: str) -> dict[str, i
     Refuses vocabularies where a class name spells another class's integer index, because table cells may use either
     spelling.
     """
-    ambiguous = [f"{idx}: {name!r}" for idx, name in enumerate(classes) if name.isdecimal() and int(name) != idx]
+    ambiguous = [
+        f"{idx}: {name!r}"
+        for idx, name in enumerate(classes)
+        if name.isdecimal() and 0 <= int(name) < len(classes) and int(name) != idx
+    ]
     if ambiguous:
         raise ConfigError(
             f"{context}: class name cannot spell another class's index ({', '.join(ambiguous)}).",

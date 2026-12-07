@@ -146,7 +146,12 @@ class MaskEncoder(TargetEncoder):
 
     def encode(self, value: Any) -> torch.Tensor:
         """Convert post-transform mask into an ``int64`` class-index tensor and verify index bounds."""
-        tensor = to_contiguous_tensor(value, dtype=torch.long)
+        raw = to_contiguous_tensor(value)
+        if raw.is_floating_point():
+            raise DataError(
+                f"{self._context}: expected an integer mask after transforms, got floating-point dtype {raw.dtype}.",
+            )
+        tensor = raw.to(dtype=torch.long)
         if tensor.numel() > 0:
             num_classes = len(self.classes)
             out_of_range = (tensor < 0) | (tensor >= num_classes)

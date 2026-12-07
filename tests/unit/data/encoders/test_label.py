@@ -60,3 +60,8 @@ def test_label_encoder_refuses_invalid_vocabularies_and_files(tmp_path: Path) ->
         LabelEncoder(name="y", column="y", classes=["1", "0"])
     with pytest.raises(DataError, match="class file"):
         LabelEncoder(name="y", column="y", classes=tmp_path / "missing.txt")
+
+    # Numeric class names outside 0..N-1 do not collide with any class index.
+    years = LabelEncoder(name="year", column="year", classes=["2020", "2021"])
+    assert years.encode(years.load({"year": "2020"})).item() == 0
+    assert years.encode(years.load({"year": "2021"})).item() == 1

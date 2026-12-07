@@ -1,4 +1,4 @@
-"""Unit tests for MixUp, CutMix, and BatchOneOf batch transforms."""
+"""Unit tests for MixUp, CutMix, Mosaic, and BatchOneOf batch transforms."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from mlfw.core import (
     TargetInfo,
 )
 from mlfw.losses.focal import FocalLoss
-from mlfw.transforms import BatchOneOf, CutMix, MixUp, transform_registry
+from mlfw.transforms import BatchOneOf, CutMix, MixUp, Mosaic, transform_registry
 
 
 def _classification_info(
@@ -192,6 +192,11 @@ def test_batch_one_of_instantiates_from_registry_and_respects_weights_and_probab
         (lambda: BatchOneOf([]), ConfigError, "at least one"),
         (lambda: BatchOneOf([MixUp()], weights=[1.0, 2.0]), ConfigError, "length"),
         (lambda: BatchOneOf([MixUp()], weights=[0.0]), ConfigError, "positive"),
+        (lambda: Mosaic(split_range=(0.0, 0.5)), ConfigError, "split_range"),
+        (lambda: Mosaic(split_range=(0.7, 0.3)), ConfigError, "split_range"),
+        (lambda: Mosaic(split_range=(0.5, 1.0)), ConfigError, "split_range"),
+        (lambda: Mosaic(split_range=(True, 0.5)), ConfigError, "split_range"),
+        (lambda: Mosaic(split_range=(0.5,)), ConfigError, "split_range"),
     ],
 )
 def test_batch_transforms_reject_invalid_constructor_arguments(
@@ -254,3 +259,114 @@ def test_batch_transforms_refuse_incompatible_targets_unresolved_calls_and_shape
     )
     with pytest.raises(DataError, match="floating-point"):
         mixup(uint8_batch)
+
+    with pytest.raises(ConfigError, match="open-set"):
+        Mosaic().resolve_targets(open_set_info)
+    with pytest.raises(ConfigError, match="image input subset"):
+        Mosaic(inputs="left").resolve_targets(two_img_seg)
+
+    mosaic = Mosaic().resolve_targets(seg_info)
+    with pytest.raises(DataError, match="spatial shape"):
+        mosaic(bad_mask_batch)
+    tiny_batch = Batch(
+        inputs={"image": torch.zeros(2, 3, 1, 8)},
+        targets={"species": torch.tensor([0, 1]), "seg": torch.zeros(2, 1, 8, dtype=torch.long)},
+    )
+    with pytest.raises(DataError, match="spatial size >= \\(2, 2\\)"):
+        mosaic(tiny_batch)
+
+
+def test_mosaic_stitches_quadrants_masks_and_global_targets_by_area() -> None:
+    info = DatasetInfo(
+        inputs={"image": InputInfo("image", Modality.IMAGE)},
+        targets={
+            "species": TargetInfo("species", classes=("c0", "c1", "c2", "c3")),
+            "score": TargetInfo("score", num_outputs=1),
+            "seg": TargetInfo("seg", classes=("bg", "a", "b", "c"), ignore_index=255, geometry=Geometry.MASK),
+        },
+    )
+    # Fixed split_range=(0.4, 0.4) on 5x8 gives split_y=2, split_x=3 and four distinct quadrant areas: 6, 10, 9, 15.
+    mosaic = Mosaic(split_range=(0.4, 0.4)).resolve_targets(info)
+
+    img = torch.stack([torch.full((3, 5, 8), float(i)) for i in range(4)])
+    mask = torch.stack([torch.full((5, 8), v, dtype=torch.long) for v in (255, 1, 2, 3)])
+    batch = Batch(
+        inputs={"image": img.clone()},
+        targets={
+            "species": torch.tensor([0, 1, 2, 3]),
+            "score": torch.tensor([0.0, 10.0, 20.0, 30.0]),
+            "seg": mask.clone(),
+        },
+    )
+
+    out = mosaic(batch)
+    # Sample 0 takes quadrants from rolled samples: TL=0, TR=3 (roll 1), BL=2 (roll 2), BR=1 (roll 3).
+    out0 = out.inputs["image"][0, 0]
+    assert torch.equal(out0[:2, :3], torch.full((2, 3), 0.0))
+    assert torch.equal(out0[:2, 3:], torch.full((2, 5), 3.0))
+    assert torch.equal(out0[2:, :3], torch.full((3, 3), 2.0))
+    assert torch.equal(out0[2:, 3:], torch.full((3, 5), 1.0))
+
+    seg0 = out.targets["seg"][0]
+    assert torch.equal(seg0[:2, :3], torch.full((2, 3), 255))
+    assert torch.equal(seg0[:2, 3:], torch.full((2, 5), 3))
+    assert torch.equal(seg0[2:, :3], torch.full((3, 3), 2))
+    assert torch.equal(seg0[2:, 3:], torch.full((3, 5), 1))
+
+    # Quadrant area shares: TL(c0)=6/40, BR(c1)=15/40, BL(c2)=9/40, TR(c3)=10/40.
+    assert torch.allclose(out.targets["species"][0], torch.tensor([6.0, 15.0, 9.0, 10.0]) / 40.0)
+    expected_score0 = (0.0 * 6 + 30.0 * 10 + 20.0 * 9 + 10.0 * 15) / 40.0
+    assert pytest.approx(float(out.targets["score"][0]), abs=1e-5) == expected_score0
+    assert torch.equal(batch.inputs["image"], img)
+    assert torch.equal(batch.targets["seg"], mask)
+
+
+def test_cutmix_empty_box_preserves_valid_sample_beside_ignore_index() -> None:
+    info = _classification_info(ignore_index=-100)
+    cutmix = CutMix(alpha=1.0).resolve_targets(info)
+    # On 1x1 images CutMix always samples an empty box (shares=(1.0, 0.0)); sample 0 keeps its target.
+    batch = Batch(
+        inputs={"image": torch.stack([torch.zeros(3, 1, 1), torch.ones(3, 1, 1)])},
+        targets={"species": torch.tensor([0, -100])},
+    )
+    out = cutmix(batch)
+    assert out.targets["species"][0].tolist() == [1.0, 0.0, 0.0]
+    assert out.targets["species"][1].tolist() == [0.0, 0.0, 0.0]
+
+
+def test_mosaic_handles_ignore_index_short_batch_and_registry() -> None:
+    info = _classification_info(ignore_index=-100)
+    mosaic = instantiate(
+        ComponentConfig(target="Mosaic", split_range=[0.4, 0.6], p=1.0),
+        transform_registry,
+    ).resolve_targets(info)
+    assert isinstance(mosaic, Mosaic)
+
+    # Row 1 has ignore_index: roll 0/1/2/3 touches row 1 in output rows 1, 2, 3, 4; row 0 stays valid.
+    torch.manual_seed(0)
+    batch = Batch(
+        inputs={"image": torch.randn(5, 3, 8, 8)},
+        targets={"species": torch.tensor([0, -100, 1, 2, 0])},
+    )
+    soft = mosaic(batch).targets["species"]
+    assert pytest.approx(float(soft[0].sum()), abs=1e-6) == 1.0
+    for idx in (1, 2, 3, 4):
+        assert soft[idx].tolist() == [0.0, 0.0, 0.0]
+
+    # Batch size 2 wraps around cleanly; batch size 1 and p=0.0 skip.
+    pair = Batch(inputs={"image": torch.randn(2, 3, 6, 6)}, targets={"species": torch.tensor([0, 1])})
+    pair_out = mosaic(pair)
+    assert torch.allclose(pair_out.targets["species"].sum(dim=1), torch.ones(2))
+
+    single = Batch(inputs={"image": torch.zeros(1, 3, 6, 6)}, targets={"species": torch.tensor([0])})
+    assert mosaic(single) is single
+    assert Mosaic(p=0.0).resolve_targets(info)(pair) is pair
+
+    combo = BatchOneOf([CutMix(), Mosaic()]).resolve_targets(
+        _classification_info(extra_targets={"seg": TargetInfo("seg", classes=("bg", "fg"), geometry=Geometry.MASK)}),
+    )
+    seg_pair = Batch(
+        inputs={"image": torch.randn(2, 3, 8, 8)},
+        targets={"species": torch.tensor([0, 1]), "seg": torch.zeros(2, 8, 8, dtype=torch.long)},
+    )
+    assert combo(seg_pair).targets["seg"].shape == (2, 8, 8)

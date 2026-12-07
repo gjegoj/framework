@@ -47,8 +47,8 @@ def load_backbone_weights(
     wanted = set(module.state_dict())
 
     for prefix in ("model.", *strip_prefixes):
-        if any(key.startswith(prefix) for key in wanted):
-            continue
+        if wanted <= state.keys():
+            break
         if matched := {key.removeprefix(prefix): value for key, value in state.items() if key.startswith(prefix)}:
             state = matched
 

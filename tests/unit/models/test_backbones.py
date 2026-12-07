@@ -211,3 +211,36 @@ def test_checkpoint_path_rejects_invalid_mismatched_and_conflicting_configs(tmp_
     )
     with pytest.raises(ConfigError, match="incompatible tensor shapes"):
         timm_factory(model_name="resnet18", checkpoint_path=wrong_shape_path)
+
+
+def test_weights_loader_handles_composite_timm_head_and_nested_encoder_prefix(tmp_path: Path) -> None:
+    from torch import nn
+
+    from mlfw.models.weights import load_backbone_weights
+
+    # Native timm model whose num_classes=0 drops both head.bn and head.linear.
+    torch.manual_seed(31)
+    native: Any = timm.create_model("efficientvit_m0", pretrained=False, num_classes=10).eval()
+    native_path = tmp_path / "efficientvit_m0.pt"
+    torch.save(native.state_dict(), native_path)
+    loaded = CATALOG.registry("models").get("timm")(model_name="efficientvit_m0", checkpoint_path=native_path).eval()
+    image = torch.randn(1, 3, 224, 224)
+    with torch.no_grad():
+        expected = native.forward_head(native.forward_features(image), pre_logits=True)
+        torch.testing.assert_close(loaded.extract_features({"image": image})["pooled"], expected)
+
+    # Backbone that itself owns an `encoder` submodule round-trips through `encoder.` wrapper prefix.
+    class _NestedEncoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = nn.Linear(4, 2)
+
+    source = _NestedEncoder()
+    wrapped_path = tmp_path / "nested.pt"
+    torch.save({f"encoder.{k}": v for k, v in source.state_dict().items()}, wrapped_path)
+
+    target = _NestedEncoder()
+    with torch.no_grad():
+        target.encoder.weight.zero_()
+    load_backbone_weights(target, wrapped_path, strip_prefixes=("encoder.",))
+    torch.testing.assert_close(target.encoder.weight, source.encoder.weight)

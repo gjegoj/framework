@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, default_collate
 
 from mlfw.core import Batch, ConfigError, DataError, InputEncoder, Sample, SampleTransform, TargetEncoder
 from mlfw.data.encoders import to_contiguous_tensor
@@ -27,7 +27,7 @@ def _require_matching_keys(mappings: Sequence[Mapping[str, Any]], *, section: st
 def _collate_values(values: Sequence[Any], *, key: str, require_tensor: bool = False) -> Any:
     if all(isinstance(v, (torch.Tensor, np.ndarray)) for v in values):
         try:
-            return torch.stack([to_contiguous_tensor(v) for v in values], dim=0)
+            return default_collate([to_contiguous_tensor(v) for v in values])
         except RuntimeError as exc:
             raise DataError(f"Cannot stack '{key}' across batch: {exc}") from exc
     if not require_tensor and all(isinstance(v, Mapping) for v in values):

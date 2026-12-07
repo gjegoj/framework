@@ -104,6 +104,8 @@ def test_mask_encoder_preserves_16bit_indices_and_rejects_paletted_rgb_and_out_o
         enc.encode(enc.load({"mask": "ignore.png"}))
     with pytest.raises(DataError, match="out-of-range class index 3"):
         enc.encode(np.array([[0, 3]], dtype=np.int64))
+    with pytest.raises(DataError, match="floating-point"):
+        enc.encode(np.array([[0.0, 0.9, 1.7]], dtype=np.float32))
 
     with_ignore = MaskEncoder(
         name="seg", column="mask", classes=["bg", "cat", "dog"], ignore_index=255, root_dir=tmp_path

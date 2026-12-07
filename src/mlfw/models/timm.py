@@ -26,11 +26,22 @@ def _has_spatial_unpooled(encoder: Any) -> bool:
 
 def _classifier_prefixes(encoder: Any) -> tuple[str, ...]:
     classifier = getattr(encoder, "default_cfg", {}).get("classifier")
-    if isinstance(classifier, str) and classifier:
-        return (f"{classifier}.",)
-    if isinstance(classifier, Sequence):
-        return tuple(f"{name}." for name in classifier if isinstance(name, str) and name)
-    return ()
+    names = (
+        (classifier,)
+        if isinstance(classifier, str) and classifier
+        else tuple(name for name in classifier if isinstance(name, str) and name)
+        if isinstance(classifier, Sequence)
+        else ()
+    )
+    existing = set(encoder.state_dict())
+    prefixes: list[str] = []
+    for name in names:
+        parent = name.split(".", 1)[0]
+        if "." in name and not any(key.startswith(f"{parent}.") for key in existing):
+            prefixes.append(f"{parent}.")
+        else:
+            prefixes.append(f"{name}.")
+    return tuple(dict.fromkeys(prefixes))
 
 
 @model_registry.register("timm")
