@@ -719,3 +719,47 @@ def test_build_experiment_assembles_flat_composite_loss_with_task_loss_context(t
     loss = built.training_module.training_step(batch, 0)
     assert torch.isfinite(loss)
     loss.backward()
+
+
+def test_validate_head_loss_pairs_supports_custom_cosine_head_composite_path_and_wrapper_loss() -> None:
+    from mlfw.core import TargetInfo
+    from mlfw.losses import CompositeLoss, CosineArcFaceLoss
+    from mlfw.models import Head, LinearHead
+    from mlfw.pipeline.build import _validate_head_loss_pairs
+    from mlfw.tasks import ClassificationTask
+
+    class _CustomCosineHead(Head):
+        outputs_cosines = True
+
+        def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+            return inputs
+
+    class _WrapperLoss(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inner = CosineArcFaceLoss()
+
+        def forward(self, outputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            out: torch.Tensor = self.inner(torch.nn.functional.normalize(outputs, dim=1), targets)
+            return out
+
+    class _StubModel(nn.Module):
+        def __init__(self, head: Head) -> None:
+            super().__init__()
+            self.heads = nn.ModuleDict({"identity": head})
+
+    info = TargetInfo(name="identity", classes=("a", "b", "c"))
+
+    # 1. Custom head declaring outputs_cosines=True passes with CosineArcFaceLoss.
+    task_cosine = ClassificationTask(name="identity", target_info=info, loss=CosineArcFaceLoss())
+    _validate_head_loss_pairs(_StubModel(_CustomCosineHead()), {"identity": task_cosine})  # type: ignore[arg-type]
+
+    # 2. LinearHead + CosineArcFaceLoss inside CompositeLoss reports exact path tasks.identity.loss.margin.
+    composite = CompositeLoss(losses={"ce": nn.CrossEntropyLoss(), "margin": CosineArcFaceLoss()})
+    task_comp = ClassificationTask(name="identity", target_info=info, loss=composite)
+    with pytest.raises(ConfigError, match=r"tasks\.identity\.loss\.margin"):
+        _validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_comp})  # type: ignore[arg-type]
+
+    # 3. Custom wrapper loss that computes cosines internally passes with ordinary LinearHead.
+    task_wrap = ClassificationTask(name="identity", target_info=info, loss=_WrapperLoss())
+    _validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_wrap})  # type: ignore[arg-type]

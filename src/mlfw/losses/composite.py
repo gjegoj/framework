@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 
 from torch import Tensor, nn
 
@@ -68,3 +68,15 @@ class CompositeLoss(nn.Module):
     def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
         """Compute the weighted sum of all child losses."""
         return self.forward_with_components(outputs, targets)[0]
+
+
+def iter_loss_terms(loss: nn.Module, path: str = "loss") -> Iterator[tuple[str, nn.Module]]:
+    """Yield ``(path, module)`` for every leaf loss that receives the head output directly.
+
+    Unwraps ``CompositeLoss`` recursively without descending into opaque custom wrapper modules.
+    """
+    if isinstance(loss, CompositeLoss):
+        for name, child in loss.losses.items():
+            yield from iter_loss_terms(child, f"{path}.{name}")
+        return
+    yield path, loss

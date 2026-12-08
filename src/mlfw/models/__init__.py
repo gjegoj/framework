@@ -1,13 +1,14 @@
 """Models, feature contracts, and prediction heads."""
 
 from mlfw.models.base import FeatureKey, ImageModel, Model
-from mlfw.models.heads import ConvHead, Head, LinearHead, MLPHead, PooledHead
+from mlfw.models.heads import ConvHead, CosineHead, Head, LinearHead, MLPHead, PooledHead
 from mlfw.models.registry import head_registry, model_registry, projection_registry
 from mlfw.models.smp import SmpModel
 from mlfw.models.timm import TimmModel
 
 __all__ = [
     "ConvHead",
+    "CosineHead",
     "FeatureKey",
     "Head",
     "ImageModel",

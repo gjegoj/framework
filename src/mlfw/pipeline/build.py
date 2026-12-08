@@ -37,7 +37,7 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.data import prepare_table_data
-from mlfw.losses import CompositeLoss
+from mlfw.losses import CompositeLoss, iter_loss_terms
 from mlfw.models import FeatureKey, Head, Model
 from mlfw.pipeline.bootstrap import load_builtin_packages
 from mlfw.tasks import Task
@@ -382,6 +382,19 @@ def _build_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> lis
     return [instantiate(callback, catalog.registry(Category.CALLBACKS)) for callback in config.callbacks.values()]
 
 
+def _validate_head_loss_pairs(model: Model, tasks: Mapping[str, Task]) -> None:
+    for task_name, task in tasks.items():
+        head = model.heads[task_name]
+        if getattr(head, "outputs_cosines", False):
+            continue
+        for path, term in iter_loss_terms(task.loss, f"tasks.{task_name}.loss"):
+            if getattr(term, "requires_cosines", False):
+                raise ConfigError(
+                    f"{path}: {type(term).__name__} requires a head that outputs cosines "
+                    f"(e.g. 'head: {{_target_: cosine}}'), got {type(head).__name__}.",
+                )
+
+
 def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CATALOG) -> BuiltExperiment:
     """Build data, model, tasks, metrics, optimization factories, and callbacks."""
     _reject_unsupported(config)
@@ -391,6 +404,7 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CA
     data = _build_data(config, catalog)
     tasks, predictions, metrics = _build_tasks(config, catalog, data.dataset_info)
     model = _build_model(config, catalog, data, predictions)
+    _validate_head_loss_pairs(model, tasks)
     optimizer_factory, scheduler_factory = _build_optimization(config, catalog)
 
     training_module = TrainingModule(

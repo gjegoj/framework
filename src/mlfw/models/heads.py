@@ -2,7 +2,10 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
+from typing import ClassVar
 
+import torch
+import torch.nn.functional as F  # noqa: N812
 from timm.layers import AttentionPool2d, RotAttentionPool2d, SelectAdaptivePool2d, get_act_layer, get_norm_layer
 from torch import Tensor, nn
 
@@ -60,6 +63,8 @@ def _build_norm(norm: str, channels: int) -> nn.Module:
 
 class Head(nn.Module, ABC):
     """Framework extension point for a prediction from one feature tensor."""
+
+    outputs_cosines: ClassVar[bool] = False
 
     @abstractmethod
     def forward(self, inputs: Tensor) -> Tensor:
@@ -164,6 +169,47 @@ class MLPHead(PooledHead):
         for name in self._step_names:
             value = getattr(self, name)(value)
         return value
+
+
+@head_registry.register("cosine")
+class CosineHead(PooledHead):
+    """Normalized cosine-similarity classifier head holding class prototypes in the model.
+
+    Args:
+        in_features (int): Input feature channel count (injected by pipeline).
+        out_features (int): Number of output classes (injected by pipeline).
+        embedding_dim (int | None): Optional intermediate bias-free projection dimension.
+        pooling (str | None): Optional spatial pooling mode for ``[B, C, H, W]`` features.
+    """
+
+    outputs_cosines = True
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        embedding_dim: int | None = None,
+        pooling: str | None = None,
+    ) -> None:
+        super().__init__(in_features, pooling)
+        if embedding_dim is not None and (type(embedding_dim) is not int or embedding_dim < 1):
+            raise ConfigError(f"CosineHead embedding_dim must be a positive integer or None, got {embedding_dim!r}.")
+        self.out_features = out_features
+        self.embedding_dim = embedding_dim
+        dim = self.pooled_features if embedding_dim is None else embedding_dim
+        # No bias: a shift moves the origin that angles are measured from.
+        self.projection: nn.Module = (
+            nn.Identity() if embedding_dim is None else nn.Linear(self.pooled_features, dim, bias=False)
+        )
+        self.prototypes = nn.Parameter(torch.empty(out_features, dim))
+        nn.init.xavier_uniform_(self.prototypes)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        """Return cosine similarities ``(B, out_features)`` in ``[-1, 1]``."""
+        projected: Tensor = self.projection(self.pool(inputs))
+        # Normalize in float32 because F.normalize's default eps=1e-12 underflows to 0 in fp16.
+        cosines = F.normalize(projected.float(), dim=1) @ F.normalize(self.prototypes.float(), dim=-1).T
+        return cosines.to(dtype=projected.dtype)
 
 
 @head_registry.register("conv")

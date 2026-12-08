@@ -52,7 +52,6 @@ class FocalLoss(nn.Module):
         mode (Literal["multiclass", "binary", "multilabel"]): Loss formulation. Defaults to ``"multiclass"``.
     """
 
-    supports_soft_targets = True
     alpha: Tensor | None
 
     def __init__(

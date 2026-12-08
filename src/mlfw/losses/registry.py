@@ -20,7 +20,7 @@ loss_registry: Registry[nn.Module] = CATALOG.registry(
     Category.LOSSES,
     fallback_modules=("torch.nn", "segmentation_models_pytorch.losses"),
     fallback_filter=is_torch_loss,
-    injected_params=("ignore_index", "num_classes", "mode"),
+    injected_params=("ignore_index", "num_classes", "mode", "embedding_dim"),
 )
 loss_registry.register("mse")(nn.MSELoss)
 loss_registry.register("l1")(nn.L1Loss)

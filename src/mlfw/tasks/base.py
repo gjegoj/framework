@@ -9,13 +9,12 @@ from typing import Any
 from torch import Tensor, nn
 
 from mlfw.core import Batch, ConfigError, ModelOutput, Stage, TargetInfo, TensorInfo
-from mlfw.losses import CompositeLoss
+from mlfw.losses import CompositeLoss, iter_loss_terms
 
 
 def reject_raw_bce(loss: nn.Module, *, context: str) -> None:
     """Refuse raw ``torch.nn.BCEWithLogitsLoss`` (directly or inside ``CompositeLoss``) on binary tasks."""
-    children = list(loss.losses.values()) if isinstance(loss, CompositeLoss) else [loss]
-    if any(isinstance(child, nn.BCEWithLogitsLoss) for child in children):
+    if any(isinstance(term, nn.BCEWithLogitsLoss) for _, term in iter_loss_terms(loss)):
         raise ConfigError(
             f"{context} does not accept raw torch.nn.BCEWithLogitsLoss "
             "(no ignore_index or shape alignment); use '_target_: bce' (BinaryCrossEntropyLoss) instead.",

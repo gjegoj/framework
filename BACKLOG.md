@@ -36,3 +36,19 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Why:** Reduce top-level package sprawl once `models/`, `losses/`, `metrics/`, `tasks/`, `training/`, and `callbacks/` reach their real scope without introducing package dependency cycles.
 - **What's needed:**
   - Evaluate folding Lightning-only `callbacks/` under `training/callbacks/` and (if still small) grouping `losses/` + `metrics/` under `tasks/`, while keeping `transforms/` separate from `data/` and preserving the acyclic layering rules in `tests/test_layering.py`.
+
+## 2026-12-09
+
+### DDP Safety for Gallery Metrics & Partial-Label Evaluation
+- **Why:** Multi-GPU (`DDP`) evaluation has two subtle edge cases with gallery metrics and `ignore_index`:
+  1. Checking local `metric.update_count == 0` can diverge across ranks if one rank receives only ignored samples, hanging `TorchMetrics` collective synchronization.
+  2. Standard `DistributedSampler` pads indivisible eval splits with duplicate sample indices; `EmbeddingMetric` currently drops only the diagonal self-match, so duplicated samples become trivial perfect neighbors.
+- **What's needed:**
+  - Coordinate metric collection skip decisions globally across ranks (or allow empty local gallery states to enter `dist_reduce_fx="cat"` cleanly) during the `training/` DDP pass.
+  - Propagate sample indices into `EmbeddingMetric` under DDP and deduplicate padded indices after `all_gather` before computing retrieval/verification scores.
+
+### Explicit Omitted `val/loss` for Open-Set Tasks & Validation-Fixed Verification Threshold
+- **Why:** Open-set `MetricLearningTask` currently returns `0.0` loss on `val`/`test` because training prototypes do not cover held-out identities, which makes `val/loss` constant `0.0` for single-task open-set runs; additionally, `Verification` currently picks `best_balanced_accuracy` independently per split.
+- **What's needed:**
+  - Support optional `TaskResult.loss: Tensor | None` in `TrainingModule` during the `training/` refactor so omitted evaluation losses are not logged as `0.0`.
+  - Optionally support transferring the validation-selected verification threshold to `test` evaluation.

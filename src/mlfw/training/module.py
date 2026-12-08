@@ -101,8 +101,15 @@ class TrainingModule(lightning.LightningModule):
         self._shared_step(batch, Stage.TEST)
 
     def _log_epoch_metrics(self, stage: Stage) -> None:
+        sanity_checking = getattr(self, "_trainer", None) is not None and self.trainer.sanity_checking
         for task_name, collection in self.metrics[stage].items():
             if not collection:
+                continue
+            if sanity_checking:
+                collection.reset()
+                continue
+            # copy_state=False avoids cloning shared gallery state across compute-group members.
+            if all(metric.update_count == 0 for metric in collection.values(copy_state=False)):
                 continue
             for metric_name, value in collection.compute().items():
                 if isinstance(value, Tensor) and value.ndim > 0:
