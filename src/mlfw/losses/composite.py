@@ -1,0 +1,70 @@
+"""Weighted composite loss combining multiple named PyTorch loss modules."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+
+from torch import Tensor, nn
+
+from mlfw.core import ConfigError
+from mlfw.losses.registry import loss_registry
+
+
+def _validate_term_name(name: str) -> None:
+    if not name or "." in name or hasattr(nn.ModuleDict(), name):
+        raise ConfigError(f"CompositeLoss: invalid or reserved loss term name {name!r}. Rename it.")
+
+
+def _validate_weight(name: str, weight: float) -> float:
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0.0:
+        raise ConfigError(f"CompositeLoss: weight for '{name}' must be a finite positive number, got {weight!r}.")
+    return float(weight)
+
+
+@loss_registry.register("composite")
+class CompositeLoss(nn.Module):
+    """Sum of named child loss modules with positive scalar weights.
+
+    Args:
+        losses (Mapping[str, nn.Module]): Non-empty mapping of term names to loss modules.
+        weights (Mapping[str, float] | None): Optional per-term positive scalar weights (default ``1.0``).
+    """
+
+    def __init__(
+        self,
+        losses: Mapping[str, nn.Module],
+        weights: Mapping[str, float] | None = None,
+    ) -> None:
+        super().__init__()
+        if not losses:
+            raise ConfigError("CompositeLoss requires at least one child loss.")
+        for name, module in losses.items():
+            _validate_term_name(name)
+            if not isinstance(module, nn.Module):
+                raise ConfigError(
+                    f"CompositeLoss: child '{name}' must be a torch.nn.Module, got {type(module).__name__}.",
+                )
+        raw_weights = dict(weights or {})
+        unknown = sorted(set(raw_weights) - set(losses))
+        if unknown:
+            raise ConfigError(f"CompositeLoss: weights given for unknown loss term(s) {unknown}.")
+
+        self.losses = nn.ModuleDict(losses)
+        self.weights: dict[str, float] = {name: _validate_weight(name, raw_weights.get(name, 1.0)) for name in losses}
+
+    def forward_with_components(self, outputs: Tensor, targets: Tensor) -> tuple[Tensor, dict[str, Tensor]]:
+        """Compute weighted total loss and detached unweighted component tensors (``loss_<name>``)."""
+        total: Tensor | None = None
+        components: dict[str, Tensor] = {}
+        for name, module in self.losses.items():
+            term_loss: Tensor = module(outputs, targets)
+            components[f"loss_{name}"] = term_loss.detach()
+            weighted = term_loss * self.weights[name]
+            total = weighted if total is None else total + weighted
+        assert total is not None
+        return total, components
+
+    def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
+        """Compute the weighted sum of all child losses."""
+        return self.forward_with_components(outputs, targets)[0]

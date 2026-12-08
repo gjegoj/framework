@@ -13,6 +13,7 @@ from mlfw.config import (
     ExperimentConfig,
     LoaderConfig,
     SchedulerConfig,
+    TaskConfig,
     TrainingConfig,
     load_config,
     validate_experiment_components,
@@ -292,4 +293,31 @@ def test_data_config_rejects_invalid_max_samples(bad_cap: object) -> None:
                 "inputs": {"image": {"_target_": "image", "column": "img"}},
                 "max_samples": bad_cap,
             },
+        )
+
+
+def test_task_config_parses_single_and_flat_multi_loss_with_loss_weight() -> None:
+    single = TaskConfig.model_validate({"_target_": "classification", "loss": {"_target_": "focal", "gamma": 2.0}})
+    assert isinstance(single.loss, ComponentConfig)
+    assert single.loss.target == "focal"
+
+    multi = TaskConfig.model_validate(
+        {
+            "_target_": "segmentation",
+            "loss": {
+                "ce": {"_target_": "CrossEntropyLoss", "weight": [0.2, 1.0], "loss_weight": 0.4},
+                "dice": {"_target_": "dice"},
+            },
+        },
+    )
+    assert isinstance(multi.loss, dict)
+    assert multi.loss["ce"].loss_weight == 0.4
+    assert multi.loss["ce"].params() == {"weight": [0.2, 1.0]}
+    assert multi.loss["dice"].loss_weight == 1.0
+
+    with pytest.raises(ValidationError, match="empty"):
+        TaskConfig.model_validate({"_target_": "segmentation", "loss": {}})
+    with pytest.raises(ValidationError):
+        TaskConfig.model_validate(
+            {"_target_": "segmentation", "loss": {"ce": {"_target_": "CrossEntropyLoss", "loss_weight": 0.0}}},
         )

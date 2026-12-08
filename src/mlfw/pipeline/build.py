@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import torch
 from lightning.pytorch.callbacks import Callback
+from torch import nn
 from torch.optim import Optimizer
 from torch.optim.optimizer import ParamsT
 
@@ -17,6 +18,7 @@ from mlfw.config import (
     instantiate,
     validate_experiment_components,
 )
+from mlfw.config.schema import LossTermConfig
 from mlfw.core import (
     CATALOG,
     BatchTransformPipeline,
@@ -35,9 +37,10 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.data import prepare_table_data
+from mlfw.losses import CompositeLoss
 from mlfw.models import FeatureKey, Head, Model
 from mlfw.pipeline.bootstrap import load_builtin_packages
-from mlfw.tasks import Objective
+from mlfw.tasks import Task
 from mlfw.training import TrainingData, TrainingModule
 
 
@@ -159,12 +162,51 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> Training
     )
 
 
+def _instantiate_loss(
+    loss_config: ComponentConfig,
+    catalog: ComponentCatalog,
+    *,
+    task_name: str,
+    loss_context: Mapping[str, Any],
+) -> nn.Module:
+    context = dict(loss_context)
+    params = loss_config.params()
+    for key, expected in list(context.items()):
+        if key in params:
+            if params[key] != expected:
+                raise ConfigError(
+                    f"Task '{task_name}' loss {key}={params[key]!r} disagrees with task context ({expected!r}).",
+                )
+            context.pop(key)
+    built = instantiate(loss_config, catalog.registry(Category.LOSSES), context=context)
+    if not isinstance(built, nn.Module):
+        raise ConfigError(f"Task '{task_name}' loss must build a torch.nn.Module.")
+    return built
+
+
+def _build_task_loss(
+    declared: ComponentConfig | dict[str, LossTermConfig],
+    catalog: ComponentCatalog,
+    *,
+    task_name: str,
+    loss_context: Mapping[str, Any],
+) -> nn.Module:
+    if isinstance(declared, ComponentConfig):
+        return _instantiate_loss(declared, catalog, task_name=task_name, loss_context=loss_context)
+    children = {
+        term_name: _instantiate_loss(term_config, catalog, task_name=task_name, loss_context=loss_context)
+        for term_name, term_config in declared.items()
+    }
+    weights = {term_name: term_config.loss_weight for term_name, term_config in declared.items()}
+    return CompositeLoss(losses=children, weights=weights)
+
+
 def _build_tasks(
     config: ExperimentConfig,
     catalog: ComponentCatalog,
     dataset_info: DatasetInfo,
-) -> tuple[dict[str, Objective], dict[str, TensorInfo], dict[str, dict[str, Any]]]:
-    objectives: dict[str, Objective] = {}
+) -> tuple[dict[str, Task], dict[str, TensorInfo], dict[str, dict[str, Any]]]:
+    tasks: dict[str, Task] = {}
     predictions: dict[str, TensorInfo] = {}
     metrics: dict[str, dict[str, Any]] = {}
 
@@ -172,39 +214,36 @@ def _build_tasks(
         if task_name not in dataset_info.targets:
             raise ConfigError(f"Task '{task_name}' requires a target_encoder for this pipeline.")
         target_info = dataset_info.targets[task_name]
-        loss_context: dict[str, Any] = {}
-        if target_info.ignore_index is not None and task_config.loss is not None:
-            if "ignore_index" not in task_config.loss.params():
-                loss_context["ignore_index"] = target_info.ignore_index
-            elif task_config.loss.params()["ignore_index"] != target_info.ignore_index:
-                raise ConfigError(f"Task '{task_name}' loss ignore_index disagrees with its target encoder.")
-        loss = (
-            instantiate(task_config.loss, catalog.registry(Category.LOSSES), context=loss_context)
-            if task_config.loss is not None
-            else None
-        )
-        objective = instantiate(
+        task = instantiate(
             task_config,
             catalog.registry(Category.TASKS),
             context={
                 "name": task_name,
                 "weight": task_config.weight,
-                "loss": loss,
                 "target_info": target_info,
             },
         )
-        if not isinstance(objective, Objective):
-            raise ConfigError(f"Task '{task_name}' must build an mlfw.tasks.Objective.")
-        objectives[task_name] = objective
-        predictions[task_name] = objective.prediction_info(target_info)
-        metric_context = objective.metric_context(target_info)
+        if not isinstance(task, Task):
+            raise ConfigError(f"Task '{task_name}' must build an mlfw.tasks.Task.")
+        if task_config.loss is not None:
+            task.set_loss(
+                _build_task_loss(
+                    task_config.loss,
+                    catalog,
+                    task_name=task_name,
+                    loss_context=task.loss_context(target_info),
+                ),
+            )
+        tasks[task_name] = task
+        predictions[task_name] = task.prediction_info(target_info)
+        metric_context = task.metric_context(target_info)
         if task_config.metrics:
             metrics[task_name] = {
                 metric_name: instantiate(metric_config, catalog.registry(Category.METRICS), context=metric_context)
                 for metric_name, metric_config in task_config.metrics.items()
             }
 
-    return objectives, predictions, metrics
+    return tasks, predictions, metrics
 
 
 def _probe_feature_info(
@@ -344,19 +383,19 @@ def _build_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> lis
 
 
 def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CATALOG) -> BuiltExperiment:
-    """Build data, model, objectives, metrics, optimization factories, and callbacks."""
+    """Build data, model, tasks, metrics, optimization factories, and callbacks."""
     _reject_unsupported(config)
     load_builtin_packages(catalog)
     validate_experiment_components(config, catalog)
 
     data = _build_data(config, catalog)
-    objectives, predictions, metrics = _build_tasks(config, catalog, data.dataset_info)
+    tasks, predictions, metrics = _build_tasks(config, catalog, data.dataset_info)
     model = _build_model(config, catalog, data, predictions)
     optimizer_factory, scheduler_factory = _build_optimization(config, catalog)
 
     training_module = TrainingModule(
         model=model,
-        objectives=objectives,
+        tasks=tasks,
         metrics=metrics,
         optimizer_factory=optimizer_factory,
         scheduler_factory=scheduler_factory,

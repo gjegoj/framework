@@ -7,7 +7,16 @@ from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from mlfw.config.instantiate import ComponentConfig, validate_component
 from mlfw.config.loader import load_raw_config
@@ -156,8 +165,19 @@ class HeadConfig(ComponentConfig):
     )
 
 
+class LossTermConfig(ComponentConfig):
+    """Named loss term inside a multi-loss task declaration."""
+
+    loss_weight: float = Field(
+        default=1.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Positive scalar weight applied to this loss term in CompositeLoss.",
+    )
+
+
 class TaskConfig(ComponentConfig):
-    """Per-task objective, target encoder, model head, and evaluation components."""
+    """Per-task definition, target encoder, model head, loss(es), and evaluation metrics."""
 
     target_encoder: ComponentConfig | None = Field(
         default=None,
@@ -166,11 +186,30 @@ class TaskConfig(ComponentConfig):
     weight: float = Field(default=1.0, ge=0.0, description="Scalar loss weight in multi-task summation.")
     lr: float | None = Field(default=None, gt=0.0, description="Optional per-task learning rate override.")
     head: HeadConfig | None = Field(default=None, description="Optional task head override.")
-    loss: ComponentConfig | None = Field(default=None, description="Optional loss function override.")
+    loss: ComponentConfig | dict[str, LossTermConfig] | None = Field(
+        default=None,
+        description="Optional single loss component or named mapping of loss terms with loss_weight.",
+    )
     metrics: dict[str, ComponentConfig] = Field(
         default_factory=dict,
         description="Named metric components evaluated for this task.",
     )
+
+    @field_validator("loss", mode="before")
+    @classmethod
+    def _parse_loss(cls, value: Any) -> Any:
+        if value is None or isinstance(value, ComponentConfig):
+            return value
+        if isinstance(value, Mapping):
+            if "_target_" in value or "target" in value:
+                return ComponentConfig.model_validate(value)
+            if not value:
+                raise ValueError("Task 'loss' mapping cannot be empty.")
+            return {
+                name: term if isinstance(term, LossTermConfig) else LossTermConfig.model_validate(term)
+                for name, term in value.items()
+            }
+        return value
 
 
 class SchedulerConfig(ComponentConfig):
@@ -291,8 +330,13 @@ def _iter_component_slots(config: ExperimentConfig) -> list[tuple[str, Category,
             slots.append((f"tasks.{task_name}.target_encoder", Category.TARGETS, task_config.target_encoder))
         if task_config.head is not None:
             slots.append((f"tasks.{task_name}.head", Category.HEADS, task_config.head))
-        if task_config.loss is not None:
+        if isinstance(task_config.loss, ComponentConfig):
             slots.append((f"tasks.{task_name}.loss", Category.LOSSES, task_config.loss))
+        elif isinstance(task_config.loss, dict):
+            slots.extend(
+                (f"tasks.{task_name}.loss.{term_name}", Category.LOSSES, term_config)
+                for term_name, term_config in task_config.loss.items()
+            )
         slots.extend(
             (f"tasks.{task_name}.metrics.{metric_name}", Category.METRICS, metric_config)
             for metric_name, metric_config in task_config.metrics.items()

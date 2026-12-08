@@ -54,7 +54,7 @@ THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
     "rich": {"cli", "pipeline"},
     "albumentations": {"transforms"},
     "timm": {"models"},
-    "segmentation_models_pytorch": {"models"},
+    "segmentation_models_pytorch": {"models", "losses"},
     "torchmetrics": {"metrics", "training"},
     "pandas": {"data"},
     "sklearn": {"data"},

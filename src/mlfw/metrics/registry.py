@@ -15,7 +15,12 @@ def _is_torchmetric(obj: Any) -> bool:
 
 metric_registry: Registry[Metric] = CATALOG.registry(
     Category.METRICS,
-    fallback_modules=("torchmetrics", "torchmetrics.classification"),
+    fallback_modules=(
+        "torchmetrics",
+        "torchmetrics.classification",
+        "torchmetrics.regression",
+        "torchmetrics.segmentation",
+    ),
     fallback_filter=_is_torchmetric,
-    injected_params=("num_classes", "num_labels"),
+    injected_params=("num_classes", "num_labels", "num_outputs", "ignore_index"),
 )

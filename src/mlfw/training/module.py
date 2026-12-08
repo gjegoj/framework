@@ -1,4 +1,4 @@
-"""Lightning orchestration for composite models, objectives, and per-stage MetricCollections."""
+"""Lightning orchestration for composite models, tasks, and per-stage MetricCollections."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from torch.optim.optimizer import ParamsT
 from torchmetrics import Metric, MetricCollection
 
 from mlfw.core import Batch, ConfigError, ModelOutput, Stage
-from mlfw.tasks import Objective
+from mlfw.tasks import Task
 
 
 def _as_module_dict(modules: Mapping[str, nn.Module], *, label: str) -> nn.ModuleDict:
@@ -36,22 +36,22 @@ class TrainingModule(lightning.LightningModule):
         self,
         *,
         model: nn.Module,
-        objectives: Mapping[str, Objective],
+        tasks: Mapping[str, Task],
         optimizer_factory: Callable[[ParamsT], Optimizer],
         scheduler_factory: Callable[[Optimizer], Any] | None = None,
         metrics: Mapping[str, MetricCollection | Mapping[str, Metric]] | None = None,
     ) -> None:
         super().__init__()
-        if not objectives:
-            raise ConfigError("TrainingModule requires at least one objective.")
+        if not tasks:
+            raise ConfigError("TrainingModule requires at least one task.")
         self.model = model
-        self.objectives = _as_module_dict(objectives, label="task")
+        self.tasks = _as_module_dict(tasks, label="task")
 
         declared = dict(metrics or {})
-        unknown_tasks = sorted(set(declared) - set(objectives))
+        unknown_tasks = sorted(set(declared) - set(tasks))
         if unknown_tasks:
             raise ConfigError(
-                f"Metrics declared for unknown task(s) {unknown_tasks}; objectives: {sorted(objectives)}.",
+                f"Metrics declared for unknown task(s) {unknown_tasks}; tasks: {sorted(tasks)}.",
             )
         base_collections = {task: _to_metric_collection(task_metrics) for task, task_metrics in declared.items()}
         self.metrics: dict[Stage, dict[str, MetricCollection]] = {
@@ -71,10 +71,10 @@ class TrainingModule(lightning.LightningModule):
             log_kwargs["batch_size"] = len(batch)
 
         total: Tensor | None = None
-        for name, module in self.objectives.items():
-            objective = cast(Objective, module)
-            result = objective.compute(model_output, batch, stage)
-            weighted = result.loss * objective.weight
+        for name, module in self.tasks.items():
+            task = cast(Task, module)
+            result = task.compute(model_output, batch, stage)
+            weighted = result.loss * task.weight
             total = weighted if total is None else total + weighted
 
             self.log(f"{stage}/{name}/loss", result.loss, **log_kwargs)
@@ -82,12 +82,12 @@ class TrainingModule(lightning.LightningModule):
                 self.log(f"{stage}/{name}/{metric_name}", metric_value, **log_kwargs)
             collection = self.metrics[stage].get(name)
             if collection:
-                pair = objective.metric_inputs(model_output, batch)
+                pair = task.metric_inputs(model_output, batch, stage)
                 if pair is not None:
                     collection.update(*pair)
 
         if total is None:
-            raise ConfigError("TrainingModule requires at least one objective.")
+            raise ConfigError("TrainingModule requires at least one task.")
         self.log(f"{stage}/loss", total, prog_bar=stage is not Stage.TRAIN, **log_kwargs)
         return total
 
@@ -105,7 +105,11 @@ class TrainingModule(lightning.LightningModule):
             if not collection:
                 continue
             for metric_name, value in collection.compute().items():
-                self.log(f"{stage}/{task_name}/{metric_name}", value, prog_bar=False)
+                if isinstance(value, Tensor) and value.ndim > 0:
+                    for index, item in enumerate(value.flatten()):
+                        self.log(f"{stage}/{task_name}/{metric_name}_{index}", item, prog_bar=False)
+                else:
+                    self.log(f"{stage}/{task_name}/{metric_name}", value, prog_bar=False)
             collection.reset()
 
     def on_train_epoch_end(self) -> None:

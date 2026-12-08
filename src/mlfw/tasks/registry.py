@@ -1,4 +1,4 @@
-"""Task objective component registry."""
+"""Task component registry."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING
 from mlfw.core import CATALOG, Category, Registry
 
 if TYPE_CHECKING:
-    from mlfw.tasks.base import Objective
+    from mlfw.tasks.base import Task
 
-task_registry: Registry[Objective] = CATALOG.registry(
+task_registry: Registry[Task] = CATALOG.registry(
     Category.TASKS,
-    injected_params=("name", "weight", "loss", "target_info"),
+    injected_params=("name", "weight", "target_info"),
 )

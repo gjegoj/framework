@@ -148,7 +148,7 @@ def test_timm_checkpoint_path_loads_native_and_lightning_weights(tmp_path: Path)
     lightning_state = {
         **{f"model.{k}": v for k, v in loaded.state_dict().items()},
         "model.heads.label.fc.weight": torch.zeros(3, 512),
-        "objectives.label.loss.weight": torch.ones(3),
+        "tasks.label.loss.weight": torch.ones(3),
     }
     torch.save({"state_dict": lightning_state}, lightning_path)
     from_ckpt = CATALOG.registry("models").get("timm")(model_name="resnet18", checkpoint_path=lightning_path).eval()

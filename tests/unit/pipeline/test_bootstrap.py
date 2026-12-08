@@ -51,16 +51,24 @@ def test_load_builtin_packages_populates_fresh_isolated_catalog() -> None:
 
 
 def test_load_builtin_packages_is_idempotent_on_isolated_catalog() -> None:
+    expected_tasks = [
+        "binary_classification",
+        "binary_segmentation",
+        "classification",
+        "multilabel",
+        "regression",
+        "segmentation",
+    ]
     catalog = ComponentCatalog()
     load_builtin_packages(catalog)
     load_builtin_packages(catalog)
-    assert catalog.registry(Category.TASKS).names() == ["classification", "segmentation"]
+    assert catalog.registry(Category.TASKS).names() == expected_tasks
 
     catalog.clear()
     assert catalog.categories() == []
 
     load_builtin_packages(catalog)
-    assert catalog.registry(Category.TASKS).names() == ["classification", "segmentation"]
+    assert catalog.registry(Category.TASKS).names() == expected_tasks
 
 
 @pytest.mark.parametrize(

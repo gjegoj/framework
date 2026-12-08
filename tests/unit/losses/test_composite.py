@@ -1,0 +1,50 @@
+"""Unit tests for CompositeLoss weighted sum and component reporting."""
+
+import pytest
+import torch
+from segmentation_models_pytorch.losses import DiceLoss
+from torch import nn
+
+from mlfw.core import ConfigError
+from mlfw.losses import CompositeLoss
+
+
+def test_composite_loss_computes_weighted_sum_and_unweighted_components() -> None:
+    ce = nn.CrossEntropyLoss(ignore_index=255)
+    dice = DiceLoss(mode="multiclass", ignore_index=255)
+    composite = CompositeLoss(losses={"ce": ce, "dice": dice}, weights={"ce": 0.4, "dice": 0.6})
+
+    logits = torch.randn(2, 3, 4, 4, requires_grad=True)
+    mask = torch.randint(0, 3, (2, 4, 4))
+
+    expected_ce = ce(logits, mask)
+    expected_dice = dice(logits, mask)
+    expected_total = 0.4 * expected_ce + 0.6 * expected_dice
+
+    total, components = composite.forward_with_components(logits, mask)
+    assert torch.isclose(total, expected_total)
+    assert torch.isclose(composite(logits, mask), expected_total)
+    assert set(components) == {"loss_ce", "loss_dice"}
+    assert isinstance(components["loss_ce"], torch.Tensor)
+    assert not components["loss_ce"].requires_grad
+    assert torch.isclose(components["loss_ce"], expected_ce.detach())
+    assert torch.isclose(components["loss_dice"], expected_dice.detach())
+
+    total.backward()
+    assert logits.grad is not None
+
+
+@pytest.mark.parametrize(
+    ("factory", "match"),
+    [
+        (lambda: CompositeLoss({}), "at least one"),
+        (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"dice": 1.0}), "unknown"),
+        (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"ce": 0.0}), "positive"),
+        (lambda: CompositeLoss({"a.b": nn.CrossEntropyLoss()}), "invalid or reserved"),
+        (lambda: CompositeLoss({"training": nn.CrossEntropyLoss()}), "invalid or reserved"),
+    ],
+)
+def test_composite_loss_rejects_invalid_arguments(factory: object, match: str) -> None:
+    assert callable(factory)
+    with pytest.raises(ConfigError, match=match):
+        factory()

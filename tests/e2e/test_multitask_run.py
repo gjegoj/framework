@@ -134,3 +134,93 @@ def test_smp_multitask_forward_backward_and_per_task_metrics(multitask_config: E
             + 0.75 * result.metrics[f"{stage}/parts/loss"]
         )
         assert result.metrics[f"{stage}/loss"] == pytest.approx(expected)
+
+
+def test_multitask_e2e_covers_binary_multilabel_regression_and_composite_loss(
+    classification_config: Callable[[], Path],
+    tmp_path: Path,
+) -> None:
+    config_path = classification_config()
+    raw = yaml.safe_load(config_path.read_text())
+    manifest_path = raw["data"]["source"]["path"]
+    manifest = pd.read_csv(manifest_path)
+
+    mask = np.indices((16, 16)).sum(axis=0).astype(np.uint8) % 2
+    mask[0] = 255
+    Image.fromarray(mask).save(tmp_path / "fg_mask.png")
+    manifest["fg_mask"] = "fg_mask.png"
+    manifest["tags"] = ["sun,rain" if idx % 2 == 0 else "fog" for idx in range(len(manifest))]
+    manifest["age"] = [float(idx % 5) + 0.5 for idx in range(len(manifest))]
+    manifest.to_csv(manifest_path, index=False)
+
+    for transform in raw["transforms"].values():
+        transform["steps"].insert(0, {"_target_": "Resize", "height": 32, "width": 32})
+    raw["model"] = {
+        "_target_": "smp",
+        "arch": "unet",
+        "encoder_name": "resnet18",
+        "encoder_weights": None,
+        "features": {"mid": "encoder.layer2"},
+    }
+    raw["tasks"] = {
+        "defect": {
+            "_target_": "binary_classification",
+            "weight": 0.5,
+            "target_encoder": {"_target_": "label", "column": "label", "classes": ["dark", "bright"]},
+            "head": {"_target_": "linear", "source": "mid", "pooling": "avg"},
+            "loss": {"_target_": "focal", "gamma": 2.0, "alpha": 0.25},
+            "metrics": {"accuracy": {"_target_": "BinaryAccuracy"}},
+        },
+        "tags": {
+            "_target_": "multilabel",
+            "weight": 0.5,
+            "target_encoder": {"_target_": "multilabel", "column": "tags", "classes": ["sun", "rain", "fog"]},
+            "head": {"_target_": "linear", "source": "mid", "pooling": "avg"},
+            "metrics": {"accuracy": {"_target_": "MultilabelAccuracy"}},
+        },
+        "age": {
+            "_target_": "regression",
+            "weight": 0.25,
+            "target_encoder": {"_target_": "continuous", "column": "age"},
+            "head": {"_target_": "linear", "source": "mid", "pooling": "avg"},
+            "metrics": {"mae": {"_target_": "MeanAbsoluteError"}},
+        },
+        "fg": {
+            "_target_": "binary_segmentation",
+            "weight": 1.0,
+            "target_encoder": {
+                "_target_": "mask",
+                "column": "fg_mask",
+                "root_dir": str(tmp_path),
+                "classes": ["bg", "fg"],
+                "ignore_index": 255,
+            },
+            "loss": {
+                "bce": {"_target_": "bce", "loss_weight": 0.5},
+                "dice": {"_target_": "dice", "loss_weight": 0.5},
+            },
+            "metrics": {"iou": {"_target_": "BinaryJaccardIndex"}},
+        },
+    }
+    raw["callbacks"] = {}
+    raw["training"].update(enable_checkpointing=False, limit_train_batches=1, limit_val_batches=1, limit_test_batches=1)
+    config_path.write_text(yaml.safe_dump(raw))
+    config = load_config(config_path)
+
+    result = run_experiment(config)
+    for stage in ("train", "val", "test"):
+        assert 0.0 <= result.metrics[f"{stage}/defect/accuracy"] <= 1.0
+        assert 0.0 <= result.metrics[f"{stage}/tags/accuracy"] <= 1.0
+        assert result.metrics[f"{stage}/age/mae"] >= 0.0
+        assert 0.0 <= result.metrics[f"{stage}/fg/iou"] <= 1.0
+        assert f"{stage}/fg/loss_bce" in result.metrics
+        assert f"{stage}/fg/loss_dice" in result.metrics
+        expected_fg = 0.5 * result.metrics[f"{stage}/fg/loss_bce"] + 0.5 * result.metrics[f"{stage}/fg/loss_dice"]
+        assert result.metrics[f"{stage}/fg/loss"] == pytest.approx(expected_fg, rel=1e-4)
+        expected_total = (
+            0.5 * result.metrics[f"{stage}/defect/loss"]
+            + 0.5 * result.metrics[f"{stage}/tags/loss"]
+            + 0.25 * result.metrics[f"{stage}/age/loss"]
+            + 1.0 * result.metrics[f"{stage}/fg/loss"]
+        )
+        assert result.metrics[f"{stage}/loss"] == pytest.approx(expected_total, rel=1e-4)

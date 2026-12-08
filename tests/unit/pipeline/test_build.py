@@ -644,3 +644,78 @@ def test_build_refuses_4d_hook_probing_on_nhwc_swin_backbone(tmp_path: Path) -> 
     )
     with pytest.raises(ConfigError, match="NHWC"):
         build_experiment(config)
+
+
+def test_build_experiment_assembles_flat_composite_loss_with_task_loss_context(tmp_path: Path) -> None:
+    import cv2
+    import numpy as np
+    from segmentation_models_pytorch.losses import DiceLoss
+
+    from mlfw.losses import CompositeLoss
+
+    rows = []
+    for idx in range(4):
+        img_name = f"img_{idx}.png"
+        mask_name = f"mask_{idx}.png"
+        cv2.imwrite(str(tmp_path / img_name), np.full((32, 32, 3), idx * 40, dtype=np.uint8))
+        mask = np.zeros((32, 32), dtype=np.uint8)
+        mask[:, 16:] = 1
+        mask[0, 0] = 255
+        cv2.imwrite(str(tmp_path / mask_name), mask)
+        rows.append(f"{img_name},{mask_name}")
+    csv_path = tmp_path / "seg.csv"
+    csv_path.write_text("img,mask\n" + "\n".join(rows) + "\n", encoding="utf-8")
+
+    config = ExperimentConfig.model_validate(
+        {
+            "run": {"name": "seg-composite", "seed": 0, "output_dir": tmp_path / "out"},
+            "data": {
+                "source": {"_target_": "table", "path": csv_path},
+                "split": {"_target_": "random", "val_size": 0.5, "seed": 0},
+                "inputs": {"image": {"_target_": "image", "column": "img", "root_dir": tmp_path}},
+                "loader": {"batch_size": 2, "num_workers": 0},
+            },
+            "transforms": {
+                "train": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
+                "val": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
+            },
+            "model": {"_target_": "smp", "arch": "Unet", "encoder_name": "resnet18", "encoder_weights": None},
+            "tasks": {
+                "mask": {
+                    "_target_": "segmentation",
+                    "target_encoder": {
+                        "_target_": "mask",
+                        "column": "mask",
+                        "root_dir": tmp_path,
+                        "classes": ["bg", "fg"],
+                        "ignore_index": 255,
+                    },
+                    "loss": {
+                        "ce": {"_target_": "CrossEntropyLoss", "loss_weight": 0.4},
+                        "dice": {"_target_": "dice", "loss_weight": 0.6},
+                    },
+                },
+            },
+            "training": {"optimizer": {"_target_": "SGD", "lr": 0.01}, "max_epochs": 1},
+        },
+    )
+    built = build_experiment(config)
+    seg_task = built.training_module.tasks["mask"]
+    assert isinstance(seg_task.loss, CompositeLoss)
+    assert seg_task.loss.weights == {"ce": 0.4, "dice": 0.6}
+    assert isinstance(seg_task.loss.losses["ce"], nn.CrossEntropyLoss)
+    assert seg_task.loss.losses["ce"].ignore_index == 255
+    assert isinstance(seg_task.loss.losses["dice"], DiceLoss)
+    assert seg_task.loss.losses["dice"].mode == "multiclass"
+    assert seg_task.loss.losses["dice"].ignore_index == 255
+
+    batch = next(iter(built.data.train_dataloader()))
+    loss = built.training_module.training_step(batch, 0)
+    assert torch.isfinite(loss)
+    loss.backward()

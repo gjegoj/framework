@@ -10,11 +10,11 @@ from torch import nn
 from torchmetrics import Metric
 
 from mlfw.core import Batch, ConfigError, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
-from mlfw.tasks import Objective, ObjectiveResult
+from mlfw.tasks import Task, TaskResult
 from mlfw.training import TrainingModule
 
 
-class _ConstantObjective(Objective):
+class _ConstantTask(Task):
     def __init__(
         self,
         name: str,
@@ -37,13 +37,16 @@ class _ConstantObjective(Objective):
         model_output: ModelOutput,
         batch: Batch,
         stage: Stage,
-    ) -> ObjectiveResult:
+    ) -> TaskResult:
         self.seen_outputs.append(model_output)
         prediction = model_output.outputs[self.name]
-        return ObjectiveResult(
+        return TaskResult(
             loss=self.loss(prediction.sum() * 0.0 + self.value),
             metrics=dict(self.extra_metrics),
         )
+
+    def predict(self, logits: torch.Tensor) -> torch.Tensor:
+        return logits
 
 
 class _MappingMetric(Metric):
@@ -93,7 +96,7 @@ class _TinyModel(nn.Module):
 def _module(metrics: Mapping[str, Mapping[str, Metric]] | None = None) -> TrainingModule:
     return TrainingModule(
         model=_TinyModel(),
-        objectives={"first": _ConstantObjective("first", 1.0, 2.0), "second": _ConstantObjective("second", 0.0, 100.0)},
+        tasks={"first": _ConstantTask("first", 1.0, 2.0), "second": _ConstantTask("second", 0.0, 100.0)},
         metrics=metrics,
         optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
     )
@@ -117,8 +120,8 @@ def test_training_step_computes_differentiable_weighted_loss_and_owns_children()
     assert torch.allclose(loss, torch.tensor(2.0))
     assert loss.isfinite()
     assert cast(_TinyModel, module.model).linear.weight.grad is not None
-    assert "objectives.first" in dict(module.named_modules())
-    assert "objectives.first.loss" in dict(module.named_modules())
+    assert "tasks.first" in dict(module.named_modules())
+    assert "tasks.first.loss" in dict(module.named_modules())
 
 
 def test_stage_steps_update_only_their_own_metrics_and_epoch_end_logs_and_resets() -> None:
@@ -156,7 +159,7 @@ def test_configure_optimizers_uses_native_optimizer_and_scheduler() -> None:
 
     module = TrainingModule(
         model=_TinyModel(),
-        objectives={"first": _ConstantObjective("first", 1.0, 2.0)},
+        tasks={"first": _ConstantTask("first", 1.0, 2.0)},
         optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         scheduler_factory=scheduler_factory,
     )
@@ -170,17 +173,17 @@ def test_configure_optimizers_uses_native_optimizer_and_scheduler() -> None:
 
     plain_module = TrainingModule(
         model=_TinyModel(),
-        objectives={"first": _ConstantObjective("first", 1.0, 2.0)},
+        tasks={"first": _ConstantTask("first", 1.0, 2.0)},
         optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
     )
     assert isinstance(plain_module.configure_optimizers(), torch.optim.SGD)
 
 
-def test_training_module_forwards_backbone_features_logs_objective_metrics_and_batch_size() -> None:
-    objective = _ConstantObjective("first", 1.0, 2.0, extra_metrics={"margin": 0.5})
+def test_training_module_forwards_backbone_features_logs_task_metrics_and_batch_size() -> None:
+    task = _ConstantTask("first", 1.0, 2.0, extra_metrics={"margin": 0.5})
     module = TrainingModule(
         model=_TinyModel(),
-        objectives={"first": objective},
+        tasks={"first": task},
         metrics={"first": {"breakdown": _MappingMetric()}},
         optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
     )
@@ -189,9 +192,9 @@ def test_training_module_forwards_backbone_features_logs_objective_metrics_and_b
         module.validation_step(_batch(), 0)
         module.on_validation_epoch_end()
 
-    assert len(objective.seen_outputs) == 1
-    assert objective.seen_outputs[0].features["embedding"].shape == (2, 2)
-    assert objective.seen_outputs[0].head_features["first"]["hidden"] is objective.seen_outputs[0].outputs["first"]
+    assert len(task.seen_outputs) == 1
+    assert task.seen_outputs[0].features["embedding"].shape == (2, 2)
+    assert task.seen_outputs[0].head_features["first"]["hidden"] is task.seen_outputs[0].outputs["first"]
 
     logged = {call.args[0]: call for call in log.call_args_list}
     assert "val/first/margin" in logged
@@ -201,11 +204,31 @@ def test_training_module_forwards_backbone_features_logs_objective_metrics_and_b
     assert logged["val/first/b"].args[1].item() == 2.0
 
 
-def test_training_module_rejects_empty_objectives_unknown_metric_tasks_and_reserved_names() -> None:
-    with pytest.raises(ConfigError, match="at least one objective"):
+def test_training_module_logs_vector_metrics_per_output_index() -> None:
+    class _VectorMetric(Metric):
+        full_state_update = False
+
+        def update(self, predictions: torch.Tensor, targets: torch.Tensor) -> None:
+            return None
+
+        def compute(self) -> torch.Tensor:
+            return torch.tensor([1.5, 2.5])
+
+    module = _module({"first": {"mse": _VectorMetric()}})
+    with patch.object(module, "log") as log:
+        module.validation_step(_batch(), 0)
+        module.on_validation_epoch_end()
+
+    logged = {call.args[0]: call.args[1] for call in log.call_args_list}
+    assert logged["val/first/mse_0"].item() == 1.5
+    assert logged["val/first/mse_1"].item() == 2.5
+
+
+def test_training_module_rejects_empty_tasks_unknown_metric_tasks_and_reserved_names() -> None:
+    with pytest.raises(ConfigError, match="at least one task"):
         TrainingModule(
             model=_TinyModel(),
-            objectives={},
+            tasks={},
             metrics={},
             optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         )
@@ -213,7 +236,7 @@ def test_training_module_rejects_empty_objectives_unknown_metric_tasks_and_reser
     with pytest.raises(ConfigError, match="unknown task"):
         TrainingModule(
             model=_TinyModel(),
-            objectives={"first": _ConstantObjective("first", 1.0, 1.0)},
+            tasks={"first": _ConstantTask("first", 1.0, 1.0)},
             metrics={"ghost": {"accuracy": _RecordingMetric()}},
             optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         )
@@ -221,7 +244,7 @@ def test_training_module_rejects_empty_objectives_unknown_metric_tasks_and_reser
     with pytest.raises(ConfigError, match="type"):
         TrainingModule(
             model=_TinyModel(),
-            objectives={"type": _ConstantObjective("type", 1.0, 1.0)},
+            tasks={"type": _ConstantTask("type", 1.0, 1.0)},
             metrics={},
             optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         )
@@ -229,7 +252,7 @@ def test_training_module_rejects_empty_objectives_unknown_metric_tasks_and_reser
     with pytest.raises(ConfigError, match="eval"):
         TrainingModule(
             model=_TinyModel(),
-            objectives={"first": _ConstantObjective("first", 1.0, 1.0)},
+            tasks={"first": _ConstantTask("first", 1.0, 1.0)},
             metrics={"first": {"eval": _RecordingMetric()}},
             optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         )
