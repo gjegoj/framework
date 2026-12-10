@@ -7,7 +7,7 @@ from collections.abc import Iterator, Mapping
 
 from torch import Tensor, nn
 
-from mlfw.core import ConfigError
+from mlfw.core import ConfigError, ModelError
 from mlfw.losses.registry import loss_registry
 
 
@@ -59,6 +59,11 @@ class CompositeLoss(nn.Module):
         components: dict[str, Tensor] = {}
         for name, module in self.losses.items():
             term_loss: Tensor = module(outputs, targets)
+            if term_loss.ndim != 0:
+                raise ModelError(
+                    f"CompositeLoss: term '{name}' must return a scalar (0D) tensor, "
+                    f"got shape {tuple(term_loss.shape)}.",
+                )
             components[f"loss_{name}"] = term_loss.detach()
             weighted = term_loss * self.weights[name]
             total = weighted if total is None else total + weighted

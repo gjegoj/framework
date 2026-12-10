@@ -321,3 +321,25 @@ def test_task_config_parses_single_and_flat_multi_loss_with_loss_weight() -> Non
         TaskConfig.model_validate(
             {"_target_": "segmentation", "loss": {"ce": {"_target_": "CrossEntropyLoss", "loss_weight": 0.0}}},
         )
+
+
+def test_task_config_parses_metric_view_and_excludes_it_from_params() -> None:
+    task = TaskConfig.model_validate(
+        {
+            "_target_": "binned_regression",
+            "num_bins": 21,
+            "metrics": {
+                "mae": {"_target_": "MeanAbsoluteError"},
+                "acc": {"_target_": "MulticlassAccuracy", "average": "micro", "view": "bins"},
+            },
+        },
+    )
+    assert task.metrics["mae"].view is None
+    assert task.metrics["mae"].params() == {}
+    assert task.metrics["acc"].view == "bins"
+    assert task.metrics["acc"].params() == {"average": "micro"}
+
+    with pytest.raises(ValidationError, match="view"):
+        TaskConfig.model_validate(
+            {"_target_": "binned_regression", "metrics": {"acc": {"_target_": "MulticlassAccuracy", "view": "   "}}},
+        )

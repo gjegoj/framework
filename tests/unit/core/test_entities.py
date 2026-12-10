@@ -32,6 +32,7 @@ from mlfw.core import (
     TargetEncoder,
     TargetInfo,
     TensorInfo,
+    normalize_value_range,
 )
 
 
@@ -79,6 +80,33 @@ def test_target_info_derives_num_classes_and_validates_invariants() -> None:
 
     with pytest.raises(ConfigError, match="open_set=True"):
         TargetInfo(name="identity", open_set=True)
+
+
+def test_target_info_validates_value_range_invariants() -> None:
+    assert normalize_value_range([0, 10], context="test") == (0.0, 10.0)
+    info = TargetInfo(name="age", num_outputs=1, value_range=(0.0, 100.0))
+    assert info.value_range == (0.0, 100.0)
+
+    with pytest.raises(ConfigError, match="value_range"):
+        TargetInfo(name="age", classes=("a", "b"), value_range=(0.0, 1.0))
+
+
+@pytest.mark.parametrize(
+    "bad_range",
+    [
+        (0.0,),
+        (0.0, 1.0, 2.0),
+        (10.0, 10.0),
+        (10.0, 5.0),
+        (False, True),
+        (0.0, float("inf")),
+        (float("nan"), 1.0),
+        "01",
+    ],
+)
+def test_target_info_rejects_invalid_value_range(bad_range: Any) -> None:
+    with pytest.raises(ConfigError, match="value_range"):
+        TargetInfo(name="age", num_outputs=1, value_range=bad_range)
 
 
 def test_dataset_task_and_run_entities_defaults() -> None:

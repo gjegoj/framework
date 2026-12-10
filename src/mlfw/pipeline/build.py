@@ -18,7 +18,7 @@ from mlfw.config import (
     instantiate,
     validate_experiment_components,
 )
-from mlfw.config.schema import LossTermConfig
+from mlfw.config.schema import LossTermConfig, MetricConfig
 from mlfw.core import (
     CATALOG,
     BatchTransformPipeline,
@@ -34,6 +34,7 @@ from mlfw.core import (
     SampleTransform,
     Stage,
     TargetEncoder,
+    TargetInfo,
     TensorInfo,
 )
 from mlfw.data import prepare_table_data
@@ -56,6 +57,12 @@ class BuiltExperiment:
 def _reject_unsupported(config: ExperimentConfig) -> None:
     if any(task.lr is not None for task in config.tasks.values()):
         raise ConfigError("per-task learning rates are not supported; configure one training.optimizer.")
+    precision = config.training.params().get("precision")
+    if not isinstance(precision, bool) and precision in {"16-true", "bf16-true", "64-true", "64", 64}:
+        raise ConfigError(
+            f"training.precision={precision!r} is not supported; "
+            "use mixed precision ('16-mixed' or 'bf16-mixed') or '32-true'.",
+        )
     if config.tracking:
         raise ConfigError("Experiment tracking is not supported in this pipeline yet.")
     if config.export:
@@ -201,14 +208,32 @@ def _build_task_loss(
     return CompositeLoss(losses=children, weights=weights)
 
 
+def _build_task_metrics(
+    declared: Mapping[str, MetricConfig],
+    *,
+    task: Task,
+    target_info: TargetInfo,
+    catalog: ComponentCatalog,
+) -> dict[str | None, dict[str, Any]]:
+    metric_registry = catalog.registry(Category.METRICS)
+    contexts: dict[str | None, dict[str, Any]] = {}
+    built: dict[str | None, dict[str, Any]] = {}
+    for metric_name, metric_config in declared.items():
+        view = metric_config.view
+        if view not in contexts:
+            contexts[view] = task.metric_context(target_info, view=view)
+        built.setdefault(view, {})[metric_name] = instantiate(metric_config, metric_registry, context=contexts[view])
+    return built
+
+
 def _build_tasks(
     config: ExperimentConfig,
     catalog: ComponentCatalog,
     dataset_info: DatasetInfo,
-) -> tuple[dict[str, Task], dict[str, TensorInfo], dict[str, dict[str, Any]]]:
+) -> tuple[dict[str, Task], dict[str, TensorInfo], dict[str, dict[str | None, dict[str, Any]]]]:
     tasks: dict[str, Task] = {}
     predictions: dict[str, TensorInfo] = {}
-    metrics: dict[str, dict[str, Any]] = {}
+    metrics: dict[str, dict[str | None, dict[str, Any]]] = {}
 
     for task_name, task_config in config.tasks.items():
         if task_name not in dataset_info.targets:
@@ -236,12 +261,13 @@ def _build_tasks(
             )
         tasks[task_name] = task
         predictions[task_name] = task.prediction_info(target_info)
-        metric_context = task.metric_context(target_info)
         if task_config.metrics:
-            metrics[task_name] = {
-                metric_name: instantiate(metric_config, catalog.registry(Category.METRICS), context=metric_context)
-                for metric_name, metric_config in task_config.metrics.items()
-            }
+            metrics[task_name] = _build_task_metrics(
+                task_config.metrics,
+                task=task,
+                target_info=target_info,
+                catalog=catalog,
+            )
 
     return tasks, predictions, metrics
 

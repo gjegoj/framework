@@ -11,7 +11,7 @@ from torchmetrics import Metric
 
 from mlfw.core import Batch, ConfigError, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.tasks import Task, TaskResult
-from mlfw.training import TrainingModule
+from mlfw.training import TaskMetricGroups, TrainingModule
 
 
 class _ConstantTask(Task):
@@ -93,7 +93,7 @@ class _TinyModel(nn.Module):
         )
 
 
-def _module(metrics: Mapping[str, Mapping[str, Metric]] | None = None) -> TrainingModule:
+def _module(metrics: Mapping[str, TaskMetricGroups] | None = None) -> TrainingModule:
     return TrainingModule(
         model=_TinyModel(),
         tasks={"first": _ConstantTask("first", 1.0, 2.0), "second": _ConstantTask("second", 0.0, 100.0)},
@@ -107,7 +107,7 @@ def _batch() -> Batch:
 
 
 def _updates(module: TrainingModule, stage: Stage) -> float:
-    metric = cast(_RecordingMetric, module.metrics[stage]["first"]["accuracy"])
+    metric = cast(_RecordingMetric, module.metrics[stage]["first"][None]["accuracy"])
     return metric.updates.item()
 
 
@@ -125,7 +125,7 @@ def test_training_step_computes_differentiable_weighted_loss_and_owns_children()
 
 
 def test_stage_steps_update_only_their_own_metrics_and_epoch_end_logs_and_resets() -> None:
-    module = _module({"first": {"accuracy": _RecordingMetric()}})
+    module = _module({"first": {None: {"accuracy": _RecordingMetric()}}})
 
     module.training_step(_batch(), 0)
     module.validation_step(_batch(), 0)
@@ -184,7 +184,7 @@ def test_training_module_forwards_backbone_features_logs_task_metrics_and_batch_
     module = TrainingModule(
         model=_TinyModel(),
         tasks={"first": task},
-        metrics={"first": {"breakdown": _MappingMetric()}},
+        metrics={"first": {None: {"breakdown": _MappingMetric()}}},
         optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
     )
 
@@ -214,7 +214,7 @@ def test_training_module_logs_vector_metrics_per_output_index() -> None:
         def compute(self) -> torch.Tensor:
             return torch.tensor([1.5, 2.5])
 
-    module = _module({"first": {"mse": _VectorMetric()}})
+    module = _module({"first": {None: {"mse": _VectorMetric()}}})
     with patch.object(module, "log") as log:
         module.validation_step(_batch(), 0)
         module.on_validation_epoch_end()
@@ -237,7 +237,7 @@ def test_training_module_rejects_empty_tasks_unknown_metric_tasks_and_reserved_n
         TrainingModule(
             model=_TinyModel(),
             tasks={"first": _ConstantTask("first", 1.0, 1.0)},
-            metrics={"ghost": {"accuracy": _RecordingMetric()}},
+            metrics={"ghost": {None: {"accuracy": _RecordingMetric()}}},
             optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         )
 
@@ -253,6 +253,111 @@ def test_training_module_rejects_empty_tasks_unknown_metric_tasks_and_reserved_n
         TrainingModule(
             model=_TinyModel(),
             tasks={"first": _ConstantTask("first", 1.0, 1.0)},
-            metrics={"first": {"eval": _RecordingMetric()}},
+            metrics={"first": {None: {"eval": _RecordingMetric()}}},
             optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         )
+
+    with pytest.raises(ConfigError, match="reserved"):
+        TrainingModule(
+            model=_TinyModel(),
+            tasks={"first": _ConstantTask("first", 1.0, 1.0)},
+            metrics={"first": {None: {"loss": _RecordingMetric()}}},
+            optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+        )
+
+    with pytest.raises(ConfigError, match=r"torchmetrics\.Metric"):
+        TrainingModule(
+            model=_TinyModel(),
+            tasks={"first": _ConstantTask("first", 1.0, 1.0)},
+            metrics={"first": {None: {"bad": nn.Linear(1, 1)}}},  # type: ignore[dict-item]
+            optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+        )
+
+
+def test_training_module_routes_metric_views_once_per_group_and_validates_invariants() -> None:
+    class _MultiViewTask(_ConstantTask):
+        metric_views = ("bins",)
+
+        def __init__(self) -> None:
+            super().__init__("first", 1.0, 1.0)
+            self.calls: list[str | None] = []
+
+        def metric_inputs(
+            self,
+            model_output: ModelOutput,
+            batch: Batch,
+            stage: Stage,
+            *,
+            view: str | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor] | None:
+            self.calls.append(view)
+            return model_output.outputs[self.name], batch.targets[self.name]
+
+    task = _MultiViewTask()
+    module = TrainingModule(
+        model=_TinyModel(),
+        tasks={"first": task},
+        metrics={
+            "first": {
+                None: {"mae": _RecordingMetric()},
+                "bins": {"acc": _RecordingMetric(), "top2": _RecordingMetric()},
+            },
+        },
+        optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+
+    with patch.object(module, "log") as log:
+        module.validation_step(_batch(), 0)
+        module.on_validation_epoch_end()
+
+    # One metric_inputs call per view group even though "bins" has two metrics.
+    assert task.calls == [None, "bins"]
+    logged = {call.args[0]: call.args[1] for call in log.call_args_list}
+    assert logged["val/first/mae"].item() == 1.0
+    assert logged["val/first/acc"].item() == 1.0
+    assert logged["val/first/top2"].item() == 1.0
+
+    with pytest.raises(ConfigError, match="metric view"):
+        TrainingModule(
+            model=_TinyModel(),
+            tasks={"first": _MultiViewTask()},
+            metrics={"first": {"unknown": {"acc": _RecordingMetric()}}},
+            optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+        )
+
+    with pytest.raises(ConfigError, match="Duplicate metric name"):
+        TrainingModule(
+            model=_TinyModel(),
+            tasks={"first": _MultiViewTask()},
+            metrics={
+                "first": {
+                    None: {"score": _RecordingMetric()},
+                    "bins": {"score": _RecordingMetric()},
+                },
+            },
+            optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+        )
+
+    class _NamedVectorMetric(Metric):
+        full_state_update = False
+
+        def update(self, predictions: torch.Tensor, targets: torch.Tensor) -> None:
+            return None
+
+        def compute(self) -> torch.Tensor:
+            return torch.tensor([1.0, 2.0])
+
+    colliding = TrainingModule(
+        model=_TinyModel(),
+        tasks={"first": _MultiViewTask()},
+        metrics={
+            "first": {
+                None: {"mae": _NamedVectorMetric()},
+                "bins": {"mae_0": _RecordingMetric()},
+            },
+        },
+        optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+    colliding.validation_step(_batch(), 0)
+    with pytest.raises(ConfigError, match="Duplicate logged metric key 'val/first/mae_0'"):
+        colliding.on_validation_epoch_end()

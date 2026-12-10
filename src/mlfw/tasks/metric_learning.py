@@ -80,8 +80,16 @@ class MetricLearningTask(Task):
             return TaskResult(loss=(embeddings * 0.0).sum())
         return self._evaluate_loss(embeddings, batch.targets[self.name])
 
-    def metric_inputs(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> tuple[Tensor, Tensor] | None:
+    def metric_inputs(
+        self,
+        model_output: ModelOutput,
+        batch: Batch,
+        stage: Stage,
+        *,
+        view: str | None = None,
+    ) -> tuple[Tensor, Tensor] | None:
         """Skip training gallery updates; return L2-normalized embeddings and valid labels on evaluation."""
+        self.validate_metric_view(view)
         if stage is Stage.TRAIN or self.name not in model_output.outputs or self.name not in batch.targets:
             return None
         embeddings = model_output.outputs[self.name]

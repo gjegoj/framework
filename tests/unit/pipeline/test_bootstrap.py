@@ -54,6 +54,7 @@ def test_load_builtin_packages_is_idempotent_on_isolated_catalog() -> None:
     expected_tasks = [
         "binary_classification",
         "binary_segmentation",
+        "binned_regression",
         "classification",
         "metric_learning",
         "multilabel",

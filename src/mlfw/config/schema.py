@@ -176,6 +176,25 @@ class LossTermConfig(ComponentConfig):
     )
 
 
+class MetricConfig(ComponentConfig):
+    """Metric component declaration with optional task metric view selection."""
+
+    view: str | None = Field(
+        default=None,
+        description="Optional named metric view declared by the task (e.g. 'bins').",
+    )
+
+    @field_validator("view")
+    @classmethod
+    def _validate_view(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Metric 'view' cannot be empty or whitespace.")
+        return cleaned
+
+
 class TaskConfig(ComponentConfig):
     """Per-task definition, target encoder, model head, loss(es), and evaluation metrics."""
 
@@ -190,7 +209,7 @@ class TaskConfig(ComponentConfig):
         default=None,
         description="Optional single loss component or named mapping of loss terms with loss_weight.",
     )
-    metrics: dict[str, ComponentConfig] = Field(
+    metrics: dict[str, MetricConfig] = Field(
         default_factory=dict,
         description="Named metric components evaluated for this task.",
     )

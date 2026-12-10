@@ -99,7 +99,7 @@ def test_build_prepares_data_and_assembles_heads_metrics_and_optimization(tmp_pa
     assert isinstance(head, LinearHead)
     assert isinstance(head.fc, nn.Linear)
     assert (head.fc.in_features, head.fc.out_features) == (1, 2)
-    metric_ids = {id(built.training_module.metrics[stage]["label"]["accuracy"]) for stage in Stage}
+    metric_ids = {id(built.training_module.metrics[stage]["label"][None]["accuracy"]) for stage in Stage}
     assert len(metric_ids) == 3
 
     optimizer_config = built.training_module.configure_optimizers()
@@ -126,6 +126,14 @@ def test_build_rejects_unsupported_features_before_fitting(tmp_path: Path, unsup
         match = "export"
 
     with pytest.raises(ConfigError, match=match):
+        build_experiment(config)
+
+
+@pytest.mark.parametrize("precision", ["16-true", "bf16-true", "64-true", "64", 64])
+def test_build_rejects_unsupported_true_precision_modes(tmp_path: Path, precision: str | int) -> None:
+    config = make_config(tmp_path)
+    config.training = config.training.model_validate({**config.training.model_dump(), "precision": precision})
+    with pytest.raises(ConfigError, match=r"training\.precision"):
         build_experiment(config)
 
 
@@ -763,3 +771,62 @@ def test_validate_head_loss_pairs_supports_custom_cosine_head_composite_path_and
     # 3. Custom wrapper loss that computes cosines internally passes with ordinary LinearHead.
     task_wrap = ClassificationTask(name="identity", target_info=info, loss=_WrapperLoss())
     _validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_wrap})  # type: ignore[arg-type]
+
+
+def test_build_validates_binned_regression_bin_centers_and_metric_views(tmp_path: Path) -> None:
+    csv_path = tmp_path / "binned.csv"
+    pd.DataFrame({"feature": [0.1, 0.2, 0.3, 0.4] * 2, "age": [10.0, 30.0, 60.0, 90.0] * 2}).to_csv(
+        csv_path,
+        index=False,
+    )
+    base_raw: dict[str, Any] = {
+        "run": {"output_dir": tmp_path / "run"},
+        "data": {
+            "source": {"_target_": "table", "path": csv_path},
+            "split": {"_target_": "random", "val_size": 0.25, "seed": 0},
+            "inputs": {"features": {"_target_": f"{__name__}._VectorEncoder", "column": "feature"}},
+            "loader": {"batch_size": 4, "num_workers": 0},
+        },
+        "model": {"_target_": f"{__name__}._TinyModel"},
+        "tasks": {
+            "age": {
+                "_target_": "binned_regression",
+                "num_bins": 3,
+                "target_encoder": {"_target_": "continuous", "column": "age", "value_range": [0.0, 100.0]},
+                "loss": {"_target_": "two_hot", "bin_centers": [0.0, 50.0, 100.0]},
+                "metrics": {
+                    "mae": {"_target_": "MeanAbsoluteError"},
+                    "acc": {"_target_": "MulticlassAccuracy", "average": "micro", "view": "bins"},
+                },
+            },
+        },
+        "training": {"optimizer": {"_target_": "SGD", "lr": 0.05}, "max_epochs": 1},
+    }
+
+    built = build_experiment(ExperimentConfig.model_validate(base_raw))
+    assert built.training_module.tasks["age"].state_dict() == {}
+
+    bad_centers_raw = {
+        **base_raw,
+        "tasks": {
+            "age": {
+                **base_raw["tasks"]["age"],
+                "loss": {"_target_": "two_hot", "bin_centers": [0.0, 1.0, 2.0]},
+            },
+        },
+    }
+    with pytest.raises(ConfigError, match="disagrees with task context"):
+        build_experiment(ExperimentConfig.model_validate(bad_centers_raw))
+
+    bad_view_raw = {
+        **base_raw,
+        "tasks": {
+            "age": {
+                **base_raw["tasks"]["age"],
+                "loss": {"_target_": "two_hot"},
+                "metrics": {"acc": {"_target_": "MulticlassAccuracy", "view": "nonexistent"}},
+            },
+        },
+    }
+    with pytest.raises(ConfigError, match="metric view"):
+        build_experiment(ExperimentConfig.model_validate(bad_view_raw))

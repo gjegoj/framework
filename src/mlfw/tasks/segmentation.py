@@ -53,8 +53,9 @@ class SegmentationTask(Task):
         """Inject ``mode='multiclass'`` alongside standard target facts for SMP/custom losses."""
         return {**super().loss_context(target), "mode": "multiclass"}
 
-    def metric_context(self, target: TargetInfo) -> dict[str, Any]:
+    def metric_context(self, target: TargetInfo, *, view: str | None = None) -> dict[str, Any]:
         """Provide ``num_classes`` and optional ``ignore_index`` to TorchMetrics."""
+        self.validate_metric_view(view)
         context: dict[str, Any] = {"num_classes": target.num_classes}
         if target.ignore_index is not None:
             context["ignore_index"] = target.ignore_index
@@ -119,12 +120,21 @@ class BinarySegmentationTask(Task):
         """Inject ``mode='binary'`` alongside standard target facts for SMP/custom losses."""
         return {**super().loss_context(target), "mode": "binary"}
 
-    def metric_context(self, target: TargetInfo) -> dict[str, Any]:
+    def metric_context(self, target: TargetInfo, *, view: str | None = None) -> dict[str, Any]:
         """Provide optional ``ignore_index`` without ``num_classes`` for binary TorchMetrics."""
+        self.validate_metric_view(view)
         return {} if target.ignore_index is None else {"ignore_index": target.ignore_index}
 
-    def metric_inputs(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> tuple[Tensor, Tensor] | None:
+    def metric_inputs(
+        self,
+        model_output: ModelOutput,
+        batch: Batch,
+        stage: Stage,
+        *,
+        view: str | None = None,
+    ) -> tuple[Tensor, Tensor] | None:
         """Squeeze channel dimension ``(B, 1, H, W) -> (B, H, W)`` to match binary segmentation metrics."""
+        self.validate_metric_view(view)
         if self.name not in model_output.outputs or self.name not in batch.targets:
             return None
         logits = model_output.outputs[self.name]

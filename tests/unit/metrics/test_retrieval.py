@@ -145,7 +145,12 @@ def test_training_module_skips_unupdated_stage_metrics_and_logs_verification_dic
             return TaskResult(loss=(model_output.outputs[self.name] * 0.0).sum())
 
         def metric_inputs(
-            self, model_output: ModelOutput, batch: Batch, stage: Stage
+            self,
+            model_output: ModelOutput,
+            batch: Batch,
+            stage: Stage,
+            *,
+            view: str | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor] | None:
             if stage is Stage.TRAIN:
                 return None
@@ -165,7 +170,7 @@ def test_training_module_skips_unupdated_stage_metrics_and_logs_verification_dic
     module = TrainingModule(
         model=_IdentityModel(),
         tasks={"identity": _ValOnlyTask()},
-        metrics={"identity": {"recall_at_1": RecallAtK(k=1), "verification": Verification()}},
+        metrics={"identity": {None: {"recall_at_1": RecallAtK(k=1), "verification": Verification()}}},
         optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
     )
     batch = Batch(inputs={"x": torch.randn(6, 4)}, targets={"identity": torch.tensor([0, 0, 1, 1, 2, 2])})

@@ -9,6 +9,7 @@ from mlfw.core.entities import (
     Sample,
     TargetInfo,
     TensorInfo,
+    normalize_value_range,
 )
 from mlfw.core.errors import ConfigError, DataError, FrameworkError, ModelError, RegistryError
 from mlfw.core.ports import (
@@ -59,4 +60,5 @@ __all__ = [
     "TargetInfo",
     "TensorInfo",
     "TypeCoercer",
+    "normalize_value_range",
 ]

@@ -55,15 +55,24 @@ class ClassificationTask(Task):
         """Inject ``mode='multiclass'`` alongside standard target facts."""
         return {**super().loss_context(target), "mode": "multiclass"}
 
-    def metric_context(self, target: TargetInfo) -> dict[str, Any]:
+    def metric_context(self, target: TargetInfo, *, view: str | None = None) -> dict[str, Any]:
         """Provide ``num_classes`` and optional ``ignore_index`` to TorchMetrics."""
+        self.validate_metric_view(view)
         context: dict[str, Any] = {"num_classes": target.num_classes}
         if target.ignore_index is not None:
             context["ignore_index"] = target.ignore_index
         return context
 
-    def metric_inputs(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> tuple[Tensor, Tensor] | None:
+    def metric_inputs(
+        self,
+        model_output: ModelOutput,
+        batch: Batch,
+        stage: Stage,
+        *,
+        view: str | None = None,
+    ) -> tuple[Tensor, Tensor] | None:
         """Convert soft MixUp/CutMix/Mosaic targets to hard class indices and skip zeroed ignore rows."""
+        self.validate_metric_view(view)
         if self.name not in model_output.outputs or self.name not in batch.targets:
             return None
         logits = model_output.outputs[self.name]
@@ -127,12 +136,21 @@ class BinaryClassificationTask(Task):
         """Inject ``mode='binary'`` alongside standard target facts."""
         return {**super().loss_context(target), "mode": "binary"}
 
-    def metric_context(self, target: TargetInfo) -> dict[str, Any]:
+    def metric_context(self, target: TargetInfo, *, view: str | None = None) -> dict[str, Any]:
         """Provide optional ``ignore_index`` without ``num_classes`` for binary TorchMetrics."""
+        self.validate_metric_view(view)
         return {} if target.ignore_index is None else {"ignore_index": target.ignore_index}
 
-    def metric_inputs(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> tuple[Tensor, Tensor] | None:
+    def metric_inputs(
+        self,
+        model_output: ModelOutput,
+        batch: Batch,
+        stage: Stage,
+        *,
+        view: str | None = None,
+    ) -> tuple[Tensor, Tensor] | None:
         """Return 1D logits and integer binary targets, handling 2-column MixUp soft targets."""
+        self.validate_metric_view(view)
         if self.name not in model_output.outputs or self.name not in batch.targets:
             return None
         logits = model_output.outputs[self.name]
@@ -201,15 +219,24 @@ class MultilabelTask(Task):
         """Inject ``mode='multilabel'`` alongside standard target facts."""
         return {**super().loss_context(target), "mode": "multilabel"}
 
-    def metric_context(self, target: TargetInfo) -> dict[str, Any]:
+    def metric_context(self, target: TargetInfo, *, view: str | None = None) -> dict[str, Any]:
         """Provide ``num_labels`` and optional ``ignore_index`` to TorchMetrics."""
+        self.validate_metric_view(view)
         context: dict[str, Any] = {"num_labels": target.num_classes}
         if target.ignore_index is not None:
             context["ignore_index"] = target.ignore_index
         return context
 
-    def metric_inputs(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> tuple[Tensor, Tensor] | None:
+    def metric_inputs(
+        self,
+        model_output: ModelOutput,
+        batch: Batch,
+        stage: Stage,
+        *,
+        view: str | None = None,
+    ) -> tuple[Tensor, Tensor] | None:
         """Threshold float multi-hot or soft MixUp targets to integer ``{0, 1}`` for TorchMetrics."""
+        self.validate_metric_view(view)
         if self.name not in model_output.outputs or self.name not in batch.targets:
             return None
         logits = model_output.outputs[self.name]

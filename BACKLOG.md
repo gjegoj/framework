@@ -52,3 +52,19 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **What's needed:**
   - Support optional `TaskResult.loss: Tensor | None` in `TrainingModule` during the `training/` refactor so omitted evaluation losses are not logged as `0.0`.
   - Optionally support transferring the validation-selected verification threshold to `test` evaluation.
+
+## 2026-12-10
+
+### Configurable Export Output Modes Across All Task Families
+- **Why:** Different deployment consumers need different graph outputs from the same trained model — this applies globally across tasks, not only to `BinnedRegressionTask`:
+  - `classification` / `segmentation`: raw logits vs. probabilities (`softmax`/`sigmoid`) vs. `argmax` predictions.
+  - `metric_learning`: L2-normalized embeddings vs. raw head outputs / class cosines.
+  - `binned_regression`: expected scalar value (`predict()`), full bin probability distribution (`softmax`), raw bin logits, or uncertainty-aware `(mean, std)` (computed from `softmax(bin_logits)` and `bin_centers`).
+- **What's needed:**
+  - Design a uniform, global export-output selection contract when building `src/mlfw/export/` (covering all task families and export backends — ONNX, TorchScript, TensorRT, NCNN, PT2) rather than adding speculative per-task export flags before `export/` exists.
+  - Keep `Model` emitting raw head tensors and `Task` exposing clean tensor post-processing helpers (e.g., `expected_value`, `bin_centers` buffer) so export adapters can trace any chosen output mode without modifying training code.
+
+### Optional Histogram Padding for `HLGaussLoss` / `BinnedRegressionTask`
+- **Why:** Without support padding beyond `[min_value, max_value]`, truncated Gaussian tails near the endpoints shift the HL-Gauss target expectation slightly inward (e.g., ~`0.37 * bin_width` right at `min_value`/`max_value`, as analyzed in Imani et al., *Investigating the Histogram Loss in Regression*, JMLR 2024). When training pure `hl_gauss` without `expectation` on edge-heavy datasets or coarse grids (`num_bins <= 15`), explicit padding bins can remove that boundary bias.
+- **What's needed:**
+  - Evaluate an explicit, opt-in padding mechanism (e.g., extra boundary bins on the task grid while keeping `ContinuousEncoder` bounds strictly on `value_range`) and settle its interaction with `view: bins` classification metrics (where padding bins never receive ground-truth labels and affect macro-averaged metrics).

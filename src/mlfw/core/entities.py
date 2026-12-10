@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -12,6 +13,32 @@ from mlfw.core.taxonomy import Geometry, Layout, Modality
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+def normalize_value_range(value_range: object, *, context: str) -> tuple[float, float]:
+    """Validate an inclusive ``(low, high)`` continuous range and return finite floats."""
+    if (
+        isinstance(value_range, (str, bytes, bytearray))
+        or not isinstance(value_range, Sequence)
+        or len(value_range) != 2
+    ):
+        raise ConfigError(
+            f"{context}: 'value_range' must be a 2-element [low, high] sequence, got {value_range!r}.",
+        )
+    raw_low, raw_high = value_range
+    if (
+        isinstance(raw_low, bool)
+        or isinstance(raw_high, bool)
+        or not isinstance(raw_low, (int, float))
+        or not isinstance(raw_high, (int, float))
+    ):
+        raise ConfigError(f"{context}: 'value_range' bounds must be finite numbers, got {value_range!r}.")
+    low, high = float(raw_low), float(raw_high)
+    if not (math.isfinite(low) and math.isfinite(high)):
+        raise ConfigError(f"{context}: 'value_range' bounds must be finite numbers, got {value_range!r}.")
+    if low >= high:
+        raise ConfigError(f"{context}: 'value_range' requires low < high, got [{low}, {high}].")
+    return (low, high)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,7 +51,17 @@ class InputInfo:
 
 @dataclass(frozen=True, slots=True)
 class TargetInfo:
-    """Objective dataset facts about a target discovered from the training split."""
+    """Metadata describing an encoded target, declared by the encoder or learned during fitting.
+
+    Attributes:
+        name (str): Task/target identifier.
+        classes (tuple[str, ...] | None): Ordered class vocabulary for categorical or identity targets.
+        num_outputs (int | None): Component count of a vector target (``1`` for scalar continuous targets).
+        ignore_index (int | None): Sentinel class index excluded from loss and metrics.
+        geometry (Geometry): Spatial alignment geometry (``NONE`` or ``MASK``).
+        open_set (bool): Whether evaluation splits may contain identities unseen during training.
+        value_range (tuple[float, float] | None): Declared inclusive ``(low, high)`` bounds for continuous targets.
+    """
 
     name: str
     classes: tuple[str, ...] | None = None
@@ -32,6 +69,7 @@ class TargetInfo:
     ignore_index: int | None = None
     geometry: Geometry = Geometry.NONE
     open_set: bool = False
+    value_range: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         if self.classes is not None:
@@ -43,6 +81,11 @@ class TargetInfo:
             raise ConfigError(
                 f"TargetInfo '{self.name}': open_set=True requires known training classes.",
             )
+        if self.value_range is not None:
+            if self.classes is not None:
+                raise ConfigError(f"TargetInfo '{self.name}': value_range cannot be combined with classes.")
+            normalized = normalize_value_range(self.value_range, context=f"TargetInfo '{self.name}'")
+            object.__setattr__(self, "value_range", normalized)
 
     @property
     def num_classes(self) -> int | None:
