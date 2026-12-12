@@ -19,6 +19,7 @@ from mlfw.core import (
     SplitStrategy,
     Stage,
     TargetEncoder,
+    TargetInfo,
 )
 from mlfw.data.dataset import TableDataset
 from mlfw.data.samplers import TrainSampler
@@ -86,7 +87,12 @@ def prepare_table_data(
 
     input_infos = {name: encoder.describe(name) for name, encoder in inputs.items()}
     train_frame = split_frames[Stage.TRAIN]
-    target_infos = {name: encoder.fit(train_frame) for name, encoder in targets.items()}
+    target_infos = {}
+    for name, encoder in targets.items():
+        info = encoder.fit(train_frame)
+        if not isinstance(info, TargetInfo) or info.name != name or not info.has_target:
+            raise ConfigError(f"Target encoder '{name}' must return TargetInfo with the same name and has_target=True.")
+        target_infos[name] = info
 
     for split_name, frame in split_frames.items():
         if split_name != Stage.TRAIN:
@@ -111,9 +117,9 @@ def prepare_table_data(
         )
         for split_name, frame in split_frames.items()
     }
-    info = DatasetInfo(
+    dataset_info = DatasetInfo(
         inputs=input_infos,
         targets=target_infos,
         split_sizes={name: len(frame) for name, frame in split_frames.items()},
     )
-    return PreparedData(datasets=datasets, info=info, train_sampler=train_sampler)
+    return PreparedData(datasets=datasets, info=dataset_info, train_sampler=train_sampler)

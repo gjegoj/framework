@@ -11,17 +11,6 @@ from mlfw.core import ConfigError, ModelError
 from mlfw.losses.registry import loss_registry
 
 
-def _validate_term_name(name: str) -> None:
-    if not name or "." in name or hasattr(nn.ModuleDict(), name):
-        raise ConfigError(f"CompositeLoss: invalid or reserved loss term name {name!r}. Rename it.")
-
-
-def _validate_weight(name: str, weight: float) -> float:
-    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0.0:
-        raise ConfigError(f"CompositeLoss: weight for '{name}' must be a finite positive number, got {weight!r}.")
-    return float(weight)
-
-
 @loss_registry.register("composite")
 class CompositeLoss(nn.Module):
     """Sum of named child loss modules with positive scalar weights.
@@ -53,6 +42,10 @@ class CompositeLoss(nn.Module):
         self.losses = nn.ModuleDict(losses)
         self.weights: dict[str, float] = {name: _validate_weight(name, raw_weights.get(name, 1.0)) for name in losses}
 
+    def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
+        """Compute the weighted sum of all child losses."""
+        return self.forward_with_components(outputs, targets)[0]
+
     def forward_with_components(self, outputs: Tensor, targets: Tensor) -> tuple[Tensor, dict[str, Tensor]]:
         """Compute weighted total loss and detached unweighted component tensors (``loss_<name>``)."""
         total: Tensor | None = None
@@ -70,10 +63,6 @@ class CompositeLoss(nn.Module):
         assert total is not None
         return total, components
 
-    def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
-        """Compute the weighted sum of all child losses."""
-        return self.forward_with_components(outputs, targets)[0]
-
 
 def iter_loss_terms(loss: nn.Module, path: str = "loss") -> Iterator[tuple[str, nn.Module]]:
     """Yield ``(path, module)`` for every leaf loss that receives the head output directly.
@@ -85,3 +74,14 @@ def iter_loss_terms(loss: nn.Module, path: str = "loss") -> Iterator[tuple[str, 
             yield from iter_loss_terms(child, f"{path}.{name}")
         return
     yield path, loss
+
+
+def _validate_term_name(name: str) -> None:
+    if not name or "." in name or hasattr(nn.ModuleDict(), name):
+        raise ConfigError(f"CompositeLoss: invalid or reserved loss term name {name!r}. Rename it.")
+
+
+def _validate_weight(name: str, weight: float) -> float:
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0.0:
+        raise ConfigError(f"CompositeLoss: weight for '{name}' must be a finite positive number, got {weight!r}.")
+    return float(weight)

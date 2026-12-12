@@ -12,6 +12,7 @@ from mlfw.config import (
     DataConfig,
     ExperimentConfig,
     LoaderConfig,
+    ModelConfig,
     SchedulerConfig,
     TaskConfig,
     TrainingConfig,
@@ -228,11 +229,19 @@ def test_validate_experiment_components_honors_registry_injected_params(
     validate_experiment_components(load_config(write_yaml("custom_head.yaml", yaml_text)), catalog)
 
 
+@pytest.mark.parametrize("drop_last", ["false", 1, None])
+def test_loader_rejects_non_boolean_drop_last(drop_last: object) -> None:
+    with pytest.raises(ValidationError, match="drop_last"):
+        LoaderConfig.model_validate({"drop_last": drop_last})
+
+
 def test_loader_and_training_configs_forward_extra_kwargs_and_refuse_reserved_keys() -> None:
+    assert LoaderConfig().dataloader_kwargs()["drop_last"] is False
     loader = LoaderConfig.model_validate(
         {"batch_size": 16, "drop_last": True, "prefetch_factor": 2, "persistent_workers": True},
     )
-    assert loader.params() == {"drop_last": True, "prefetch_factor": 2, "persistent_workers": True}
+    assert loader.drop_last is True
+    assert loader.params() == {"prefetch_factor": 2, "persistent_workers": True}
     assert loader.dataloader_kwargs() == {
         "batch_size": 16,
         "num_workers": 4,
@@ -296,6 +305,12 @@ def test_data_config_rejects_invalid_max_samples(bad_cap: object) -> None:
         )
 
 
+@pytest.mark.parametrize("weight", [True, -1, float("nan"), float("inf")])
+def test_task_config_rejects_invalid_loss_weight(weight: object) -> None:
+    with pytest.raises(ValidationError, match="weight"):
+        TaskConfig.model_validate({"_target_": "classification", "weight": weight})
+
+
 def test_task_config_parses_single_and_flat_multi_loss_with_loss_weight() -> None:
     single = TaskConfig.model_validate({"_target_": "classification", "loss": {"_target_": "focal", "gamma": 2.0}})
     assert isinstance(single.loss, ComponentConfig)
@@ -343,3 +358,28 @@ def test_task_config_parses_metric_view_and_excludes_it_from_params() -> None:
         TaskConfig.model_validate(
             {"_target_": "binned_regression", "metrics": {"acc": {"_target_": "MulticlassAccuracy", "view": "   "}}},
         )
+
+
+@pytest.mark.parametrize("inputs", ["", " ", [], b"ab", {"a", "b"}, {"a": 1, "b": 2}, ["a", " "], ["a", "a"], ["a", 3]])
+def test_model_inputs_require_distinct_ordered_nonblank_keys(inputs: object) -> None:
+    with pytest.raises(ValidationError, match="inputs"):
+        ModelConfig.model_validate({"_target_": "timm", "inputs": inputs})
+
+
+@pytest.mark.parametrize("inputs", [None, "right", ["right"], ["right", "left"]])
+def test_model_inputs_preserve_yaml_order_and_do_not_reach_constructor(inputs: str | list[str] | None) -> None:
+    model = ModelConfig.model_validate({"_target_": "timm", "inputs": inputs, "model_name": "resnet18"})
+    assert model.model_dump(mode="json")["inputs"] == inputs
+    assert model.params() == {"model_name": "resnet18"}
+
+
+@pytest.mark.parametrize("key, value", [("input_name", "left"), ("input_names", ["left", "right"])])
+def test_model_rejects_removed_input_keys_with_migration_hint(key: str, value: str | list[str]) -> None:
+    with pytest.raises(ValidationError, match=rf"model\.{key}\b.*model\.inputs"):
+        ModelConfig.model_validate({"_target_": "timm", key: value})
+
+    model = ModelConfig(target="timm", inputs="photo", model_name="resnet18")
+    with pytest.raises(ValidationError, match=rf"model\.{key}\b.*model\.inputs"):
+        setattr(model, key, value)
+    assert model.inputs == "photo"
+    assert model.params() == {"model_name": "resnet18"}

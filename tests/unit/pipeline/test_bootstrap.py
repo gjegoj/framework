@@ -56,8 +56,10 @@ def test_load_builtin_packages_is_idempotent_on_isolated_catalog() -> None:
         "binary_segmentation",
         "binned_regression",
         "classification",
+        "contrastive",
         "metric_learning",
         "multilabel",
+        "ranking",
         "regression",
         "segmentation",
     ]

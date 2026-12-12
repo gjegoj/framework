@@ -103,6 +103,12 @@ def test_training_data_attaches_unrepeated_distributed_sampler_on_multi_gpu_eval
     assert sorted(rank0_ids + rank1_ids) == [0, 1, 2, 3, 4]
 
 
+def test_training_data_rejects_string_drop_last() -> None:
+    data = TrainingData({Stage.TRAIN: _StubDataset(3)}, info=_stub_info({Stage.TRAIN: 3}), drop_last="false")
+    with pytest.raises(ConfigError, match="drop_last"):
+        data.train_dataloader()
+
+
 def test_training_data_refuses_missing_split_and_invalid_loader_kwargs() -> None:
     data = TrainingData(
         {Stage.TRAIN: _StubDataset(4)},

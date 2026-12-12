@@ -384,3 +384,195 @@ def test_albumentations_pipeline_validates_explicit_masks() -> None:
             ("left", "right"),
             aux_masks_by_image={"left": ("left_roi",), "right": ("right_roi",)},
         )
+
+
+def test_repeated_views_log_shared_input_once_at_resolution(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO", logger=AlbumentationsPipeline.__module__)
+    sample = Sample(inputs={"photo": np.zeros((4, 4, 3), dtype=np.float32)})
+    AlbumentationsPipeline([albumentations.ToTensorV2()]).resolve_targets(("photo",))(sample)
+    assert not caplog.messages
+
+    pipeline = AlbumentationsPipeline([albumentations.ToTensorV2()], views=2).resolve_targets(("photo",))
+    assert len(caplog.messages) == 1
+    assert "photo" in caplog.messages[0] and "in-place" in caplog.messages[0]
+    caplog.clear()
+    pipeline(sample)
+    pipeline(sample)
+    assert not caplog.messages
+
+
+def _make_counter_add() -> albumentations.ImageOnlyTransform:
+    from albumentations.core.transforms_interface import SampledParams
+
+    class _CounterAdd(albumentations.ImageOnlyTransform):
+        def __init__(self, p: float = 1.0) -> None:
+            super().__init__(p=p)
+            self.count = 0
+
+        def sample_parameters(
+            self,
+            params: dict[str, object],
+            data: dict[str, object],
+            targets: object,
+            sampling: object,
+        ) -> SampledParams:
+            del params, data, targets, sampling
+            self.count += 1
+            return SampledParams(params={"delta": self.count})
+
+        def apply(self, img: np.ndarray, delta: int = 0, **params: object) -> np.ndarray:
+            del params
+            return img + delta
+
+    return _CounterAdd()
+
+
+def test_albumentations_pipeline_views_stacks_repeated_draws() -> None:
+    to_tensor = instantiate(ComponentConfig(target="ToTensorV2"), transform_registry)
+    views_pipe = AlbumentationsPipeline(
+        [_make_counter_add(), albumentations.ToFloat(max_value=1.0), to_tensor],
+        views=3,
+    ).resolve_targets(("photo",))
+    assert views_pipe.views == 3
+    assert views_pipe.independent is False
+
+    out = views_pipe(Sample(inputs={"photo": np.zeros((4, 4, 3), dtype=np.uint8)}, targets={}, meta={"index": 7}))
+    stacked = out.inputs["photo"]
+    assert isinstance(stacked, torch.Tensor)
+    expected = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)[:, None, None, None].expand(3, 3, 4, 4)
+    torch.testing.assert_close(stacked, expected, rtol=0.0, atol=0.0)
+    assert out.meta == {"index": 7}
+
+
+def test_albumentations_pipeline_independent_vs_shared_draws_and_fixed_seed() -> None:
+    zero_img = np.zeros((4, 4, 3), dtype=np.float32)
+    sample = Sample(
+        inputs={"anchor": zero_img.copy(), "positive": zero_img.copy(), "negative": zero_img.copy()},
+        targets={"pref": 1},
+        meta={"index": 3},
+    )
+
+    joint_out = AlbumentationsPipeline([_make_counter_add()]).resolve_targets(("anchor", "positive", "negative"))(
+        sample,
+    )
+    for key in ("anchor", "positive", "negative"):
+        np.testing.assert_array_equal(joint_out.inputs[key], np.full((4, 4, 3), 1.0, dtype=np.float32))
+
+    indep_pipe = AlbumentationsPipeline([_make_counter_add()], independent=True).resolve_targets(
+        ("anchor", "positive", "negative"),
+    )
+    assert indep_pipe.independent is True
+    assert indep_pipe.views == 1
+    indep_out = indep_pipe(sample)
+    for key, value in (("anchor", 1.0), ("positive", 2.0), ("negative", 3.0)):
+        np.testing.assert_array_equal(indep_out.inputs[key], np.full((4, 4, 3), value, dtype=np.float32))
+    assert indep_out.targets == {"pref": 1}
+    assert indep_out.meta == {"index": 3}
+
+    subset_out = AlbumentationsPipeline(
+        [_make_counter_add()],
+        inputs=("positive", "negative"),
+        independent=True,
+    ).resolve_targets(("anchor", "positive", "negative"))(sample)
+    for key, value in (("anchor", 0.0), ("positive", 1.0), ("negative", 2.0)):
+        np.testing.assert_array_equal(subset_out.inputs[key], np.full((4, 4, 3), value, dtype=np.float32))
+
+    steps_cfg = [
+        {"_target_": "RandomResizedCrop", "size": [16, 16], "scale": [0.2, 1.0]},
+        {"_target_": "HorizontalFlip", "p": 0.5},
+        {"_target_": "Normalize"},
+        {"_target_": "ToTensorV2"},
+    ]
+    ref = instantiate(ComponentConfig(target="albumentations", seed=42, steps=steps_cfg), transform_registry)
+    indep_seeded = instantiate(
+        ComponentConfig(target="albumentations", seed=42, independent=True, steps=steps_cfg),
+        transform_registry,
+    ).resolve_targets(("first", "second"))
+    raw = np.arange(32 * 32 * 3, dtype=np.uint8).reshape(32, 32, 3)
+    expected_first = ref(Sample(inputs={"image": raw})).inputs["image"]
+    expected_second = ref(Sample(inputs={"image": raw})).inputs["image"]
+    actual = indep_seeded(Sample(inputs={"first": raw, "second": raw}))
+    torch.testing.assert_close(actual.inputs["first"], expected_first, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(actual.inputs["second"], expected_second, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"views": True}, "views"),
+        ({"views": 0}, "views"),
+        ({"independent": 1}, "independent"),
+        ({"views": 2, "independent": True}, "cannot be combined"),
+        ({"inputs": ("a", "b"), "views": 2}, "exactly one"),
+    ],
+)
+def test_albumentations_pipeline_rejects_invalid_views_and_independent_options(
+    kwargs: dict[str, object],
+    match: str,
+) -> None:
+    to_tensor = instantiate(ComponentConfig(target="ToTensorV2"), transform_registry)
+    with pytest.raises(ConfigError, match=match):
+        AlbumentationsPipeline([to_tensor], **kwargs)  # type: ignore[arg-type]
+
+
+def test_albumentations_pipeline_rejects_masks_user_data_and_multi_input_views_on_resolve() -> None:
+    to_tensor = instantiate(ComponentConfig(target="ToTensorV2"), transform_registry)
+    with pytest.raises(ConfigError, match="exactly one"):
+        AlbumentationsPipeline([to_tensor], views=2).resolve_targets(("a", "b"))
+
+    nested_rot = albumentations.OneOf([Rotate90WithTarget(task="rot", p=1.0)], p=1.0)
+    for kwargs in ({"views": 2}, {"independent": True}):
+        with pytest.raises(ConfigError, match="masks"):
+            AlbumentationsPipeline([to_tensor], **kwargs).resolve_targets(("image",), {"image": ("seg",)})
+        with pytest.raises(ConfigError, match="masks"):
+            AlbumentationsPipeline([to_tensor], **kwargs).resolve_targets(
+                ("image",), aux_masks_by_image={"image": ("roi",)}
+            )
+        with pytest.raises(ConfigError, match="USER_DATA"):
+            AlbumentationsPipeline([nested_rot], **kwargs)
+
+
+def test_albumentations_pipeline_rejects_invalid_view_outputs() -> None:
+    to_tensor = instantiate(ComponentConfig(target="ToTensorV2"), transform_registry)
+    uint8_pipe = AlbumentationsPipeline([to_tensor], views=2).resolve_targets(("image",))
+    with pytest.raises(DataError, match="floating-point"):
+        uint8_pipe(Sample(inputs={"image": np.zeros((8, 8, 3), dtype=np.uint8)}))
+
+    class _VaryingSize(albumentations.ImageOnlyTransform):
+        def __init__(self) -> None:
+            super().__init__(p=1.0)
+            self.calls = 0
+
+        def apply(self, img: np.ndarray, **params: object) -> np.ndarray:
+            del params
+            self.calls += 1
+            size = 4 if self.calls == 1 else 6
+            return img[:size, :size, :]
+
+    class _VaryingDtype(albumentations.ImageOnlyTransform):
+        def __init__(self) -> None:
+            super().__init__(p=1.0)
+            self.calls = 0
+
+        def apply(self, img: np.ndarray, **params: object) -> np.ndarray:
+            del params
+            self.calls += 1
+            return img.astype(np.float32 if self.calls == 1 else np.float64)
+
+    with pytest.raises(DataError, match="shape"):
+        AlbumentationsPipeline([_VaryingSize(), to_tensor], views=2).resolve_targets(("image",))(
+            Sample(inputs={"image": np.zeros((8, 8, 3), dtype=np.float32)}),
+        )
+    with pytest.raises(DataError, match="float64"):
+        AlbumentationsPipeline([_VaryingDtype(), to_tensor], views=2).resolve_targets(("image",))(
+            Sample(inputs={"image": np.zeros((8, 8, 3), dtype=np.float32)}),
+        )
+
+
+def test_joint_shape_mismatch_identifies_dataset_inputs() -> None:
+    pipeline = AlbumentationsPipeline([albumentations.Resize(3, 3)]).resolve_targets(("left", "right"))
+    sample = Sample(inputs={"left": np.zeros((2, 2, 3), dtype=np.uint8), "right": np.zeros((4, 4, 3), dtype=np.uint8)})
+    with pytest.raises(DataError, match=r"left.*right") as error:
+        pipeline(sample)
+    assert isinstance(error.value.__cause__, ValueError)
+    assert "is_check_shapes" in str(error.value)

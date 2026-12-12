@@ -3,16 +3,36 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from mlfw.core.errors import ConfigError, DataError
+from mlfw.core.errors import ConfigError
 from mlfw.core.taxonomy import Geometry, Layout, Modality
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+def normalize_input_names(values: str | Sequence[str], *, field: str, allow_empty: bool = False) -> tuple[str, ...]:
+    """Keep the caller's input order and reject unordered collections before coercion."""
+    if isinstance(values, str):
+        names: tuple[str, ...] = (values,)
+    elif isinstance(values, Sequence) and not isinstance(values, (bytes, bytearray)):
+        names = tuple(values)
+    else:
+        raise ConfigError(f"{field}: expected string name or ordered sequence, got {type(values).__name__}.")
+    if not names and not allow_empty:
+        raise ConfigError(f"{field} cannot be empty.")
+    for name in names:
+        if not isinstance(name, str):
+            raise ConfigError(f"{field}: expected string name, got {type(name).__name__}.")
+        if not name.strip():
+            raise ConfigError(f"{field}: name cannot be empty.")
+    if len(set(names)) != len(names):
+        raise ConfigError(f"{field}: duplicate names in {list(names)}.")
+    return names
 
 
 def normalize_value_range(value_range: object, *, context: str) -> tuple[float, float]:
@@ -51,10 +71,11 @@ class InputInfo:
 
 @dataclass(frozen=True, slots=True)
 class TargetInfo:
-    """Metadata describing an encoded target, declared by the encoder or learned during fitting.
+    """Task name and the target metadata supplied by its encoder, if any.
 
     Attributes:
-        name (str): Task/target identifier.
+        name (str): Task key shared by model outputs and encoded targets.
+        has_target (bool): Whether the batch supplies a target for this task. Encoders always return True.
         classes (tuple[str, ...] | None): Ordered class vocabulary for categorical or identity targets.
         num_outputs (int | None): Component count of a vector target (``1`` for scalar continuous targets).
         ignore_index (int | None): Sentinel class index excluded from loss and metrics.
@@ -70,8 +91,20 @@ class TargetInfo:
     geometry: Geometry = Geometry.NONE
     open_set: bool = False
     value_range: tuple[float, float] | None = None
+    has_target: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.has_target, bool):
+            raise ConfigError(f"TargetInfo '{self.name}': has_target must be a boolean.")
+        if not self.has_target and (
+            self.classes is not None
+            or self.num_outputs is not None
+            or self.ignore_index is not None
+            or self.geometry is not Geometry.NONE
+            or self.open_set
+            or self.value_range is not None
+        ):
+            raise ConfigError(f"TargetInfo '{self.name}': has_target=False excludes encoder metadata.")
         if self.classes is not None:
             if not self.classes or any(not isinstance(item, str) or not item.strip() for item in self.classes):
                 raise ConfigError(f"TargetInfo '{self.name}': classes must be non-empty strings.")
@@ -126,17 +159,6 @@ class ModelOutput:
     head_features: dict[str, dict[str, Tensor]] = field(default_factory=dict)
 
 
-def _infer_batch_size(*mappings: Mapping[str, Any]) -> int | None:
-    for mapping in mappings:
-        for value in mapping.values():
-            shape = getattr(value, "shape", None)
-            if shape is not None and len(shape) >= 1:
-                return int(shape[0])
-            if isinstance(value, (list, tuple)):
-                return len(value)
-    return None
-
-
 def _move_value(value: Any, *args: Any, **kwargs: Any) -> Any:
     mover = getattr(value, "to", None)
     if callable(mover):
@@ -162,33 +184,27 @@ class Sample:
 
 @dataclass(frozen=True, slots=True)
 class Batch:
-    """Immutable typed batch container flowing between data loaders, transforms, and training."""
+    """Collated samples. The size counts dataset rows, including when each row has multiple views."""
 
     inputs: dict[str, Any]
+    size: int
     targets: dict[str, Tensor] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
-    size: int | None = None
 
     def __post_init__(self) -> None:
-        if self.size is not None and (isinstance(self.size, bool) or self.size < 1):
+        if type(self.size) is not int or self.size < 1:
             raise ConfigError(f"Batch.size must be a positive integer, got {self.size!r}.")
-        if self.size is None:
-            inferred = _infer_batch_size(self.inputs, self.targets, self.meta)
-            if inferred is not None and inferred > 0:
-                object.__setattr__(self, "size", inferred)
 
     def __len__(self) -> int:
-        if self.size is None:
-            raise DataError("Batch has no known size.")
         return self.size
 
     def to(self, *args: Any, **kwargs: Any) -> Batch:
         """Return a new Batch with all tensor-like values in `inputs` and `targets` moved."""
         return Batch(
             inputs={k: _move_value(v, *args, **kwargs) for k, v in self.inputs.items()},
+            size=self.size,
             targets={k: _move_value(v, *args, **kwargs) for k, v in self.targets.items()},
             meta=self.meta,
-            size=self.size,
         )
 
 

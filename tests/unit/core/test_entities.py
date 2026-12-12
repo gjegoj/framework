@@ -82,6 +82,30 @@ def test_target_info_derives_num_classes_and_validates_invariants() -> None:
         TargetInfo(name="identity", open_set=True)
 
 
+def test_target_presence_is_independent_of_class_and_shape_metadata() -> None:
+    assert TargetInfo("custom").has_target is True
+    assert TargetInfo("appearance", has_target=False).has_target is False
+    invalid: Any = "false"
+    with pytest.raises(ConfigError, match="has_target must be a boolean"):
+        TargetInfo("appearance", has_target=invalid)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"classes": ("a", "b")},
+        {"num_outputs": 1},
+        {"ignore_index": 0},
+        {"geometry": Geometry.MASK},
+        {"open_set": True},
+        {"value_range": (0.0, 1.0)},
+    ],
+)
+def test_absent_target_rejects_encoder_metadata(extra: dict[str, Any]) -> None:
+    with pytest.raises(ConfigError, match=r"appearance.*has_target"):
+        TargetInfo("appearance", has_target=False, **extra)
+
+
 def test_target_info_validates_value_range_invariants() -> None:
     assert normalize_value_range([0, 10], context="test") == (0.0, 10.0)
     info = TargetInfo(name="age", num_outputs=1, value_range=(0.0, 100.0))
@@ -120,7 +144,7 @@ def test_dataset_task_and_run_entities_defaults() -> None:
         },
         split_sizes={Stage.TRAIN: 80, Stage.VAL: 20},
     )
-    batch = Batch(inputs={"image": "placeholder"})
+    batch = Batch(inputs={"image": "placeholder"}, size=1)
     result = RunResult(run_dir=Path("outputs/exp"))
 
     assert info.targets["species"].num_classes == 3
@@ -164,19 +188,21 @@ def test_incomplete_abc_extension_point_refuses_instantiation(abstract_cls: type
         Incomplete()
 
 
+def test_batch_requires_explicit_size_even_for_sized_inputs() -> None:
+    kwargs: dict[str, Any] = {"inputs": {"text": ["a", "b"]}}
+    with pytest.raises(TypeError, match="size"):
+        Batch(**kwargs)
+
+
+@pytest.mark.parametrize("size", [None, 0, -1, True, 1.5, "2"])
+def test_batch_rejects_invalid_size_at_construction(size: Any) -> None:
+    with pytest.raises(ConfigError, match=r"Batch.size.*positive integer"):
+        Batch(inputs={}, size=size)
+
+
 def test_batch_is_frozen_and_tracks_size() -> None:
     explicit = Batch(inputs={"text": ["a", "b", "c"]}, size=3)
-    assert len(explicit) == 3
-
-    inferred = Batch(inputs={"text": ["a", "b"]})
-    assert len(inferred) == 2
-
-    unknown = Batch(inputs={"scalar": 1})
-    with pytest.raises(DataError, match="size"):
-        len(unknown)
-
-    with pytest.raises(ConfigError, match="positive integer"):
-        Batch(inputs={}, size=0)
+    assert len(explicit) == explicit.size == 3
 
     with pytest.raises(FrozenInstanceError):
         explicit.inputs = {}  # type: ignore[misc]
@@ -191,7 +217,7 @@ def test_batch_is_frozen_and_tracks_size() -> None:
     moved = Batch(inputs={"x": _Movable("a"), "text": ["hi"]}, meta={"id": [1]}, size=1).to("cpu")
     assert moved.inputs["x"].tag == "a@cpu"
     assert moved.inputs["text"] == ["hi"]
-    assert len(moved) == 1
+    assert len(moved) == moved.size == 1
 
 
 def test_target_encoder_isp_keeps_optional_protocols_separate() -> None:

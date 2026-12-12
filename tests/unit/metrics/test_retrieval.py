@@ -135,10 +135,11 @@ def test_embedding_metrics_registry_and_validation_refusals() -> None:
 def test_training_module_skips_unupdated_stage_metrics_and_logs_verification_dict() -> None:
     class _ValOnlyTask(Task):
         def __init__(self) -> None:
-            super().__init__(name="identity", weight=1.0)
+            super().__init__(TargetInfo("identity"), weight=1.0)
             self.loss = nn.Identity()
 
-        def prediction_info(self, target: TargetInfo) -> TensorInfo:
+        @property
+        def prediction_info(self) -> TensorInfo:
             return TensorInfo(Layout.GLOBAL, 4)
 
         def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
@@ -173,7 +174,7 @@ def test_training_module_skips_unupdated_stage_metrics_and_logs_verification_dic
         metrics={"identity": {None: {"recall_at_1": RecallAtK(k=1), "verification": Verification()}}},
         optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
     )
-    batch = Batch(inputs={"x": torch.randn(6, 4)}, targets={"identity": torch.tensor([0, 0, 1, 1, 2, 2])})
+    batch = Batch(inputs={"x": torch.randn(6, 4)}, size=6, targets={"identity": torch.tensor([0, 0, 1, 1, 2, 2])})
 
     with patch.object(module, "log") as log:
         module.training_step(batch, 0)

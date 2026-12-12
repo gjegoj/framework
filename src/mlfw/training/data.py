@@ -33,7 +33,7 @@ class TrainingData(lightning.LightningDataModule):
         self._collate_fn = collate_fn
 
         options = dict(loader_kwargs)
-        self._drop_last = bool(options.pop("drop_last", False))
+        self._drop_last = options.pop("drop_last", False)
         options.setdefault("worker_init_fn", single_threaded_cv2)
         if options.get("pin_memory") and not torch.cuda.is_available():
             options["pin_memory"] = False

@@ -401,9 +401,9 @@ def test_image_input_is_explicit_only_when_ambiguous(tmp_path: Path) -> None:
     config.model = ModelConfig(target="timm", model_name="resnet18", pretrained=False)
     for name in ("left", "right"):
         config.data.inputs[name] = ComponentConfig(target="image", column="feature")
-    with pytest.raises(ConfigError, match=r"input_name.*left.*right"):
+    with pytest.raises(ConfigError, match=r"model\.inputs.*left.*right"):
         build_experiment(config)
-    config.model.input_name = "right"
+    config.model.inputs = "right"
     model = build_experiment(config).training_module.model.eval()
     with torch.no_grad():
         output = model({"left": "unselected", "right": torch.randn(1, 3, 32, 32)})
@@ -444,10 +444,10 @@ def test_build_rejects_projection_with_pooling(tmp_path: Path) -> None:
         build_experiment(config)
 
 
-def test_build_rejects_input_name_on_non_image_model(tmp_path: Path) -> None:
+def test_build_rejects_explicit_inputs_on_non_image_model(tmp_path: Path) -> None:
     config = routed_config(tmp_path)
-    config.model.input_name = "features"
-    with pytest.raises(ConfigError, match="input_name"):
+    config.model.inputs = "features"
+    with pytest.raises(ConfigError, match=r"model\.inputs"):
         build_experiment(config)
 
 
@@ -759,17 +759,17 @@ def test_validate_head_loss_pairs_supports_custom_cosine_head_composite_path_and
     info = TargetInfo(name="identity", classes=("a", "b", "c"))
 
     # 1. Custom head declaring outputs_cosines=True passes with CosineArcFaceLoss.
-    task_cosine = ClassificationTask(name="identity", target_info=info, loss=CosineArcFaceLoss())
+    task_cosine = ClassificationTask(info, loss=CosineArcFaceLoss())
     _validate_head_loss_pairs(_StubModel(_CustomCosineHead()), {"identity": task_cosine})  # type: ignore[arg-type]
 
     # 2. LinearHead + CosineArcFaceLoss inside CompositeLoss reports exact path tasks.identity.loss.margin.
     composite = CompositeLoss(losses={"ce": nn.CrossEntropyLoss(), "margin": CosineArcFaceLoss()})
-    task_comp = ClassificationTask(name="identity", target_info=info, loss=composite)
+    task_comp = ClassificationTask(info, loss=composite)
     with pytest.raises(ConfigError, match=r"tasks\.identity\.loss\.margin"):
         _validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_comp})  # type: ignore[arg-type]
 
     # 3. Custom wrapper loss that computes cosines internally passes with ordinary LinearHead.
-    task_wrap = ClassificationTask(name="identity", target_info=info, loss=_WrapperLoss())
+    task_wrap = ClassificationTask(info, loss=_WrapperLoss())
     _validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_wrap})  # type: ignore[arg-type]
 
 

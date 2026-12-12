@@ -23,13 +23,14 @@ class _ConstantTask(Task):
         *,
         extra_metrics: dict[str, float] | None = None,
     ) -> None:
-        super().__init__(name=name, weight=weight)
+        super().__init__(TargetInfo(name), weight=weight)
         self.value = value
         self.extra_metrics = extra_metrics or {}
         self.seen_outputs: list[ModelOutput] = []
         self.loss = nn.Identity()
 
-    def prediction_info(self, target: TargetInfo) -> TensorInfo:
+    @property
+    def prediction_info(self) -> TensorInfo:
         return TensorInfo(layout=Layout.GLOBAL, channels=1)
 
     def compute(
@@ -103,7 +104,9 @@ def _module(metrics: Mapping[str, TaskMetricGroups] | None = None) -> TrainingMo
 
 
 def _batch() -> Batch:
-    return Batch(inputs={"image": torch.ones(2, 2)}, targets={"first": torch.zeros(2), "second": torch.zeros(2)})
+    return Batch(
+        inputs={"image": torch.ones(2, 2)}, size=2, targets={"first": torch.zeros(2), "second": torch.zeros(2)}
+    )
 
 
 def _updates(module: TrainingModule, stage: Stage) -> float:
@@ -222,6 +225,16 @@ def test_training_module_logs_vector_metrics_per_output_index() -> None:
     logged = {call.args[0]: call.args[1] for call in log.call_args_list}
     assert logged["val/first/mse_0"].item() == 1.5
     assert logged["val/first/mse_1"].item() == 2.5
+
+
+@pytest.mark.parametrize("names", [("first",), ("first", "second")])
+def test_training_requires_at_least_one_positive_task_weight(names: tuple[str, ...]) -> None:
+    with pytest.raises(ConfigError, match="positive weight"):
+        TrainingModule(
+            model=_TinyModel(),
+            tasks={name: _ConstantTask(name, weight=0.0, value=1.0) for name in names},
+            optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+        )
 
 
 def test_training_module_rejects_empty_tasks_unknown_metric_tasks_and_reserved_names() -> None:

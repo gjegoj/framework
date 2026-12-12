@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Sized
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -15,6 +15,7 @@ from torch.optim.optimizer import ParamsT
 from mlfw.config import (
     ComponentConfig,
     ExperimentConfig,
+    TaskConfig,
     instantiate,
     validate_experiment_components,
 )
@@ -25,24 +26,26 @@ from mlfw.core import (
     Category,
     ComponentCatalog,
     ConfigError,
-    DatasetInfo,
+    FrameworkError,
     Geometry,
     ImageAligned,
     ImageTransformPipeline,
     InputEncoder,
     Layout,
+    Modality,
     SampleTransform,
     Stage,
     TargetEncoder,
     TargetInfo,
     TensorInfo,
 )
-from mlfw.data import prepare_table_data
+from mlfw.data import PreparedData, prepare_table_data
 from mlfw.losses import CompositeLoss, iter_loss_terms
-from mlfw.models import FeatureKey, Head, Model
+from mlfw.models import FeatureKey, Head, ImageModel, Model
 from mlfw.pipeline.bootstrap import load_builtin_packages
 from mlfw.tasks import Task
 from mlfw.training import TrainingData, TrainingModule
+from mlfw.transforms.albumentations import resolve_image_views, validate_named_images
 
 
 @dataclass(slots=True)
@@ -129,11 +132,13 @@ def _build_transforms(
             if isinstance(transform, ImageTransformPipeline):
                 transform = transform.resolve_targets(image_inputs, masks_by_image, aux_masks_by_image)
             resolved.append(transform)
+        if config.model.grouped_inputs is not None:
+            resolved.append(validate_named_images)
         transforms[stage] = tuple(resolved)
     return transforms
 
 
-def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> TrainingData:
+def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[PreparedData, int]:
     source = instantiate(config.data.source, catalog.registry(Category.SOURCES))
     input_registry = catalog.registry(Category.INPUTS)
     inputs = {name: instantiate(encoder, input_registry) for name, encoder in config.data.inputs.items()}
@@ -161,12 +166,39 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> Training
         sampler=sampler,
         max_samples=config.data.max_samples,
     )
-    return TrainingData(
-        prepared.datasets,
-        info=prepared.info,
-        train_sampler=prepared.train_sampler,
-        **config.data.loader.dataloader_kwargs(),
-    )
+    names = config.model.grouped_inputs
+    images = {key for key, info in prepared.info.inputs.items() if info.modality == Modality.IMAGE}
+    if names is not None and set(names) != images:
+        raise ConfigError(f"model.inputs must match the image inputs {sorted(images)}, got {list(names)}.")
+    views = resolve_image_views(transforms, prepared.info.split_sizes.keys(), grouped_inputs=names)
+    if names is not None or views > 1:
+        if aux or images != inputs.keys():
+            raise ConfigError("Grouped tasks require image inputs only and do not support data.aux.")
+        if names is None and len(inputs) != 1:
+            raise ConfigError("Repeated views require one image input. Use model.inputs for named images.")
+        if len(config.tasks) != 1:
+            raise ConfigError("Grouped image experiments require exactly one task.")
+        loader = config.data.loader
+        draws = prepared.train_sampler if prepared.train_sampler is not None else prepared.datasets[Stage.TRAIN]
+        minimum = loader.batch_size if loader.drop_last else 1
+        if isinstance(draws, Sized) and len(draws) < minimum:
+            raise ConfigError(f"Training loader is empty with {len(draws)} draws and batch_size={loader.batch_size}.")
+    return prepared, views
+
+
+def _validate_in_batch_negatives(config: ExperimentConfig, prepared: PreparedData) -> None:
+    if prepared.train_sampler is not None:
+        raise ConfigError("In-batch negatives are incompatible with a custom sampler.")
+    loader = config.data.loader
+    batch_size = loader.batch_size
+    if batch_size < 2:
+        raise ConfigError("In-batch negatives require batch_size >= 2.")
+    for split, rows in prepared.info.split_sizes.items():
+        if rows < 2 or ((split != Stage.TRAIN or not loader.drop_last) and rows % batch_size == 1):
+            raise ConfigError(
+                f"Split '{split}' leaves a singleton batch with {rows} rows and batch_size={batch_size}. "
+                "Change the split or batch size, or use drop_last for training."
+            )
 
 
 def _instantiate_loss(
@@ -185,7 +217,14 @@ def _instantiate_loss(
                     f"Task '{task_name}' loss {key}={params[key]!r} disagrees with task context ({expected!r}).",
                 )
             context.pop(key)
-    built = instantiate(loss_config, catalog.registry(Category.LOSSES), context=context)
+    try:
+        built = instantiate(loss_config, catalog.registry(Category.LOSSES), context=context)
+    except ConfigError as exc:
+        raise ConfigError(f"tasks.{task_name}.loss: {exc}") from exc
+    except FrameworkError:
+        raise
+    except ValueError as exc:
+        raise ConfigError(f"tasks.{task_name}.loss ({loss_config.target}): {exc}") from exc
     if not isinstance(built, nn.Module):
         raise ConfigError(f"Task '{task_name}' loss must build a torch.nn.Module.")
     return built
@@ -212,7 +251,6 @@ def _build_task_metrics(
     declared: Mapping[str, MetricConfig],
     *,
     task: Task,
-    target_info: TargetInfo,
     catalog: ComponentCatalog,
 ) -> dict[str | None, dict[str, Any]]:
     metric_registry = catalog.registry(Category.METRICS)
@@ -221,53 +259,64 @@ def _build_task_metrics(
     for metric_name, metric_config in declared.items():
         view = metric_config.view
         if view not in contexts:
-            contexts[view] = task.metric_context(target_info, view=view)
+            contexts[view] = task.metric_context(view=view)
         built.setdefault(view, {})[metric_name] = instantiate(metric_config, metric_registry, context=contexts[view])
     return built
+
+
+def _instantiate_task(task_config: TaskConfig, catalog: ComponentCatalog, target_info: TargetInfo) -> Task:
+    """Check that the task preserves its configured name, supervision and weight."""
+    task_name = target_info.name
+    task = instantiate(
+        task_config, catalog.registry(Category.TASKS), target_info=target_info, context={"weight": task_config.weight}
+    )
+    if not isinstance(task, Task):
+        raise ConfigError(f"Task '{task_name}' must build an mlfw.tasks.Task.")
+    if task.name != task_name:
+        raise ConfigError(f"Task '{task_name}' was constructed with a different name '{task.name}'.")
+    if task.target_info != target_info:
+        raise ConfigError(f"Task '{task_name}' must preserve the metadata supplied by target_encoder.")
+    if task.weight != task_config.weight:
+        raise ConfigError(f"Task '{task_name}' expected weight {task_config.weight}, got {task.weight}.")
+    return task
 
 
 def _build_tasks(
     config: ExperimentConfig,
     catalog: ComponentCatalog,
-    dataset_info: DatasetInfo,
+    prepared: PreparedData,
+    views: int,
 ) -> tuple[dict[str, Task], dict[str, TensorInfo], dict[str, dict[str | None, dict[str, Any]]]]:
     tasks: dict[str, Task] = {}
     predictions: dict[str, TensorInfo] = {}
     metrics: dict[str, dict[str | None, dict[str, Any]]] = {}
+    names = config.model.grouped_inputs
+    group_size = len(names) if names is not None else views
 
     for task_name, task_config in config.tasks.items():
-        if task_name not in dataset_info.targets:
-            raise ConfigError(f"Task '{task_name}' requires a target_encoder for this pipeline.")
-        target_info = dataset_info.targets[task_name]
-        task = instantiate(
-            task_config,
-            catalog.registry(Category.TASKS),
-            context={
-                "name": task_name,
-                "weight": task_config.weight,
-                "target_info": target_info,
-            },
-        )
-        if not isinstance(task, Task):
-            raise ConfigError(f"Task '{task_name}' must build an mlfw.tasks.Task.")
+        target_info = prepared.info.targets.get(task_name)
+        if target_info is None:
+            target_info = TargetInfo(task_name, has_target=False)
+        task = _instantiate_task(task_config, catalog, target_info)
+        task.resolve_inputs(group_size=group_size, named=names is not None)
+        if group_size > 1:
+            if task_config.metrics:
+                raise ConfigError(f"Task '{task_name}' does not support metrics. Monitor loss instead.")
+            head = task_config.head
+            if config.model.projection and head and head.source not in (None, FeatureKey.EMBEDDING):
+                raise ConfigError(f"Task '{task_name}' must read 'embedding' when using model.projection.")
+
+        predictions[task_name] = task.prediction_info
         if task_config.loss is not None:
-            task.set_loss(
-                _build_task_loss(
-                    task_config.loss,
-                    catalog,
-                    task_name=task_name,
-                    loss_context=task.loss_context(target_info),
-                ),
-            )
+            loss = _build_task_loss(task_config.loss, catalog, task_name=task_name, loss_context=task.loss_context())
+            task.set_loss(loss)
+        elif group_size > 1 or not hasattr(task, "loss"):
+            raise ConfigError(f"Task '{task_name}' requires an explicit loss.")
+        if getattr(task.loss, "uses_in_batch_negatives", False):
+            _validate_in_batch_negatives(config, prepared)
         tasks[task_name] = task
-        predictions[task_name] = task.prediction_info(target_info)
         if task_config.metrics:
-            metrics[task_name] = _build_task_metrics(
-                task_config.metrics,
-                task=task,
-                target_info=target_info,
-                catalog=catalog,
-            )
+            metrics[task_name] = _build_task_metrics(task_config.metrics, task=task, catalog=catalog)
 
     return tasks, predictions, metrics
 
@@ -358,11 +407,18 @@ def _build_model(
     catalog: ComponentCatalog,
     data: TrainingData,
     predictions: Mapping[str, TensorInfo],
+    views: int,
 ) -> Model:
-    model = instantiate(config.model, catalog.registry(Category.MODELS))
+    model: Model = instantiate(config.model, catalog.registry(Category.MODELS))
     if not isinstance(model, Model):
         raise ConfigError(f"model '{config.model.target}' must build an mlfw.models.Model.")
-    model.resolve_inputs(data.dataset_info.inputs, config.model.input_name)
+    available_inputs = data.dataset_info.inputs
+    if config.model.grouped_inputs is not None or views > 1:
+        if not isinstance(model, ImageModel):
+            raise ConfigError("Grouped inputs require an ImageModel.")
+        model.resolve_inputs(available_inputs, config.model.inputs, views=views)
+    else:
+        model.resolve_inputs(available_inputs, config.model.inputs)
 
     projection = None
     if declared := config.model.projection:
@@ -427,9 +483,15 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CA
     load_builtin_packages(catalog)
     validate_experiment_components(config, catalog)
 
-    data = _build_data(config, catalog)
-    tasks, predictions, metrics = _build_tasks(config, catalog, data.dataset_info)
-    model = _build_model(config, catalog, data, predictions)
+    prepared, views = _build_data(config, catalog)
+    tasks, predictions, metrics = _build_tasks(config, catalog, prepared, views)
+    data = TrainingData(
+        prepared.datasets,
+        info=prepared.info,
+        train_sampler=prepared.train_sampler,
+        **config.data.loader.dataloader_kwargs(),
+    )
+    model = _build_model(config, catalog, data, predictions, views)
     _validate_head_loss_pairs(model, tasks)
     optimizer_factory, scheduler_factory = _build_optimization(config, catalog)
 

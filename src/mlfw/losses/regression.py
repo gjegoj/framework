@@ -16,69 +16,6 @@ _DEFAULT_SIGMA_RATIO = 0.75
 _SQRT_2 = math.sqrt(2.0)
 
 
-def as_bin_centers(bin_centers: Tensor | Sequence[float], *, context: str) -> Tensor:
-    """Validate strictly increasing finite bin centers and return a 1D ``float32`` tensor.
-
-    Args:
-        bin_centers (Tensor | Sequence[float]): Ordered bin center values (at least 2, strictly increasing in
-            ``float32``).
-        context (str): Calling component label used in error messages.
-    """
-    if isinstance(bin_centers, Tensor):
-        if bin_centers.ndim != 1 or bin_centers.dtype is torch.bool or bin_centers.is_complex():
-            raise ConfigError(
-                f"{context}: 'bin_centers' must be a 1D numeric tensor, "
-                f"got shape {tuple(bin_centers.shape)} ({bin_centers.dtype}).",
-            )
-        centers = bin_centers.detach().to(device="cpu", dtype=torch.float32).clone()
-    else:
-        if isinstance(bin_centers, (str, bytes, bytearray)) or not isinstance(bin_centers, Sequence):
-            raise ConfigError(
-                f"{context}: 'bin_centers' must be a sequence of numbers, got {type(bin_centers).__name__}.",
-            )
-        if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in bin_centers):
-            raise ConfigError(f"{context}: 'bin_centers' entries must be finite numbers.")
-        centers = torch.tensor(list(bin_centers), dtype=torch.float32)
-
-    if centers.numel() < 2:
-        raise ConfigError(f"{context}: 'bin_centers' requires at least 2 bins, got {centers.numel()}.")
-    if not bool(torch.isfinite(centers).all()):
-        raise ConfigError(f"{context}: 'bin_centers' contains non-finite or float32-overflowing values.")
-    if not bool((centers[1:] > centers[:-1]).all()):
-        raise ConfigError(f"{context}: 'bin_centers' must be strictly increasing in float32 precision.")
-    return centers
-
-
-def expected_bin_value(logits: Tensor, bin_centers: Tensor) -> Tensor:
-    """Compute FP32 expected values from bin logits ``(..., K)`` and bin centers ``(K,)``.
-
-    Uses elementwise multiply + sum rather than ``@`` so ``torch.autocast`` cannot downcast the reduction.
-    """
-    centers = bin_centers.to(device=logits.device, dtype=torch.float32)
-    probabilities = logits.float().softmax(dim=-1)
-    return (probabilities * centers).sum(dim=-1)
-
-
-def _validate_binned_inputs(outputs: Tensor, targets: Tensor, num_bins: int, *, context: str) -> Tensor:
-    if outputs.ndim != 2 or outputs.shape[1] != num_bins:
-        raise DataError(f"{context}: expected outputs of shape (N, {num_bins}), got {tuple(outputs.shape)}.")
-    if targets.ndim != 1 or targets.shape[0] != outputs.shape[0]:
-        raise DataError(
-            f"{context}: expected 1D targets of shape ({outputs.shape[0]},), got {tuple(targets.shape)}.",
-        )
-    return targets.to(device=outputs.device, dtype=torch.float32)
-
-
-def _build_bin_edges(centers: Tensor, *, context: str = "HLGaussLoss") -> Tensor:
-    midpoints = 0.5 * (centers[:-1] + centers[1:])
-    left_edge = centers[0:1] - 0.5 * (centers[1:2] - centers[0:1])
-    right_edge = centers[-1:] + 0.5 * (centers[-1:] - centers[-2:-1])
-    edges = torch.cat([left_edge, midpoints, right_edge])
-    if not bool(torch.isfinite(edges).all() and (edges[1:] > edges[:-1]).all()):
-        raise ConfigError(f"{context}: 'bin_centers' cannot form finite strictly increasing bin edges in float32.")
-    return edges
-
-
 @loss_registry.register("two_hot")
 class TwoHotLoss(nn.Module):
     """Cross-entropy against linearly interpolated two-hot targets over ordered bin centers.
@@ -185,3 +122,66 @@ class ExpectationLoss(nn.Module):
         predicted = expected_bin_value(outputs, self.bin_centers)
         result: Tensor = self.distance(predicted, values)
         return result
+
+
+def as_bin_centers(bin_centers: Tensor | Sequence[float], *, context: str) -> Tensor:
+    """Validate strictly increasing finite bin centers and return a 1D ``float32`` tensor.
+
+    Args:
+        bin_centers (Tensor | Sequence[float]): Ordered bin center values (at least 2, strictly increasing in
+            ``float32``).
+        context (str): Calling component label used in error messages.
+    """
+    if isinstance(bin_centers, Tensor):
+        if bin_centers.ndim != 1 or bin_centers.dtype is torch.bool or bin_centers.is_complex():
+            raise ConfigError(
+                f"{context}: 'bin_centers' must be a 1D numeric tensor, "
+                f"got shape {tuple(bin_centers.shape)} ({bin_centers.dtype}).",
+            )
+        centers = bin_centers.detach().to(device="cpu", dtype=torch.float32).clone()
+    else:
+        if isinstance(bin_centers, (str, bytes, bytearray)) or not isinstance(bin_centers, Sequence):
+            raise ConfigError(
+                f"{context}: 'bin_centers' must be a sequence of numbers, got {type(bin_centers).__name__}.",
+            )
+        if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in bin_centers):
+            raise ConfigError(f"{context}: 'bin_centers' entries must be finite numbers.")
+        centers = torch.tensor(list(bin_centers), dtype=torch.float32)
+
+    if centers.numel() < 2:
+        raise ConfigError(f"{context}: 'bin_centers' requires at least 2 bins, got {centers.numel()}.")
+    if not bool(torch.isfinite(centers).all()):
+        raise ConfigError(f"{context}: 'bin_centers' contains non-finite or float32-overflowing values.")
+    if not bool((centers[1:] > centers[:-1]).all()):
+        raise ConfigError(f"{context}: 'bin_centers' must be strictly increasing in float32 precision.")
+    return centers
+
+
+def expected_bin_value(logits: Tensor, bin_centers: Tensor) -> Tensor:
+    """Compute FP32 expected values from bin logits ``(..., K)`` and bin centers ``(K,)``.
+
+    Uses elementwise multiply + sum rather than ``@`` so ``torch.autocast`` cannot downcast the reduction.
+    """
+    centers = bin_centers.to(device=logits.device, dtype=torch.float32)
+    probabilities = logits.float().softmax(dim=-1)
+    return (probabilities * centers).sum(dim=-1)
+
+
+def _validate_binned_inputs(outputs: Tensor, targets: Tensor, num_bins: int, *, context: str) -> Tensor:
+    if outputs.ndim != 2 or outputs.shape[1] != num_bins:
+        raise DataError(f"{context}: expected outputs of shape (N, {num_bins}), got {tuple(outputs.shape)}.")
+    if targets.ndim != 1 or targets.shape[0] != outputs.shape[0]:
+        raise DataError(
+            f"{context}: expected 1D targets of shape ({outputs.shape[0]},), got {tuple(targets.shape)}.",
+        )
+    return targets.to(device=outputs.device, dtype=torch.float32)
+
+
+def _build_bin_edges(centers: Tensor, *, context: str = "HLGaussLoss") -> Tensor:
+    midpoints = 0.5 * (centers[:-1] + centers[1:])
+    left_edge = centers[0:1] - 0.5 * (centers[1:2] - centers[0:1])
+    right_edge = centers[-1:] + 0.5 * (centers[-1:] - centers[-2:-1])
+    edges = torch.cat([left_edge, midpoints, right_edge])
+    if not bool(torch.isfinite(edges).all() and (edges[1:] > edges[:-1]).all()):
+        raise ConfigError(f"{context}: 'bin_centers' cannot form finite strictly increasing bin edges in float32.")
+    return edges

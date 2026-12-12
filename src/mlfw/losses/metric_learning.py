@@ -15,70 +15,6 @@ from mlfw.losses.registry import loss_registry
 _COSINE_LIMIT = 1.0 - 1e-7
 
 
-def _validate_margin_and_scale(margin: float, scale: float, *, context: str) -> tuple[float, float]:
-    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin):
-        raise ConfigError(f"{context}: margin must be a finite number in [0, pi), got {margin!r}.")
-    if not 0.0 <= margin < math.pi:
-        raise ConfigError(f"{context}: margin must be in [0, pi), got {margin!r}.")
-    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0.0:
-        raise ConfigError(f"{context}: scale must be a finite positive number, got {scale!r}.")
-    return float(margin), float(scale)
-
-
-def _validate_positive_int(value: int, *, name: str, context: str, min_value: int = 1) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
-        raise ConfigError(f"{context}: '{name}' must be an integer >= {min_value}, got {value!r}.")
-    return value
-
-
-def _angular_margin_loss(
-    cosines: Tensor,
-    targets: Tensor,
-    *,
-    margin: float,
-    scale: float,
-    ignore_index: int | None,
-    context: str,
-) -> Tensor:
-    if targets.is_floating_point() or targets.ndim != 1:
-        raise DataError(
-            f"{context} requires 1D integer class indices, got shape {tuple(targets.shape)} and dtype {targets.dtype}. "
-            "Angular margin is undefined for soft targets from MixUp/CutMix/Mosaic.",
-        )
-    if cosines.ndim != 2 or cosines.shape[0] != targets.shape[0] or cosines.shape[1] < 2:
-        raise DataError(
-            f"{context} requires 2D cosines (B, C>=2) matching targets (B,), "
-            f"got {tuple(cosines.shape)} and {tuple(targets.shape)}.",
-        )
-
-    labels = targets.long()
-    if ignore_index is not None:
-        valid = labels != ignore_index
-        if not valid.any():
-            return (cosines * 0.0).sum()
-        if not valid.all():
-            cosines = cosines[valid]
-            labels = labels[valid]
-
-    # Run angle math in float32 with autocast disabled: in fp16/bf16 (1 - 1e-7) rounds to 1.0,
-    # making d/dx arccos(x) infinite and producing NaN gradients on converged samples.
-    with torch.autocast(device_type=cosines.device.type, enabled=False):
-        cosines_f32 = cosines.float()
-        rows = torch.arange(len(labels), device=cosines_f32.device)
-        target_cos = cosines_f32[rows, labels]
-        angles = target_cos.clamp(-_COSINE_LIMIT, _COSINE_LIMIT).arccos()
-        # Beyond pi - margin, cos(theta + margin) rises again; continue linearly from -1 with slope +1 in cos(theta)
-        # so the penalty stays continuous and strictly monotonic across the entire [0, pi) margin range.
-        pushed = torch.where(
-            angles + margin < math.pi,
-            (angles + margin).cos(),
-            target_cos + math.cos(margin) - 1.0,
-        )
-        penalized = cosines_f32.clone()
-        penalized[rows, labels] = pushed
-        return F.cross_entropy(penalized * scale, labels)
-
-
 @loss_registry.register("cosine_arcface")
 class CosineArcFaceLoss(nn.Module):
     """ArcFace angular-margin cross-entropy over pre-computed cosines (for ``CosineHead``).
@@ -167,3 +103,67 @@ class ArcFaceLoss(nn.Module):
             ignore_index=self.ignore_index,
             context="ArcFaceLoss",
         )
+
+
+def _validate_margin_and_scale(margin: float, scale: float, *, context: str) -> tuple[float, float]:
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin):
+        raise ConfigError(f"{context}: margin must be a finite number in [0, pi), got {margin!r}.")
+    if not 0.0 <= margin < math.pi:
+        raise ConfigError(f"{context}: margin must be in [0, pi), got {margin!r}.")
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0.0:
+        raise ConfigError(f"{context}: scale must be a finite positive number, got {scale!r}.")
+    return float(margin), float(scale)
+
+
+def _validate_positive_int(value: int, *, name: str, context: str, min_value: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        raise ConfigError(f"{context}: '{name}' must be an integer >= {min_value}, got {value!r}.")
+    return value
+
+
+def _angular_margin_loss(
+    cosines: Tensor,
+    targets: Tensor,
+    *,
+    margin: float,
+    scale: float,
+    ignore_index: int | None,
+    context: str,
+) -> Tensor:
+    if targets.is_floating_point() or targets.ndim != 1:
+        raise DataError(
+            f"{context} requires 1D integer class indices, got shape {tuple(targets.shape)} and dtype {targets.dtype}. "
+            "Angular margin is undefined for soft targets from MixUp/CutMix/Mosaic.",
+        )
+    if cosines.ndim != 2 or cosines.shape[0] != targets.shape[0] or cosines.shape[1] < 2:
+        raise DataError(
+            f"{context} requires 2D cosines (B, C>=2) matching targets (B,), "
+            f"got {tuple(cosines.shape)} and {tuple(targets.shape)}.",
+        )
+
+    labels = targets.long()
+    if ignore_index is not None:
+        valid = labels != ignore_index
+        if not valid.any():
+            return (cosines * 0.0).sum()
+        if not valid.all():
+            cosines = cosines[valid]
+            labels = labels[valid]
+
+    # Run angle math in float32 with autocast disabled: in fp16/bf16 (1 - 1e-7) rounds to 1.0,
+    # making d/dx arccos(x) infinite and producing NaN gradients on converged samples.
+    with torch.autocast(device_type=cosines.device.type, enabled=False):
+        cosines_f32 = cosines.float()
+        rows = torch.arange(len(labels), device=cosines_f32.device)
+        target_cos = cosines_f32[rows, labels]
+        angles = target_cos.clamp(-_COSINE_LIMIT, _COSINE_LIMIT).arccos()
+        # Beyond pi - margin, cos(theta + margin) rises again; continue linearly from -1 with slope +1 in cos(theta)
+        # so the penalty stays continuous and strictly monotonic across the entire [0, pi) margin range.
+        pushed = torch.where(
+            angles + margin < math.pi,
+            (angles + margin).cos(),
+            target_cos + math.cos(margin) - 1.0,
+        )
+        penalized = cosines_f32.clone()
+        penalized[rows, labels] = pushed
+        return F.cross_entropy(penalized * scale, labels)

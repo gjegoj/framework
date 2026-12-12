@@ -21,15 +21,15 @@ from mlfw.tasks import MetricLearningTask
 
 def test_metric_learning_task_open_set_train_val_and_normalized_predictions() -> None:
     info = TargetInfo(name="identity", classes=("p0", "p1", "p2", "p3"), open_set=True)
-    task = MetricLearningTask(name="identity", target_info=info, embedding_dim=12)
+    task = MetricLearningTask(info, embedding_dim=12)
 
     assert CATALOG.registry("tasks").get("metric_learning") is MetricLearningTask
     assert isinstance(task.loss, ArcFaceLoss)
-    assert task.prediction_info(info) == TensorInfo(layout=Layout.GLOBAL, channels=12)
-    assert task.loss_context(info) == {"num_classes": 4, "embedding_dim": 12}
+    assert task.prediction_info == TensorInfo(layout=Layout.GLOBAL, channels=12)
+    assert task.loss_context() == {"num_classes": 4, "embedding_dim": 12}
 
     embeddings = torch.randn(4, 12, requires_grad=True)
-    train_batch = Batch(inputs={}, targets={"identity": torch.tensor([0, 1, 2, 3])})
+    train_batch = Batch(inputs={}, size=4, targets={"identity": torch.tensor([0, 1, 2, 3])})
     train_out = ModelOutput(outputs={"identity": embeddings})
 
     train_res = task.compute(train_out, train_batch, Stage.TRAIN)
@@ -38,7 +38,7 @@ def test_metric_learning_task_open_set_train_val_and_normalized_predictions() ->
     assert task.loss.prototypes.grad is not None
 
     # Open-set validation/test carry unseen IDs >= num_train_classes -> returns 0 loss without IndexError.
-    val_batch = Batch(inputs={}, targets={"identity": torch.tensor([4, 4, 5, 5])})
+    val_batch = Batch(inputs={}, size=4, targets={"identity": torch.tensor([4, 4, 5, 5])})
     val_res = task.compute(train_out, val_batch, Stage.VAL)
     assert val_res.loss.item() == 0.0
 
@@ -56,10 +56,10 @@ def test_metric_learning_task_open_set_train_val_and_normalized_predictions() ->
 
 def test_metric_learning_task_closed_set_loss_and_ignore_index_filtering() -> None:
     info = TargetInfo(name="identity", classes=("c0", "c1", "c2"), ignore_index=-100, open_set=False)
-    task = MetricLearningTask(name="identity", target_info=info, embedding_dim=8)
+    task = MetricLearningTask(info, embedding_dim=8)
 
     embeddings = torch.randn(4, 8, requires_grad=True)
-    batch = Batch(inputs={}, targets={"identity": torch.tensor([0, 1, -100, 2])})
+    batch = Batch(inputs={}, size=4, targets={"identity": torch.tensor([0, 1, -100, 2])})
     output = ModelOutput(outputs={"identity": embeddings})
 
     # Closed-set validation computes real ArcFace loss (ignoring -100).
@@ -72,29 +72,28 @@ def test_metric_learning_task_closed_set_loss_and_ignore_index_filtering() -> No
     assert pair[0].shape == (3, 8)
     assert pair[1].tolist() == [0, 1, 2]
 
-    all_ignored = Batch(inputs={}, targets={"identity": torch.tensor([-100, -100, -100, -100])})
+    all_ignored = Batch(inputs={}, size=4, targets={"identity": torch.tensor([-100, -100, -100, -100])})
     assert task.metric_inputs(output, all_ignored, Stage.VAL) is None
 
 
 def test_metric_learning_task_validation_errors() -> None:
     valid_info = TargetInfo(name="id", classes=("a", "b"), open_set=True)
     with pytest.raises(ConfigError, match="embedding_dim"):
-        MetricLearningTask(name="id", target_info=valid_info, embedding_dim=0)
+        MetricLearningTask(valid_info, embedding_dim=0)
     with pytest.raises(ConfigError, match="embedding_dim"):
-        MetricLearningTask(name="id", target_info=valid_info, embedding_dim=True)
+        MetricLearningTask(valid_info, embedding_dim=True)
     with pytest.raises(ConfigError, match="global"):
         MetricLearningTask(
-            name="id",
-            target_info=TargetInfo(name="id", classes=("a", "b"), geometry=Geometry.MASK),
+            TargetInfo(name="id", classes=("a", "b"), geometry=Geometry.MASK),
             embedding_dim=8,
         )
     with pytest.raises(ConfigError, match="at least 2 identities"):
-        MetricLearningTask(name="id", target_info=TargetInfo(name="id", num_outputs=4), embedding_dim=8)
+        MetricLearningTask(TargetInfo(name="id", num_outputs=4), embedding_dim=8)
 
-    task = MetricLearningTask(name="id", target_info=valid_info, embedding_dim=8)
+    task = MetricLearningTask(valid_info, embedding_dim=8)
     with pytest.raises(ModelError, match=r"\(B, 8\)"):
         task.compute(
             ModelOutput(outputs={"id": torch.zeros(2, 4)}),
-            Batch(inputs={}, targets={"id": torch.tensor([0, 1])}),
+            Batch(inputs={}, size=2, targets={"id": torch.tensor([0, 1])}),
             Stage.TRAIN,
         )

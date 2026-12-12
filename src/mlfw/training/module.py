@@ -82,8 +82,8 @@ class TrainingModule(lightning.LightningModule):
         metrics: Mapping[str, TaskMetricGroups] | None = None,
     ) -> None:
         super().__init__()
-        if not tasks:
-            raise ConfigError("TrainingModule requires at least one task.")
+        if not any(task.weight > 0 for task in tasks.values()):
+            raise ConfigError("TrainingModule requires at least one task with positive weight.")
         self.model = model
         self.tasks = _as_module_dict(tasks, label="task")
 
@@ -115,9 +115,7 @@ class TrainingModule(lightning.LightningModule):
 
     def _shared_step(self, batch: Batch, stage: Stage) -> Tensor:
         model_output = cast(ModelOutput, self.model(batch.inputs))
-        log_kwargs: dict[str, Any] = {"on_step": False, "on_epoch": True}
-        if batch.size is not None:
-            log_kwargs["batch_size"] = len(batch)
+        log_kwargs: dict[str, Any] = {"on_step": False, "on_epoch": True, "batch_size": len(batch)}
 
         total: Tensor | None = None
         for name, module in self.tasks.items():

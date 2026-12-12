@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from PIL import Image
 
-from mlfw.core import CATALOG, ConfigError, DataError, Geometry, Modality, Sample, Stage
+from mlfw.core import CATALOG, ConfigError, DataError, Geometry, Modality, Sample, Stage, TargetInfo
 from mlfw.data import (
     IdentityEncoder,
     ImageEncoder,
@@ -50,6 +50,24 @@ def test_bootstrap_registers_data_categories_in_catalog() -> None:
     categories = set(CATALOG.categories())
     assert {"sources", "splits", "inputs", "samplers"}.issubset(categories)
     assert sampler_registry.get("weighted") is WeightedClassSampler
+
+
+@pytest.mark.parametrize("info", [TargetInfo("wrong"), TargetInfo("species", has_target=False)])
+def test_fitted_encoder_must_describe_the_declared_target(
+    make_image_dataset: Callable[[list[str]], tuple[Path, Path]], info: TargetInfo
+) -> None:
+    class BrokenEncoder(LabelEncoder):
+        def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
+            return info
+
+    path, root = make_image_dataset(["cat", "dog"] * 5)
+    with pytest.raises(ConfigError, match=r"species.*TargetInfo"):
+        prepare_table_data(
+            TableSource(path),
+            inputs={"image": ImageEncoder("img", root_dir=root)},
+            targets={"species": BrokenEncoder("species", "label", classes=["cat", "dog"])},
+            split=RandomSplit(val_size=0.2, seed=42),
+        )
 
 
 def test_prepare_table_data_discovers_metadata_and_builds_split_datasets(

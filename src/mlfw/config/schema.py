@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StrictFloat,
     StrictInt,
     ValidationError,
@@ -20,6 +21,7 @@ from pydantic import (
 
 from mlfw.config.instantiate import ComponentConfig, validate_component
 from mlfw.config.loader import load_raw_config
+from mlfw.core.entities import normalize_input_names
 from mlfw.core.errors import ConfigError
 from mlfw.core.registry import CATALOG, ComponentCatalog, Registry
 from mlfw.core.taxonomy import Category, Stage
@@ -74,6 +76,7 @@ class LoaderConfig(ForwardSection):
     batch_size: int = Field(default=32, ge=1, description="Number of samples per mini-batch.")
     num_workers: int = Field(default=4, ge=0, description="Subprocess worker count for data loading.")
     pin_memory: bool = Field(default=True, description="Copy tensors into pinned host memory before GPU transfer.")
+    drop_last: StrictBool = Field(default=False, description="Drop the last incomplete batch during training only.")
     sampler: ComponentConfig | None = Field(default=None, description="Optional custom sampler component.")
 
     def dataloader_kwargs(self) -> dict[str, Any]:
@@ -82,6 +85,7 @@ class LoaderConfig(ForwardSection):
             "batch_size": self.batch_size,
             "num_workers": self.num_workers,
             "pin_memory": self.pin_memory,
+            "drop_last": self.drop_last,
             **self.params(),
         }
 
@@ -132,18 +136,39 @@ class TransformsConfig(BaseModel):
 class ModelConfig(ComponentConfig):
     """Model declaration with extra options forwarded to the underlying model constructor."""
 
+    model_config = ConfigDict(validate_assignment=True)
+
     features: dict[str, str] = Field(
         default_factory=dict,
         description="Named intermediate module hooks (`feature_name -> module.path`).",
     )
-    input_name: str | None = Field(
+    inputs: str | Sequence[str] | None = Field(
         default=None,
-        description="Explicit dataset image input name for single-image models with multiple image streams.",
+        description="One image key or an ordered sequence of keys. Omit to use the only image input.",
     )
     projection: ComponentConfig | None = Field(
         default=None,
         description="Optional shared projection (`pooled -> embedding`) component.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_inputs(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        for key in ("input_name", "input_names"):
+            if key in data:
+                raise ValueError(f"model.{key} was removed. Use model.inputs instead.")
+        if data.get("inputs") is not None:
+            normalize_input_names(data["inputs"], field="model.inputs")
+        return data
+
+    @property
+    def grouped_inputs(self) -> Sequence[str] | None:
+        """Only multiple selected keys form an ordered group, regardless of YAML spelling."""
+        if self.inputs is None or isinstance(self.inputs, str) or len(self.inputs) < 2:
+            return None
+        return self.inputs
 
 
 class HeadConfig(ComponentConfig):
@@ -202,7 +227,9 @@ class TaskConfig(ComponentConfig):
         default=None,
         description="Target encoder component; null for self-supervised tasks.",
     )
-    weight: float = Field(default=1.0, ge=0.0, description="Scalar loss weight in multi-task summation.")
+    weight: StrictFloat = Field(
+        default=1.0, ge=0.0, allow_inf_nan=False, description="Scalar loss weight in multi-task summation."
+    )
     lr: float | None = Field(default=None, gt=0.0, description="Optional per-task learning rate override.")
     head: HeadConfig | None = Field(default=None, description="Optional task head override.")
     loss: ComponentConfig | dict[str, LossTermConfig] | None = Field(

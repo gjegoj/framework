@@ -24,6 +24,7 @@ from mlfw.core import (
     Geometry,
     Modality,
     TargetInfo,
+    normalize_input_names,
 )
 from mlfw.transforms.registry import transform_registry
 
@@ -42,25 +43,6 @@ def _validate_probability(probability: float, *, context: str) -> float:
     if not _is_finite_number(probability) or not 0.0 <= probability <= 1.0:
         raise ConfigError(f"{context}: 'p' must be in [0, 1], got {probability!r}.")
     return float(probability)
-
-
-def _normalize_inputs(inputs: str | Sequence[str] | None, *, context: str) -> tuple[str, ...] | None:
-    if inputs is None:
-        return None
-    if isinstance(inputs, str):
-        names: tuple[str, ...] = (inputs,)
-    elif isinstance(inputs, Sequence) and not isinstance(inputs, (bytes, bytearray)):
-        names = tuple(inputs)
-    else:
-        raise ConfigError(f"{context}: expected string or sequence for 'inputs', got {type(inputs).__name__}.")
-    if not names:
-        raise ConfigError(f"{context}: 'inputs' cannot be empty.")
-    for name in names:
-        if not isinstance(name, str) or not name.strip():
-            raise ConfigError(f"{context}: 'inputs' must contain non-empty strings, got {name!r}.")
-    if len(set(names)) != len(names):
-        raise ConfigError(f"{context}: duplicate names in 'inputs': {list(names)}.")
-    return names
 
 
 def _blend_rolled(tensor: Tensor, weights: Sequence[float]) -> Tensor:
@@ -135,7 +117,7 @@ class _BatchMix(BatchTransformPipeline):
     def __init__(self, p: float = 1.0, inputs: str | Sequence[str] | None = None) -> None:
         self._context = type(self).__name__
         self.p = _validate_probability(p, context=self._context)
-        self.inputs = _normalize_inputs(inputs, context=self._context)
+        self.inputs = normalize_input_names(inputs, field=f"{self._context}.inputs") if inputs is not None else None
         self._targets: dict[str, TargetInfo] | None = None
 
     def resolve_targets(self, dataset_info: DatasetInfo) -> Self:
@@ -214,9 +196,9 @@ class _BatchMix(BatchTransformPipeline):
         mixed_targets = self._mix_targets(batch, images, self._targets, plan)
         return Batch(
             inputs={**batch.inputs, **mixed_inputs},
+            size=batch.size,
             targets={**batch.targets, **mixed_targets},
             meta=batch.meta,
-            size=batch.size,
         )
 
     def _get_images(self, batch: Batch, input_names: tuple[str, ...]) -> dict[str, Tensor]:

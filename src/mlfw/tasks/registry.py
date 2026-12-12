@@ -11,5 +11,5 @@ if TYPE_CHECKING:
 
 task_registry: Registry[Task] = CATALOG.registry(
     Category.TASKS,
-    injected_params=("name", "weight", "target_info"),
+    injected_params=("target_info", "weight"),
 )

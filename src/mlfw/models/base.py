@@ -1,14 +1,24 @@
 """Model extension point and routing of public features to independent heads."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
+import torch
 from torch import Tensor, nn
 
-from mlfw.core import ConfigError, InputInfo, Layout, Modality, ModelError, ModelOutput, TensorInfo
+from mlfw.core import (
+    ConfigError,
+    InputInfo,
+    Layout,
+    Modality,
+    ModelError,
+    ModelOutput,
+    TensorInfo,
+    normalize_input_names,
+)
 from mlfw.models.features import FeatureHooks
 from mlfw.models.heads import Head, LinearHead
 
@@ -62,11 +72,13 @@ class Model(nn.Module, ABC):
     def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
         """Run the backbone over `inputs` and return native features keyed by name."""
 
-    def resolve_inputs(self, inputs: Mapping[str, InputInfo], input_name: str | None = None) -> None:
+    def resolve_inputs(
+        self, available_inputs: Mapping[str, InputInfo], inputs: str | Sequence[str] | None = None
+    ) -> None:
         """Validate or select dataset input streams before feature and head assembly."""
-        del inputs
-        if input_name is not None:
-            raise ConfigError(f"model.input_name is not supported by {type(self).__name__}.")
+        del available_inputs
+        if inputs is not None:
+            raise ConfigError(f"model.inputs is not supported by {type(self).__name__}.")
 
     def default_head(self, source: str, prediction: TensorInfo, in_features: int) -> Head:
         """Build the default prediction head when a task does not declare one explicitly."""
@@ -220,25 +232,103 @@ class Model(nn.Module, ABC):
         return selected
 
 
+def _image_tensor(inputs: Mapping[str, Any], key: str) -> Tensor:
+    image = inputs.get(key)
+    if not isinstance(image, Tensor):
+        raise ModelError(f"Expected a Tensor input named '{key}', got {type(image).__name__}. Inputs: {list(inputs)}.")
+    return image
+
+
+def _stack_images(inputs: Mapping[str, Any], names: tuple[str, ...]) -> Tensor:
+    images = [_image_tensor(inputs, key) for key in names]
+    first = images[0]
+    for key, image in zip(names, images, strict=True):
+        if image.ndim != 4 or not image.is_floating_point():
+            raise ModelError(
+                f"Expected floating-point [B, C, H, W] for '{key}', got shape {tuple(image.shape)} ({image.dtype})."
+            )
+        if image.shape != first.shape or image.dtype != first.dtype or image.device != first.device:
+            raise ModelError(
+                f"Input '{key}' ({tuple(image.shape)}, {image.dtype}, {image.device}) does not match "
+                f"'{names[0]}' ({tuple(first.shape)}, {first.dtype}, {first.device})."
+            )
+    # CPU autocast cannot promote FP16 inputs under BF16. Stacking must preserve their dtype.
+    with torch.autocast(device_type=first.device.type, enabled=False):
+        return torch.stack(images, dim=1)
+
+
 class ImageModel(Model):
-    """Select the configured image input for an image-only library model."""
+    """Run one image encoder over individual images, stacked views or ordered image inputs."""
 
-    input_name = "image"
+    inputs: tuple[str, ...] = ("image",)
+    views: int = 1
 
-    def resolve_inputs(self, inputs: Mapping[str, InputInfo], input_name: str | None = None) -> None:
-        """Resolve which dataset image stream feeds this single-image model."""
-        images = [key for key, info in inputs.items() if info.modality == Modality.IMAGE]
-        selected = input_name
-        if selected is None and len(images) == 1:
-            selected = images[0]
-        if selected is None or selected not in images:
-            raise ConfigError(f"model.input_name must select an image from {images}, got {selected!r}.")
-        self.input_name = selected
+    def resolve_inputs(
+        self,
+        available_inputs: Mapping[str, InputInfo],
+        inputs: str | Sequence[str] | None = None,
+        *,
+        views: int = 1,
+    ) -> None:
+        """Select image streams in the order expected by the loss.
+
+        Args:
+            available_inputs (Mapping[str, InputInfo]): Dataset input metadata.
+            inputs (str | Sequence[str] | None): One key or ordered keys. Defaults to the only image stream.
+            views (int): Number of draws stacked per row of a single stream.
+        """
+        images = [key for key, info in available_inputs.items() if info.modality == Modality.IMAGE]
+        if inputs is None:
+            if len(images) != 1:
+                raise ConfigError(f"Set model.inputs to select an image from {images}.")
+            names = tuple(images)
+        else:
+            names = normalize_input_names(inputs, field="model.inputs")
+        if type(views) is not int or views < 1:
+            raise ConfigError(f"views must be a positive integer, got {views!r}.")
+        if len(names) == 1:
+            if names[0] not in images:
+                raise ConfigError(f"model.inputs must select an image from {images}, got {names[0]!r}.")
+        elif views != 1:
+            raise ConfigError("Multiple model.inputs cannot be combined with repeated views.")
+        elif set(names) != set(images):
+            raise ConfigError(f"model.inputs must cover all declared images {images}, got {list(names)}.")
+
+        self.inputs = names
+        self.views = views
+
+    def forward(self, inputs: Mapping[str, Any]) -> ModelOutput:
+        """Restore dataset rows after the heads, leaving intermediate activations per image."""
+        result = super().forward(inputs)
+        count = len(self.inputs) * self.views
+        if count == 1:
+            return result
+
+        rows = inputs[self.inputs[0]].shape[0]
+        grouped = {}
+        for name, output in result.outputs.items():
+            if (
+                not isinstance(output, Tensor)
+                or not output.is_floating_point()
+                or output.ndim != 2
+                or output.shape[0] != rows * count
+            ):
+                raise ModelError(
+                    f"Head '{name}' must return floating-point [{rows * count}, D] for {rows} groups of {count}."
+                )
+            grouped[name] = output.unflatten(0, (rows, count))
+        return replace(result, outputs=grouped)
 
     def _image(self, inputs: Mapping[str, Any]) -> Tensor:
-        image = inputs.get(self.input_name)
-        if not isinstance(image, Tensor):
+        if len(self.inputs) > 1:
+            return _stack_images(inputs, self.inputs).flatten(0, 1)
+        key = self.inputs[0]
+        image = _image_tensor(inputs, key)
+        if self.views == 1:
+            return image
+        if image.ndim != 5 or not image.is_floating_point() or image.shape[1] != self.views:
             raise ModelError(
-                f"{type(self).__name__} expects a Tensor input named '{self.input_name}', got {list(inputs)}."
+                f"Expected floating-point [B, {self.views}, C, H, W] tensor for '{key}', "
+                f"got shape {tuple(image.shape)} ({image.dtype})."
             )
-        return image
+        return image.flatten(0, 1)

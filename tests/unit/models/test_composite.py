@@ -9,8 +9,8 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from mlfw.core import ConfigError, Layout, ModelError, TensorInfo
-from mlfw.models.base import Model
+from mlfw.core import ConfigError, InputInfo, Layout, Modality, ModelError, TensorInfo
+from mlfw.models.base import ImageModel, Model
 from mlfw.models.heads import ConvHead, Head, LinearHead, MLPHead
 
 
@@ -369,3 +369,189 @@ def test_overlapping_forwards_capture_only_their_own_activations() -> None:
 
     for batch, result in zip(batches, results, strict=True):
         torch.testing.assert_close(result.features["merged"], batch["offset"])
+
+
+class _CountingImageModel(ImageModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.encoder = nn.Conv2d(1, 1, kernel_size=1, bias=False)
+        nn.init.ones_(self.encoder.weight)
+        self.encoder_calls = 0
+        head = LinearHead(1, 1)
+        nn.init.ones_(head.fc.weight)
+        nn.init.zeros_(head.fc.bias)
+        self.add_head("task", "embedding", head)
+
+    @property
+    def feature_info(self) -> Mapping[str, TensorInfo]:
+        return {"pooled": TensorInfo(channels=1, layout=Layout.GLOBAL)}
+
+    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
+        self.encoder_calls += 1
+        encoded = self.encoder(self._image(inputs))
+        return {"pooled": encoded.mean(dim=(2, 3))}
+
+
+def _images(*names: str) -> dict[str, InputInfo]:
+    return {name: InputInfo(name, Modality.IMAGE) for name in names}
+
+
+@pytest.mark.parametrize("single", ["right", ["right"]])
+def test_image_model_resolves_each_layout_in_one_call(single: str | list[str]) -> None:
+    model = _CountingImageModel()
+    pair = _images("left", "right")
+    left = torch.tensor([[[[1.0]]], [[[3.0]]]])
+    right = left + 1
+
+    model.resolve_inputs(pair, inputs=["right", "left"])
+    result = model({"left": left, "right": right})
+    torch.testing.assert_close(result.outputs["task"], torch.tensor([[[2.0], [1.0]], [[4.0], [3.0]]]))
+
+    model.resolve_inputs(_images("photo"), views=2)
+    result = model({"photo": torch.stack((left, right), dim=1)})
+    torch.testing.assert_close(result.outputs["task"], torch.tensor([[[1.0], [2.0]], [[3.0], [4.0]]]))
+
+    model.resolve_inputs(pair, inputs=single)
+    result = model({"right": right})
+    torch.testing.assert_close(result.outputs["task"], torch.tensor([[2.0], [4.0]]))
+    assert model.encoder_calls == 3
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({}, r"model\.inputs.*a.*b"),
+        ({"inputs": ("a", "b"), "views": 2}, "views"),
+        ({"inputs": ("b", "missing")}, "missing"),
+        ({"inputs": ("a", "text")}, "text"),
+        ({"inputs": "text"}, "text"),
+        ({"inputs": ("a", "b", "b")}, "duplicate"),
+        ({"inputs": {"a", "b"}}, "sequence"),
+        ({"inputs": {"a": 1, "b": 2}}, "sequence"),
+        ({"inputs": 42}, "sequence"),
+        ({"inputs": []}, "empty"),
+        ({"inputs": " "}, "empty"),
+        ({"inputs": "a", "views": True}, "views"),
+        ({"inputs": "b", "views": 0}, "views"),
+    ],
+)
+def test_failed_image_selection_preserves_the_previous_views(options: dict[str, Any], match: str) -> None:
+    model = _CountingImageModel()
+    model.resolve_inputs(_images("photo"), views=2)
+    inputs = _images("a", "b")
+    inputs["text"] = InputInfo("text", Modality.TEXT)
+    with pytest.raises(ConfigError, match=match):
+        model.resolve_inputs(inputs, **options)
+
+    result = model({"photo": torch.tensor([1.0, 2.0]).reshape(1, 2, 1, 1, 1)})
+    torch.testing.assert_close(result.outputs["task"], torch.tensor([[[1.0], [2.0]]]))
+
+
+def test_image_model_named_inputs_preserve_row_order_gradients_and_state_dict() -> None:
+    model = _CountingImageModel()
+    state_keys_before = set(model.state_dict())
+    names = ("anchor", "positive", "negative")
+    model.resolve_inputs(_images(*names), inputs=names)
+    assert set(model.state_dict()) == state_keys_before
+
+    anchor = torch.tensor([[[[1.0]]], [[[4.0]]]], requires_grad=True)
+    positive = torch.tensor([[[[2.0]]], [[[5.0]]]], requires_grad=True)
+    negative = torch.tensor([[[[3.0]]], [[[6.0]]]], requires_grad=True)
+    result = model({"negative": negative, "anchor": anchor, "positive": positive})
+
+    assert model.encoder_calls == 1
+    expected = torch.tensor([[1.0], [2.0], [3.0], [4.0], [5.0], [6.0]])
+    assert state_keys_before
+    torch.testing.assert_close(result.features["embedding"], expected, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(result.outputs["task"], expected.view(2, 3, 1), rtol=0.0, atol=0.0)
+    result.outputs["task"].sum().backward()
+    for tensor in (anchor, positive, negative):
+        assert tensor.grad is not None and torch.all(tensor.grad == 1.0)
+
+
+def test_image_model_stacked_views_preserve_row_order_and_gradients() -> None:
+    model = _CountingImageModel()
+    state_keys_before = set(model.state_dict())
+    model.resolve_inputs(_images("photo"), inputs="photo", views=2)
+    assert set(model.state_dict()) == state_keys_before
+
+    stacked = torch.tensor([[[[[1.0]]], [[[2.0]]]], [[[[3.0]]], [[[4.0]]]]], requires_grad=True)
+    result = model({"photo": stacked})
+
+    assert model.encoder_calls == 1
+    expected = torch.tensor([[1.0], [2.0], [3.0], [4.0]])
+    assert state_keys_before
+    torch.testing.assert_close(result.features["embedding"], expected, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(result.outputs["task"], expected.view(2, 2, 1), rtol=0.0, atol=0.0)
+    result.outputs["task"].sum().backward()
+    assert stacked.grad is not None and torch.all(stacked.grad == 1.0)
+
+
+def test_grouped_model_cannot_silently_drop_an_image() -> None:
+    model = _CountingImageModel()
+    with pytest.raises(ConfigError, match=r"model\.inputs.*negative"):
+        model.resolve_inputs(_images("anchor", "positive", "negative"), inputs=["anchor", "positive"])
+
+
+@pytest.mark.parametrize(
+    ("positive", "match"),
+    [
+        (torch.zeros(2, 1, 6, 6), "positive.*does not match.*anchor"),
+        (torch.zeros(2, 1, 4, 4, dtype=torch.float64), "positive.*does not match.*anchor"),
+        (torch.zeros(2, 1, 4, 4, device="meta"), "positive.*does not match.*anchor"),
+        (torch.zeros(2, 1, 4, 4, dtype=torch.uint8), "floating-point.*positive"),
+        (torch.zeros(2, 4, 4), "floating-point.*positive"),
+    ],
+)
+def test_named_images_identify_the_incompatible_input(positive: Tensor, match: str) -> None:
+    model = _CountingImageModel()
+    names = ("anchor", "positive", "negative")
+    model.resolve_inputs(_images(*names), inputs=names)
+    image = torch.zeros(2, 1, 4, 4)
+    with pytest.raises(ModelError, match=match):
+        model({"anchor": image, "positive": positive, "negative": image})
+
+
+def test_named_images_require_floating_point_even_when_dtypes_match() -> None:
+    model = _CountingImageModel()
+    names = ("anchor", "positive", "negative")
+    model.resolve_inputs(_images(*names), inputs=names)
+    image = torch.zeros(2, 1, 4, 4, dtype=torch.uint8)
+    with pytest.raises(ModelError, match=r"floating-point.*anchor"):
+        model({"anchor": image, "positive": image, "negative": image})
+
+
+def test_stacked_views_require_the_configured_count() -> None:
+    views_model = _CountingImageModel()
+    views_model.resolve_inputs(_images("photo"), inputs=["photo"], views=2)
+    with pytest.raises(ModelError, match=r"\[B, 2, C, H, W\]"):
+        views_model({"photo": torch.zeros(2, 3, 1, 4, 4)})
+
+
+def test_resolving_single_image_after_grouping_restores_ordinary_predictions() -> None:
+    model = _CountingImageModel()
+    model.resolve_inputs(_images("a", "b"), inputs=("a", "b"))
+    model.resolve_inputs(_images("photo"))
+    torch.testing.assert_close(model({"photo": torch.ones(2, 1, 1, 1)}).outputs["task"], torch.ones(2, 1))
+
+
+@pytest.mark.parametrize("bad_output", [torch.zeros(2, 1), torch.zeros(4), torch.zeros(4, 1, dtype=torch.long)])
+def test_grouped_model_rejects_malformed_flat_head_output(bad_output: Tensor) -> None:
+    class BrokenHead(nn.Module):
+        def forward(self, inputs: Tensor) -> Tensor:
+            return bad_output
+
+    model = _CountingImageModel()
+    model.resolve_inputs(_images("image"), views=2)
+    model.heads["task"] = BrokenHead()
+    with pytest.raises(ModelError, match="task"):
+        model({"image": torch.ones(2, 2, 1, 1, 1)})
+
+
+def test_named_fp16_inputs_keep_dtype_when_stacked_under_bfloat16_autocast() -> None:
+    model = _CountingImageModel()
+    model.resolve_inputs(_images("a", "b"), inputs=("a", "b"))
+    inputs = {"a": torch.ones(2, 1, 1, 1, dtype=torch.float16), "b": torch.zeros(2, 1, 1, 1, dtype=torch.float16)}
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        predictions = model(inputs).outputs["task"]
+    torch.testing.assert_close(predictions, torch.tensor([[[1.0], [0.0]], [[1.0], [0.0]]], dtype=torch.bfloat16))

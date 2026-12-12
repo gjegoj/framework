@@ -1,10 +1,62 @@
 # AGENTS.md
 
-Working agreement and core architectural principles for agents contributing to this repository.
+Working agreement for this repository. Use the design principles to weigh trade-offs. Keep ownership,
+dependency boundaries, and verification requirements intact.
 
-## Commands
+## Before changing code
 
-Run verification through these `Makefile` targets so flags stay consistent with pre-commit and CI:
+- **Trace a real use case** from YAML or a Python call to the result. Read sibling implementations, tests, and
+  relevant entries in `BACKLOG.md`. Identify what must keep working.
+- **Rethink legacy behavior.** When rebuilding a feature, inspect it on `main`. Recover the user need, check which
+  constraints still apply, and explain any behavior you propose to drop or defer.
+- **Agree on architecture.** Explain meaningful trade-offs, recommend an approach, and wait for the owner's go-ahead
+  on architectural decisions. Resolve routine details within the agreed scope.
+- **Verify review feedback** against the current code or a focused experiment in `.venv`. Prioritize silent changes
+  to results, broken contracts, and genuine simplifications. Explain which suggestions you would skip and why.
+
+## Design for the people using the framework
+
+- **Prefer the simplest design that covers today's use cases.** Each new option or abstraction needs a current
+  consumer and a test. Record worthwhile deferred ideas in `BACKLOG.md` in English with a date. Mark completed
+  entries `(DONE)`.
+- **Make user choices explicit.** Use one familiar domain name from YAML to Python. Derive shared facts once.
+  When order affects meaning, declare it explicitly. Avoid guessing roles from project-specific names.
+- **Keep related decisions together.** Group code that changes for the same reason. Split modules when responsibilities
+  diverge. A little repetition is fine when similar code expresses independent rules.
+- **Make extension points discoverable.** A data scientist should be able to implement an existing contract from its
+  public interface and a nearby example. If each implementation needs a new branch in a shared caller, reconsider
+  which component owns the decision.
+- **Reuse what fits.** Use library primitives directly when they satisfy the contract. An adapter or abstraction
+  should resolve a real mismatch, enforce a shared invariant, or hide complexity from callers. Avoid pass-through
+  wrappers and hidden dependencies.
+- **Follow local conventions.** Match sibling APIs, error types, and test style. Use concise Google-style docstrings
+  for intent and non-obvious contracts, with typed arguments (`arg (type)`, `| None`) and a 120-character line limit.
+
+## Architecture and ML correctness
+
+- **Respect [layer and import rules](tests/test_layering.py).** Dependencies point toward `src/mlfw/core/`, which has
+  no third-party runtime imports. Keep `config/` independent of ML libraries. Use `pipeline/` to wire components
+  and check constraints that require knowledge of the assembled experiment.
+- **Validate where the facts become available.** Reject invalid configuration before training. Check data and model
+  outputs at their boundaries. Trust established invariants downstream. Use [framework errors](src/mlfw/core/errors.py)
+  to identify the component, what it expected, and what it received.
+- **Check meaning as well as shape.** Compatible tensors can encode different targets, roles, or units. Verify that
+  configured choices reach their consumers and that the intended examples contribute with the intended weights.
+- **Protect numerics and state.** Check sensitive calculations and gradients under mixed precision. Keep recomputable
+  caches out of checkpoints. Avoid unnecessary copies and device-to-host synchronization in hot paths. Measure
+  performance trade-offs on representative workloads before adding complexity.
+
+## Verification
+
+- Work in small, reviewable increments. Test public behavior against concrete expectations. Verify new tests fail
+  for the intended reason before implementation or under a deliberate regression.
+- Keep unit tests fast and isolated from network and heavy I/O. Use focused end-to-end tests for interactions
+  between components. Never weaken assertions or add ignores to get a green run.
+- Finish each increment with `.venv/bin/ruff check`, `.venv/bin/ruff format --check`, and `make check`.
+  Report exact results and failures verbatim, summarize changes, and state what remains unverified.
+  Claim completion only after verification passes.
+
+Use the Makefile targets to keep flags consistent with CI.
 
 ```bash
 make install      # sync dependencies via uv
@@ -17,34 +69,10 @@ make check        # typecheck + full test suite
 make pre-commit   # run all pre-commit hooks across tracked files
 ```
 
-`pre-commit` only inspects tracked files; stage new files before running it.
-
-## Workflow
-
-- **Understand before changing:** read the existing code, name what is wrong and why, propose trade-offs honestly, and wait for the owner's go-ahead on architectural decisions.
-- **Work in small, reviewable steps:** finish each increment with a green gate (`ruff`, `mypy`, `pytest`) and a concise report of what changed and what remains.
-- **Rethink rather than transcribe:** legacy code or external references define the *problem*, not the implementation. Re-derive each piece cleanly in this codebase's terms.
-- **Nothing without a consumer:** introduce a class, protocol, field, or config option only alongside the code that uses it and the test that pins it. Record valid deferred ideas in `BACKLOG.md` (in English, dated) instead of adding speculative code.
-- **Measure instead of assuming:** settle library behavior, API signatures, and edge cases with a quick experiment before building on them.
-
-## Architecture and design
-
-- **Dependency rule:** dependencies point inward toward `src/mlfw/core/`. Configuration (`src/mlfw/config/`) stays independent of ML frameworks; third-party libraries live behind narrow boundaries inside their own capability packages; the composition root (`src/mlfw/pipeline/`) wires concrete parts together.
-- **Reuse before wrapping:** use standard library, PyTorch, TorchMetrics, Albumentations, and timm primitives directly via registry lookup and module fallbacks. Add a custom class or base class only when it provides real shared logic or behavior the library lacks — never write pass-through wrappers.
-- **Deep, cohesive modules:** favor deep modules with simple interfaces over shallow class hierarchies. Split distinct entities into focused files so extending the framework means adding a file rather than growing a monolith.
-- **Explicit over implicit:** declare every transform and training choice explicitly, derive shared facts once (never duplicate them across config sections), and fail fast at construction time with actionable messages using the framework's core error hierarchy rather than leaking raw stdlib or library exceptions.
-- **Validate at boundaries:** enforce config and data invariants centrally at entry points (config schema, encoders, composition root), and trust internal contracts downstream instead of scattering redundant format or range checks.
-- **Idiomatic Python:** prefer `Protocol` for external-library and structural contracts, use `ABC` for framework-owned extension points (e.g., `DataSource`, `SplitStrategy`, `ExperimentTracker`), prefer explicit dependency injection over hidden global state, and express domain choices with standard types (`StrEnum`, frozen dataclasses).
-- **Readable domain naming:** name concepts after standard ML/domain terminology, keep one name per concept across packages, and write concise Google-style docstrings with explicit parameter types (`arg (type): ...`, using `| None` rather than `, optional`, wrapped at 120 chars) for design intent (*why*), never to restate code (*what*).
-
-## Tests as specification
-
-- **Test observable behavior:** assert through public interfaces against concrete expected values; never weaken tests or add ignores to force a green run.
-- **Verify tests can fail:** confirm new tests fail before the implementation exists (or under a deliberate regression) for the right reason.
-- **Keep tests lean and fast:** use parametrized tables for edge cases and refusal paths, build reusable factory fixtures with sensible defaults, and keep unit tests isolated from network and heavy I/O.
+`make pre-commit` can rewrite files. Its file-based hooks only inspect tracked files, so new files need to be staged
+for those hooks to cover them.
 
 ## Ownership
 
-- **Git belongs to the owner:** never commit, branch, stash, or run destructive git resets/checkouts without explicit instruction.
-- **Dependencies belong to the owner:** never add, remove, or upgrade packages in `pyproject.toml` without explicit approval.
-- **Report facts verbatim:** report exact command outputs and failures; claim completion only after verification passes.
+- Never commit, branch, stash, or run destructive Git resets or checkouts without explicit instruction from the owner.
+- Never add, remove, or upgrade packages in `pyproject.toml` without explicit approval.

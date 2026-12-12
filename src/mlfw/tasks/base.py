@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -9,16 +10,7 @@ from typing import Any, ClassVar
 from torch import Tensor, nn
 
 from mlfw.core import Batch, ConfigError, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
-from mlfw.losses import CompositeLoss, iter_loss_terms
-
-
-def reject_raw_bce(loss: nn.Module, *, context: str) -> None:
-    """Refuse raw ``torch.nn.BCEWithLogitsLoss`` (directly or inside ``CompositeLoss``) on binary tasks."""
-    if any(isinstance(term, nn.BCEWithLogitsLoss) for _, term in iter_loss_terms(loss)):
-        raise ConfigError(
-            f"{context} does not accept raw torch.nn.BCEWithLogitsLoss "
-            "(no ignore_index or shape alignment); use '_target_: bce' (BinaryCrossEntropyLoss) instead.",
-        )
+from mlfw.losses import CompositeLoss, validate_supervised_loss
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,18 +25,62 @@ class Task(nn.Module, ABC):
     """A named, weighted trainable task owning its loss module and model/metric contracts.
 
     Args:
-        name (str): Unique task identifier matching its model output and target keys.
-        weight (float): Scalar loss weight applied when summing tasks in multi-task runs. Defaults to ``1.0``.
+        target_info (TargetInfo): Task name and metadata for the corresponding batch target, if present.
+        weight (float): Nonnegative loss weight applied when summing tasks in multi-task runs. Defaults to ``1.0``.
     """
 
     loss: nn.Module
     metric_views: ClassVar[tuple[str, ...]] = ()
     """Additional metric views selectable by name; omitting ``view`` uses the task default."""
 
-    def __init__(self, name: str, weight: float = 1.0) -> None:
+    def __init__(self, target_info: TargetInfo, weight: float = 1.0) -> None:
         super().__init__()
-        self.name = name
+        if not isinstance(target_info, TargetInfo):
+            raise ConfigError(f"Expected TargetInfo, got {type(target_info).__name__}.")
+        self.target_info = target_info
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
+            raise ConfigError(f"Task '{self.name}': weight must be a finite nonnegative number, got {weight!r}.")
         self.weight = weight
+
+    @property
+    def name(self) -> str:
+        """Key shared by the task, model output and any encoded target."""
+        return self.target_info.name
+
+    def resolve_inputs(self, *, group_size: int, named: bool) -> None:
+        """Accept one image per sample by default. Grouped tasks distinguish named inputs from repeated views."""
+        if group_size != 1 or named:
+            raise ConfigError(f"Task '{self.name}' does not support multiple model.inputs or repeated views.")
+
+    def set_loss(self, loss: nn.Module) -> None:
+        """Check task compatibility. Rebuild the experiment for changes to sampling or optimizer parameters."""
+        if not isinstance(loss, nn.Module):
+            raise ConfigError(f"Task '{self.name}': loss must be a torch.nn.Module, got {type(loss).__name__}.")
+        self._validate_loss(loss)
+        self.loss = loss
+
+    @property
+    @abstractmethod
+    def prediction_info(self) -> TensorInfo:
+        """Layout and channel count required from the model head."""
+
+    def loss_context(self) -> dict[str, Any]:
+        """Extra keyword arguments injected into loss constructors for this task."""
+        target = self.target_info
+        context: dict[str, Any] = {}
+        if target.ignore_index is not None:
+            context["ignore_index"] = target.ignore_index
+        if target.num_classes is not None:
+            context["num_classes"] = target.num_classes
+        return context
+
+    @abstractmethod
+    def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
+        """Compute this task's unweighted loss and optional per-step scalar metrics."""
+
+    @abstractmethod
+    def predict(self, logits: Tensor) -> Tensor:
+        """Convert raw head outputs into user-facing predictions (probabilities, values, or embeddings)."""
 
     def validate_metric_view(self, view: str | None) -> None:
         """Reject any named metric view not declared in ``metric_views``."""
@@ -59,25 +95,7 @@ class Task(nn.Module, ABC):
             f"available: {list(self.metric_views)}.",
         )
 
-    def _validate_loss(self, loss: nn.Module) -> None:
-        if not isinstance(loss, nn.Module):
-            raise ConfigError(f"Task '{self.name}': loss must be a torch.nn.Module, got {type(loss).__name__}.")
-
-    def set_loss(self, loss: nn.Module) -> None:
-        """Replace this task's loss module after validating compatibility."""
-        self._validate_loss(loss)
-        self.loss = loss
-
-    def loss_context(self, target: TargetInfo) -> dict[str, Any]:
-        """Extra keyword arguments injected into loss constructors for this task."""
-        context: dict[str, Any] = {}
-        if target.ignore_index is not None:
-            context["ignore_index"] = target.ignore_index
-        if target.num_classes is not None:
-            context["num_classes"] = target.num_classes
-        return context
-
-    def metric_context(self, target: TargetInfo, *, view: str | None = None) -> dict[str, Any]:
+    def metric_context(self, *, view: str | None = None) -> dict[str, Any]:
         """Extra keyword arguments injected into TorchMetrics constructors for this task."""
         self.validate_metric_view(view)
         return {}
@@ -96,26 +114,23 @@ class Task(nn.Module, ABC):
             return None
         return model_output.outputs[self.name], batch.targets[self.name]
 
-    def _evaluate_loss(self, logits: Tensor, target: Tensor) -> TaskResult:
+    def _validate_loss(self, loss: nn.Module) -> None:
+        validate_supervised_loss(loss, context=f"Task '{self.name}'")
+
+    def _require_loss(self) -> None:
+        if not hasattr(self, "loss"):
+            raise ConfigError(f"Task '{self.name}' requires loss=... or set_loss() before compute().")
+
+    def _evaluate_loss(self, *inputs: Tensor | None) -> TaskResult:
         if isinstance(self.loss, CompositeLoss):
-            total, components = self.loss.forward_with_components(logits, target)
+            outputs, targets = inputs
+            assert isinstance(outputs, Tensor) and isinstance(targets, Tensor)
+            total, components = self.loss.forward_with_components(outputs, targets)
             return TaskResult(loss=total, metrics=dict(components))
-        loss: Tensor = self.loss(logits, target)
-        if loss.ndim != 0:
+        loss = self.loss(*inputs)
+        if not isinstance(loss, Tensor) or loss.ndim != 0:
+            actual = f"shape {tuple(loss.shape)}" if isinstance(loss, Tensor) else type(loss).__name__
             raise ModelError(
-                f"Task '{self.name}' loss ({type(self.loss).__name__}) must return a scalar (0D) tensor, "
-                f"got shape {tuple(loss.shape)}.",
+                f"Task '{self.name}' loss ({type(self.loss).__name__}) must return a scalar (0D) tensor, got {actual}.",
             )
         return TaskResult(loss=loss)
-
-    @abstractmethod
-    def prediction_info(self, target: TargetInfo) -> TensorInfo:
-        """Derive the required prediction layout and output channel count from target metadata."""
-
-    @abstractmethod
-    def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
-        """Compute this task's unweighted loss and optional per-step scalar metrics."""
-
-    @abstractmethod
-    def predict(self, logits: Tensor) -> Tensor:
-        """Convert raw head outputs into user-facing predictions (probabilities, values, or embeddings)."""
