@@ -8,11 +8,9 @@ import torch
 from torch import Tensor, nn
 
 from mlfw.core import Batch, ConfigError, Geometry, Layout, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
-from mlfw.losses import HLGaussLoss, as_bin_centers, expected_bin_value, iter_loss_terms
+from mlfw.losses import BinnedRegressionLoss, HLGaussLoss, as_bin_centers, expected_bin_value, iter_loss_terms
 from mlfw.tasks.base import Task, TaskResult
 from mlfw.tasks.registry import task_registry
-
-_RAW_SCALAR_REGRESSION_LOSSES = (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss)
 
 
 @task_registry.register("regression")
@@ -21,32 +19,28 @@ class RegressionTask(Task):
 
     Args:
         target_info (TargetInfo): Target metadata from ``ContinuousEncoder``.
-        weight (float): Multi-task loss weight. Defaults to ``1.0``.
-        loss (nn.Module | None): Optional custom loss; defaults to ``MSELoss``.
+        weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
-    def __init__(
-        self,
-        target_info: TargetInfo,
-        weight: float = 1.0,
-        loss: nn.Module | None = None,
-    ) -> None:
+    def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
-        self.num_outputs = _require_continuous_target(target_info, context=f"RegressionTask '{self.name}'")
-        self.set_loss(loss if loss is not None else nn.MSELoss())
+        self.num_outputs = _require_continuous_target(target_info, context=self.context)
 
     @property
     def prediction_info(self) -> TensorInfo:
         return TensorInfo(Layout.GLOBAL, self.num_outputs)
 
+    def default_loss(self) -> nn.Module:
+        return nn.MSELoss()
+
     def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted regression loss over shape-aligned predictions and targets."""
-        predictions, target = self._align_shapes(model_output.outputs[self.name], batch.targets[self.name])
+        predictions, target = self._prepare_batch(model_output, batch)
         return self._evaluate_loss(predictions, target)
 
-    def predict(self, logits: Tensor) -> Tensor:
+    def predict(self, output: Tensor) -> Tensor:
         """Return raw continuous predictions ``(B, num_outputs)`` unchanged."""
-        return logits
+        return output
 
     def metric_context(self, *, view: str | None = None) -> dict[str, Any]:
         """Provide ``num_outputs`` to regression TorchMetrics that accept it."""
@@ -65,23 +59,19 @@ class RegressionTask(Task):
         self.validate_metric_view(view)
         if self.name not in model_output.outputs or self.name not in batch.targets:
             return None
-        return self._align_shapes(model_output.outputs[self.name], batch.targets[self.name])
+        return self._prepare_batch(model_output, batch)
 
-    def _align_shapes(self, predictions: Tensor, target: Tensor) -> tuple[Tensor, Tensor]:
+    def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
+        predictions = self._require_output(model_output)
+        target = self._require_target(batch)
         if predictions.ndim != 2 or predictions.shape[1] != self.num_outputs:
             raise ModelError(
-                f"RegressionTask '{self.name}' requires predictions (B, {self.num_outputs}), "
-                f"got {tuple(predictions.shape)}.",
+                f"{self.context} requires predictions (B, {self.num_outputs}), got {tuple(predictions.shape)}.",
             )
-        # Align scalar (B, 1) predictions with 1D (B,) targets to avoid silent (B, 1) - (B,) -> (B, B) broadcasting.
-        if target.ndim == 1 and self.num_outputs == 1 and target.shape[0] == predictions.shape[0]:
-            return predictions.squeeze(1), target.to(dtype=predictions.dtype)
-        if target.shape == predictions.shape:
-            return predictions, target.to(dtype=predictions.dtype)
-        raise ModelError(
-            f"RegressionTask '{self.name}' target shape {tuple(target.shape)} does not match "
-            f"predictions shape {tuple(predictions.shape)}.",
-        )
+        values = _align_target(target, predictions, context=self.context)
+        if target.ndim == 1:
+            return predictions.squeeze(1).float(), values.squeeze(1)
+        return predictions.float(), values
 
 
 @task_registry.register("binned_regression")
@@ -95,55 +85,49 @@ class BinnedRegressionTask(Task):
     Args:
         target_info (TargetInfo): Target metadata from ``ContinuousEncoder`` with ``value_range``.
         num_bins (int): Number of ordered bins per output component (``>= 2``).
-        weight (float): Multi-task loss weight. Defaults to ``1.0``.
-        loss (nn.Module | None): Optional custom loss; defaults to ``HLGaussLoss``.
+        weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
     metric_views: ClassVar[tuple[str, ...]] = ("bins",)
     bin_centers: Tensor
 
-    def __init__(
-        self,
-        target_info: TargetInfo,
-        num_bins: int,
-        weight: float = 1.0,
-        loss: nn.Module | None = None,
-    ) -> None:
+    def __init__(self, target_info: TargetInfo, num_bins: int, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
         if type(num_bins) is not int or num_bins < 2:
-            raise ConfigError(f"BinnedRegressionTask '{self.name}': num_bins must be an int >= 2, got {num_bins!r}.")
+            raise ConfigError(f"{self.context}: num_bins must be an int >= 2, got {num_bins!r}.")
         self.num_bins = num_bins
-        self.num_outputs = _require_continuous_target(target_info, context=f"BinnedRegressionTask '{self.name}'")
+        self.num_outputs = _require_continuous_target(target_info, context=self.context)
         if target_info.value_range is None:
             raise ConfigError(
-                f"BinnedRegressionTask '{self.name}' requires TargetInfo.value_range; "
-                "set value_range: [low, high] on ContinuousEncoder.",
+                f"{self.context} requires TargetInfo.value_range; set value_range: [low, high] on ContinuousEncoder.",
             )
 
         low, high = target_info.value_range
         centers = as_bin_centers(
             torch.linspace(low, high, num_bins, dtype=torch.float64),
-            context=f"BinnedRegressionTask '{self.name}'",
+            context=self.context,
         )
         self.register_buffer("bin_centers", centers, persistent=False)
-        self.set_loss(loss if loss is not None else HLGaussLoss(self.bin_centers))
 
     @property
     def prediction_info(self) -> TensorInfo:
         return TensorInfo(Layout.GLOBAL, self.num_outputs * self.num_bins)
+
+    def default_loss(self) -> nn.Module:
+        return HLGaussLoss(self.bin_centers)
 
     def loss_context(self) -> dict[str, Any]:
         """Inject ``bin_centers`` derived from ``value_range`` and ``num_bins`` into binned losses."""
         return {**super().loss_context(), "bin_centers": self.bin_centers.tolist()}
 
     def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
-        """Compute unweighted binned regression loss over flattened ``(B * D, K)`` logits and exact targets."""
-        reshaped, targets = self._prepare_batch(model_output, batch)
-        return self._evaluate_loss(reshaped.reshape(-1, self.num_bins), targets.reshape(-1))
+        """Preserve each sample's (D, K) logits and D continuous targets for the loss."""
+        bin_logits, target = self._prepare_batch(model_output, batch)
+        return self._evaluate_loss(bin_logits, target)
 
-    def predict(self, logits: Tensor) -> Tensor:
+    def predict(self, output: Tensor) -> Tensor:
         """Decode bin logits ``(B, D * K)`` into FP32 expected continuous values ``(B, D)``."""
-        return expected_bin_value(self._reshape_logits(logits), self.bin_centers)
+        return expected_bin_value(self._reshape_logits(output), self.bin_centers)
 
     def metric_context(self, *, view: str | None = None) -> dict[str, Any]:
         """Provide ``num_outputs`` for default regression metrics or ``num_classes`` for ``view='bins'``."""
@@ -165,73 +149,64 @@ class BinnedRegressionTask(Task):
         self.validate_metric_view(view)
         if self.name not in model_output.outputs or self.name not in batch.targets:
             return None
-        reshaped, targets = self._prepare_batch(model_output, batch)
+        bin_logits, target = self._prepare_batch(model_output, batch)
 
         if view == "bins":
-            logits_flat = reshaped.reshape(-1, self.num_bins)
-            values_flat = targets.reshape(-1)
-            centers = self.bin_centers.to(device=values_flat.device, dtype=torch.float32)
-            nearest_bins = (centers.unsqueeze(0) - values_flat.unsqueeze(1)).abs().argmin(dim=1)
-            return logits_flat, nearest_bins
+            centers = self.bin_centers.to(device=target.device, dtype=torch.float32)
+            nearest_bins = (centers - target.reshape(-1, 1)).abs().argmin(dim=1)
+            return bin_logits.reshape(-1, self.num_bins), nearest_bins
 
-        predicted = expected_bin_value(reshaped, self.bin_centers)
+        predictions = expected_bin_value(bin_logits, self.bin_centers)
         if self.num_outputs == 1:
-            return predicted.squeeze(1), targets.squeeze(1)
-        return predicted, targets
+            return predictions.squeeze(1), target.squeeze(1)
+        return predictions, target
 
     def _validate_loss(self, loss: nn.Module) -> None:
-        super()._validate_loss(loss)
-        expected_centers = self.bin_centers.detach().cpu()
+        expected_centers = self.bin_centers.cpu()
         for path, term in iter_loss_terms(loss):
-            location = f" (term '{path}')" if path != "loss" else ""
-            if isinstance(term, _RAW_SCALAR_REGRESSION_LOSSES):
+            if not isinstance(term, BinnedRegressionLoss):
                 raise ConfigError(
-                    f"BinnedRegressionTask '{self.name}'{location} does not accept raw {type(term).__name__} "
-                    "directly over bin logits; wrap it with ExpectationLoss "
-                    "(e.g., {_target_: expectation, distance: {_target_: mse}}).",
+                    f"{self.context} requires BinnedRegressionLoss at {path}, "
+                    f"got {type(term).__name__}. For continuous predictions use "
+                    "{_target_: expectation, distance: {_target_: mse}}.",
                 )
-            term_centers = getattr(term, "bin_centers", None)
-            if isinstance(term_centers, Tensor):
-                actual_centers = term_centers.detach().to(device="cpu", dtype=torch.float32)
-                if actual_centers.shape != expected_centers.shape or not torch.equal(actual_centers, expected_centers):
-                    raise ConfigError(
-                        f"BinnedRegressionTask '{self.name}'{location}: {type(term).__name__} bin_centers "
-                        f"{actual_centers.tolist()} do not match task bin_centers {expected_centers.tolist()}.",
-                    )
+            actual_centers = term.bin_centers.cpu()
+            if not torch.equal(actual_centers, expected_centers):
+                raise ConfigError(
+                    f"{self.context} at {path}: {type(term).__name__} bin_centers "
+                    f"{actual_centers.tolist()} do not match task bin_centers {expected_centers.tolist()}.",
+                )
+
+    def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
+        bin_logits = self._reshape_logits(self._require_output(model_output))
+        target = _align_target(self._require_target(batch), bin_logits, context=self.context)
+        return bin_logits, target
 
     def _reshape_logits(self, logits: Tensor) -> Tensor:
         expected_channels = self.num_outputs * self.num_bins
         if logits.ndim != 2 or logits.shape[1] != expected_channels:
             raise ModelError(
-                f"BinnedRegressionTask '{self.name}' requires logits (B, {expected_channels}), "
-                f"got {tuple(logits.shape)}.",
+                f"{self.context} requires logits (B, {expected_channels}), got {tuple(logits.shape)}.",
             )
         return logits.reshape(logits.shape[0], self.num_outputs, self.num_bins)
 
-    def _align_targets(self, target: Tensor, *, batch_size: int) -> Tensor:
-        if target.ndim == 1 and self.num_outputs == 1 and target.shape[0] == batch_size:
-            return target.to(dtype=torch.float32).unsqueeze(1)
-        if target.ndim == 2 and target.shape == (batch_size, self.num_outputs):
-            return target.to(dtype=torch.float32)
-        raise ModelError(
-            f"BinnedRegressionTask '{self.name}' target shape {tuple(target.shape)} does not match "
-            f"expected shape ({batch_size}, {self.num_outputs}).",
-        )
 
-    def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
-        logits = model_output.outputs[self.name]
-        reshaped = self._reshape_logits(logits)
-        targets = self._align_targets(batch.targets[self.name], batch_size=logits.shape[0])
-        return reshaped, targets
+def _align_target(target: Tensor, output: Tensor, *, context: str) -> Tensor:
+    """Align scalar and vector targets with the batch and output axes without rounding to the model dtype."""
+    expected = output.shape[:2]
+    values = target.unsqueeze(1) if target.ndim == 1 else target
+    if values.shape != expected:
+        raise ModelError(f"{context} target shape {tuple(target.shape)} does not match expected {tuple(expected)}.")
+    return values.float()
 
 
-def _require_continuous_target(target: TargetInfo, *, context: str) -> int:
-    if target.geometry is not Geometry.NONE:
+def _require_continuous_target(target_info: TargetInfo, *, context: str) -> int:
+    if target_info.geometry is not Geometry.NONE:
         raise ConfigError(f"{context} requires a global target.")
-    if target.classes is not None:
+    if target_info.classes is not None:
         raise ConfigError(
             f"{context} expects continuous targets without classes; use ContinuousEncoder instead.",
         )
-    if target.num_outputs is None or target.num_outputs < 1:
+    if target_info.num_outputs is None or target_info.num_outputs < 1:
         raise ConfigError(f"{context} requires a target_encoder with num_outputs >= 1.")
-    return target.num_outputs
+    return target_info.num_outputs

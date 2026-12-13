@@ -187,6 +187,9 @@ class FocalLoss(nn.Module):
         return (1.0 - pt).clamp_min(_PT_EPS) ** self.gamma
 
     def _forward_sigmoid(self, outputs: Tensor, targets: Tensor) -> Tensor:
+        # Autocast promotes BCE alone. Accumulate both BCE and sigmoid gradients before rounding.
+        if outputs.dtype in (torch.float16, torch.bfloat16):
+            outputs = outputs.float()
         logits, target_probs, valid = _prepare_binary_inputs(
             outputs,
             targets,
@@ -261,8 +264,7 @@ def _prepare_binary_inputs(
         and targets.shape == (outputs.shape[0], 2)
     ):
         valid = targets.sum(dim=1, keepdim=True) > 0.0
-        target_probs = targets[:, 1:2].to(dtype=outputs.dtype)
-        return outputs, target_probs, valid
+        return outputs, targets[:, 1:2], valid
 
     if (
         outputs.ndim == targets.ndim + 1
@@ -278,7 +280,9 @@ def _prepare_binary_inputs(
             f"{context}: incompatible logits shape {tuple(outputs.shape)} and targets shape {tuple(targets.shape)}.",
         )
 
-    if ignore_index is not None and not aligned.is_floating_point():
+    if aligned.is_floating_point():
+        return outputs, aligned, None
+    if ignore_index is not None:
         valid = aligned != ignore_index
         safe_targets = torch.where(valid, aligned, 0).to(dtype=outputs.dtype)
         return outputs, safe_targets, valid

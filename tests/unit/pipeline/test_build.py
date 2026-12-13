@@ -11,7 +11,7 @@ from PIL import Image
 from torch import Tensor, nn
 
 from mlfw.config import ComponentConfig, ExperimentConfig, ModelConfig
-from mlfw.config.schema import HeadConfig
+from mlfw.config.schema import HeadConfig, TaskConfig
 from mlfw.core import (
     Category,
     ComponentCatalog,
@@ -110,6 +110,27 @@ def test_build_prepares_data_and_assembles_heads_metrics_and_optimization(tmp_pa
     assert "monitor" not in lr_scheduler
     optimized_parameters = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
     assert optimized_parameters == {id(parameter) for parameter in built.training_module.parameters()}
+
+
+def test_explicit_arcface_and_default_initialize_the_same_prototypes_and_head(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    task = TaskConfig.model_validate(
+        {
+            "_target_": "metric_learning",
+            "embedding_dim": 4,
+            "target_encoder": config.tasks["label"].target_encoder,
+        }
+    )
+    config.tasks["label"] = task
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        default = build_experiment(config).training_module.state_dict()
+        task.loss = ComponentConfig.model_validate({"_target_": "arcface"})
+        torch.manual_seed(7)
+        explicit = build_experiment(config).training_module.state_dict()
+
+    for key in ("tasks.label.loss.prototypes", "model.heads.label.fc.weight", "model.heads.label.fc.bias"):
+        torch.testing.assert_close(explicit[key], default[key], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("unsupported", ["task_lr", "tracking", "export"])
@@ -759,17 +780,20 @@ def test_validate_head_loss_pairs_supports_custom_cosine_head_composite_path_and
     info = TargetInfo(name="identity", classes=("a", "b", "c"))
 
     # 1. Custom head declaring outputs_cosines=True passes with CosineArcFaceLoss.
-    task_cosine = ClassificationTask(info, loss=CosineArcFaceLoss())
+    task_cosine = ClassificationTask(info)
+    task_cosine.set_loss(CosineArcFaceLoss())
     _validate_head_loss_pairs(_StubModel(_CustomCosineHead()), {"identity": task_cosine})  # type: ignore[arg-type]
 
     # 2. LinearHead + CosineArcFaceLoss inside CompositeLoss reports exact path tasks.identity.loss.margin.
     composite = CompositeLoss(losses={"ce": nn.CrossEntropyLoss(), "margin": CosineArcFaceLoss()})
-    task_comp = ClassificationTask(info, loss=composite)
+    task_comp = ClassificationTask(info)
+    task_comp.set_loss(composite)
     with pytest.raises(ConfigError, match=r"tasks\.identity\.loss\.margin"):
         _validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_comp})  # type: ignore[arg-type]
 
     # 3. Custom wrapper loss that computes cosines internally passes with ordinary LinearHead.
-    task_wrap = ClassificationTask(info, loss=_WrapperLoss())
+    task_wrap = ClassificationTask(info)
+    task_wrap.set_loss(_WrapperLoss())
     _validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_wrap})  # type: ignore[arg-type]
 
 

@@ -84,6 +84,8 @@ class TrainingModule(lightning.LightningModule):
         super().__init__()
         if not any(task.weight > 0 for task in tasks.values()):
             raise ConfigError("TrainingModule requires at least one task with positive weight.")
+        for task in tasks.values():
+            task.require_loss()
         self.model = model
         self.tasks = _as_module_dict(tasks, label="task")
 

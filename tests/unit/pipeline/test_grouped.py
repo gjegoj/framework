@@ -214,8 +214,8 @@ def test_project_task_can_accept_views_without_an_encoder(tmp_path: Path, views:
             scores = model_output.outputs[self.name]
             return self._evaluate_loss(scores, torch.zeros_like(scores))
 
-        def predict(self, logits: Tensor) -> Tensor:
-            return logits
+        def predict(self, output: Tensor) -> Tensor:
+            return output
 
     catalog = ComponentCatalog()
     catalog.registry(Category.TASKS).register("energy")(EnergyTask)

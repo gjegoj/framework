@@ -22,6 +22,7 @@ from mlfw.tasks import MetricLearningTask
 def test_metric_learning_task_open_set_train_val_and_normalized_predictions() -> None:
     info = TargetInfo(name="identity", classes=("p0", "p1", "p2", "p3"), open_set=True)
     task = MetricLearningTask(info, embedding_dim=12)
+    task.set_loss()
 
     assert CATALOG.registry("tasks").get("metric_learning") is MetricLearningTask
     assert isinstance(task.loss, ArcFaceLoss)
@@ -57,6 +58,7 @@ def test_metric_learning_task_open_set_train_val_and_normalized_predictions() ->
 def test_metric_learning_task_closed_set_loss_and_ignore_index_filtering() -> None:
     info = TargetInfo(name="identity", classes=("c0", "c1", "c2"), ignore_index=-100, open_set=False)
     task = MetricLearningTask(info, embedding_dim=8)
+    task.set_loss()
 
     embeddings = torch.randn(4, 8, requires_grad=True)
     batch = Batch(inputs={}, size=4, targets={"identity": torch.tensor([0, 1, -100, 2])})
@@ -76,6 +78,26 @@ def test_metric_learning_task_closed_set_loss_and_ignore_index_filtering() -> No
     assert task.metric_inputs(output, all_ignored, Stage.VAL) is None
 
 
+def test_metric_learning_rejects_multilabel_supervision_before_loss_setup() -> None:
+    with pytest.raises(ConfigError, match=r"identity.*one.*index"):
+        MetricLearningTask(TargetInfo("identity", classes=("a", "b"), num_outputs=2), embedding_dim=4)
+
+
+def test_metric_learning_defers_trainable_prototypes_until_loss_selection() -> None:
+    task = MetricLearningTask(TargetInfo("identity", classes=("a", "b"), open_set=True), embedding_dim=4)
+    assert task.loss is None
+    assert not list(task.parameters())
+    with pytest.raises(ConfigError, match=r"identity.*set_loss"):
+        task.compute(
+            ModelOutput(outputs={"identity": torch.ones(1, 4)}),
+            Batch(inputs={}, size=1, targets={"identity": torch.tensor([2])}),
+            Stage.VAL,
+        )
+    task.set_loss()
+    assert isinstance(task.loss, ArcFaceLoss)
+    assert task.get_parameter("loss.prototypes").shape == (2, 4)
+
+
 def test_metric_learning_task_validation_errors() -> None:
     valid_info = TargetInfo(name="id", classes=("a", "b"), open_set=True)
     with pytest.raises(ConfigError, match="embedding_dim"):
@@ -91,6 +113,7 @@ def test_metric_learning_task_validation_errors() -> None:
         MetricLearningTask(TargetInfo(name="id", num_outputs=4), embedding_dim=8)
 
     task = MetricLearningTask(valid_info, embedding_dim=8)
+    task.set_loss()
     with pytest.raises(ModelError, match=r"\(B, 8\)"):
         task.compute(
             ModelOutput(outputs={"id": torch.zeros(2, 4)}),

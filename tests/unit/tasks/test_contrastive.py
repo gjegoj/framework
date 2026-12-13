@@ -68,9 +68,8 @@ def test_contrastive_rejects_even_an_encoder_without_class_or_shape_metadata() -
 
 def test_contrastive_task_is_registered_and_reports_global_prediction_info() -> None:
     assert task_registry.get("contrastive") is ContrastiveTask
-    task = ContrastiveTask(
-        TargetInfo("appearance", has_target=False), embedding_dim=128, loss=NTXentLoss(temperature=0.1)
-    )
+    task = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=128)
+    task.set_loss(NTXentLoss(temperature=0.1))
 
     assert task.prediction_info == TensorInfo(Layout.GLOBAL, 128)
     assert task.metric_inputs(ModelOutput(outputs={}), _empty_target_batch(2), Stage.VAL) is None
@@ -98,8 +97,10 @@ def test_contrastive_rejects_bad_group_before_loss_binding(options: dict[str, An
 
 def test_contrastive_task_predict_preserves_raw_embeddings_for_both_layouts() -> None:
     raw = torch.arange(12, dtype=torch.float16).reshape(3, 4) - 5.0
-    two_view = ContrastiveTask(TargetInfo("views", has_target=False), embedding_dim=4, loss=NTXentLoss(temperature=0.1))
-    triplet = ContrastiveTask(TargetInfo("trip", has_target=False), embedding_dim=4, loss=TripletMarginLoss(margin=1.0))
+    two_view = ContrastiveTask(TargetInfo("views", has_target=False), embedding_dim=4)
+    two_view.set_loss(NTXentLoss(temperature=0.1))
+    triplet = ContrastiveTask(TargetInfo("trip", has_target=False), embedding_dim=4)
+    triplet.set_loss(TripletMarginLoss(margin=1.0))
 
     for task in (two_view, triplet):
         predicted = task.predict(raw)
@@ -121,15 +122,15 @@ def test_contrastive_task_two_view_matches_direct_loss_and_supports_switching() 
     batch = _empty_target_batch(2)
     output = ModelOutput(outputs={"appearance": embeddings.view(2, 2, 2)})
 
-    nt_task = ContrastiveTask(
-        TargetInfo("appearance", has_target=False), embedding_dim=2, loss=NTXentLoss(temperature=1.0)
-    )
-    nt_delayed = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=2)
-    nt_delayed.set_loss(NTXentLoss(temperature=1.0))
+    nt_task = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=2)
+    nt_task.set_loss(NTXentLoss(temperature=1.0))
+    nt_routed = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=2)
+    nt_routed.resolve_inputs(group_size=2, named=False)
+    nt_routed.set_loss(NTXentLoss(temperature=1.0))
 
     res_direct = nt_task.compute(output, batch, Stage.TRAIN)
-    res_delayed = nt_delayed.compute(output, batch, Stage.TRAIN)
-    torch.testing.assert_close(res_direct.loss, res_delayed.loss, rtol=0.0, atol=0.0)
+    res_routed = nt_routed.compute(output, batch, Stage.TRAIN)
+    torch.testing.assert_close(res_direct.loss, res_routed.loss, rtol=0.0, atol=0.0)
     torch.testing.assert_close(
         res_direct.loss,
         NTXentLoss(temperature=1.0)(torch.eye(2), torch.eye(2)),
@@ -168,11 +169,8 @@ def test_contrastive_task_triplet_matches_exact_values_distance_parity_and_gradi
     batch = _empty_target_batch(2)
     output = ModelOutput(outputs={"similarity": flat.view(2, 3, 2)})
 
-    task = ContrastiveTask(
-        TargetInfo("similarity", has_target=False),
-        embedding_dim=2,
-        loss=TripletMarginLoss(margin=1.0),
-    )
+    task = ContrastiveTask(TargetInfo("similarity", has_target=False), embedding_dim=2)
+    task.set_loss(TripletMarginLoss(margin=1.0))
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
         result = task.compute(output, batch, Stage.TRAIN)
 
@@ -204,11 +202,8 @@ def test_contrastive_task_triplet_matches_exact_values_distance_parity_and_gradi
 
 
 def test_contrastive_task_triplet_allows_single_row_and_1d_embeddings() -> None:
-    task = ContrastiveTask(
-        TargetInfo("similarity", has_target=False),
-        embedding_dim=1,
-        loss=TripletMarginLoss(margin=1.0),
-    )
+    task = ContrastiveTask(TargetInfo("similarity", has_target=False), embedding_dim=1)
+    task.set_loss(TripletMarginLoss(margin=1.0))
     flat = torch.tensor([[0.0], [2.0], [1.0]])
     result = task.compute(
         ModelOutput(outputs={"similarity": flat.view(-1, 3, task.embedding_dim)}), _empty_target_batch(1), Stage.VAL
@@ -219,6 +214,8 @@ def test_contrastive_task_triplet_allows_single_row_and_1d_embeddings() -> None:
 
 def test_contrastive_task_deferred_loss_and_failed_replacement_semantics() -> None:
     task = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=4)
+    with pytest.raises(ConfigError, match=r"appearance.*explicit loss"):
+        task.set_loss()
     with pytest.raises(ConfigError, match=r"appearance.*set_loss"):
         task.compute(ModelOutput(outputs={"appearance": torch.randn(4, 4)}), _empty_target_batch(2), Stage.TRAIN)
 
@@ -231,7 +228,8 @@ def test_contrastive_task_deferred_loss_and_failed_replacement_semantics() -> No
 
 
 def test_before_routing_loss_does_not_fix_group_size_and_actual_count_is_checked() -> None:
-    task = ContrastiveTask(TargetInfo("pair", has_target=False), embedding_dim=2, loss=PairMSE())
+    task = ContrastiveTask(TargetInfo("pair", has_target=False), embedding_dim=2)
+    task.set_loss(PairMSE())
     task.set_loss(TripletMarginLoss())
     pair = ModelOutput(outputs={"pair": torch.ones(2, 2, 2)})
     with pytest.raises(ModelError, match="three"):
@@ -242,7 +240,8 @@ def test_before_routing_loss_does_not_fix_group_size_and_actual_count_is_checked
 
 
 def test_project_loss_allows_one_scalar_pair_with_exact_gradients() -> None:
-    task = ContrastiveTask(TargetInfo("pair", has_target=False), embedding_dim=1, loss=PairMSE())
+    task = ContrastiveTask(TargetInfo("pair", has_target=False), embedding_dim=1)
+    task.set_loss(PairMSE())
     values = torch.tensor([[[2.0], [1.0]]], requires_grad=True)
     loss = task.compute(ModelOutput(outputs={"pair": values}), _empty_target_batch(1), Stage.TRAIN).loss
     assert loss.item() == 1.0
@@ -261,7 +260,8 @@ def test_custom_distance_remains_trainable_under_original_module_path() -> None:
 
     distance = Distance()
     loss = TripletMarginLoss(distance_function=distance)
-    task = ContrastiveTask(TargetInfo("trip", has_target=False), 1, loss=loss)
+    task = ContrastiveTask(TargetInfo("trip", has_target=False), 1)
+    task.set_loss(loss)
     assert task.loss is loss
     assert list(task.state_dict()) == ["loss.distance_function.scale"]
     native = nn.TripletMarginWithDistanceLoss(distance_function=Distance())
@@ -274,7 +274,8 @@ def test_custom_distance_remains_trainable_under_original_module_path() -> None:
 
 
 def test_contrastive_task_supports_custom_embedding_loss_and_enforces_scalar_output() -> None:
-    task = ContrastiveTask(TargetInfo("custom", has_target=False), embedding_dim=3, loss=PairMSE())
+    task = ContrastiveTask(TargetInfo("custom", has_target=False), embedding_dim=3)
+    task.set_loss(PairMSE())
     result = task.compute(ModelOutput(outputs={"custom": torch.randn(2, 2, 3)}), _empty_target_batch(2), Stage.TRAIN)
     assert result.loss.ndim == 0
 
@@ -316,7 +317,8 @@ def test_custom_triplet_receives_ordered_fp32_embeddings_under_autocast() -> Non
             anchor, positive, negative = embeddings
             return (anchor + 2 * positive - negative).mean()
 
-    task = ContrastiveTask(TargetInfo("trip", has_target=False), embedding_dim=1, loss=TripletDifference())
+    task = ContrastiveTask(TargetInfo("trip", has_target=False), embedding_dim=1)
+    task.set_loss(TripletDifference())
     vectors = torch.tensor([[1.0], [60000.0], [3.0]], dtype=torch.float16, requires_grad=True)
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
         result = task.compute(ModelOutput(outputs={"trip": vectors.unsqueeze(0)}), _empty_target_batch(1), Stage.TRAIN)
@@ -331,7 +333,7 @@ def test_custom_embedding_loss_must_use_mean_reduction() -> None:
         reduction = "sum"
 
     with pytest.raises(ConfigError, match="reduction='mean'"):
-        ContrastiveTask(TargetInfo("bad", has_target=False), embedding_dim=4, loss=SumLoss())
+        ContrastiveTask(TargetInfo("bad", has_target=False), embedding_dim=4).set_loss(SumLoss())
 
 
 @pytest.mark.parametrize(
@@ -346,13 +348,12 @@ def test_custom_embedding_loss_must_use_mean_reduction() -> None:
 )
 def test_contrastive_task_rejects_incompatible_or_invalid_losses(bad_loss: nn.Module, match: str) -> None:
     with pytest.raises(ConfigError, match=match):
-        ContrastiveTask(TargetInfo("bad", has_target=False), embedding_dim=4, loss=bad_loss)
+        ContrastiveTask(TargetInfo("bad", has_target=False), embedding_dim=4).set_loss(bad_loss)
 
 
 def test_contrastive_task_rejects_invalid_head_output_shapes_with_model_error() -> None:
-    task = ContrastiveTask(
-        TargetInfo("appearance", has_target=False), embedding_dim=4, loss=NTXentLoss(temperature=0.1)
-    )
+    task = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=4)
+    task.set_loss(NTXentLoss(temperature=0.1))
     batch = _empty_target_batch(2)
 
     with pytest.raises(ModelError, match="missing model output"):
@@ -377,7 +378,7 @@ def test_contrastive_task_rejects_invalid_head_output_shapes_with_model_error() 
         RankNetLoss(),
     ],
 )
-def test_ordinary_tasks_reject_contrastive_and_ranking_losses_at_init_and_set_loss(
+def test_ordinary_tasks_reject_grouped_losses_on_first_install_and_replacement(
     reserved_loss: nn.Module,
 ) -> None:
     cls_info = TargetInfo(name="cls", classes=("a", "b", "c"))
@@ -386,25 +387,19 @@ def test_ordinary_tasks_reject_contrastive_and_ranking_losses_at_init_and_set_lo
     seg_info = TargetInfo(name="mask", classes=("bg", "fg"), geometry=Geometry.MASK)
     reg_info = TargetInfo(name="age", num_outputs=1, value_range=(0.0, 100.0))
 
-    with pytest.raises(ConfigError):
-        ClassificationTask(cls_info, loss=reserved_loss)
-    with pytest.raises(ConfigError):
-        BinaryClassificationTask(bin_info, loss=reserved_loss)
-    with pytest.raises(ConfigError):
-        MultilabelTask(ml_info, loss=reserved_loss)
-    with pytest.raises(ConfigError):
-        SegmentationTask(seg_info, loss=reserved_loss)
-    with pytest.raises(ConfigError):
-        RegressionTask(reg_info, loss=reserved_loss)
-    with pytest.raises(ConfigError):
-        BinnedRegressionTask(reg_info, num_bins=5, loss=reserved_loss)
-
-    # Also verify set_loss() preserves the previous valid loss on failure.
     for task in (
         ClassificationTask(cls_info),
+        BinaryClassificationTask(bin_info),
         MultilabelTask(ml_info),
         SegmentationTask(seg_info),
+        RegressionTask(reg_info),
+        BinnedRegressionTask(reg_info, num_bins=5),
     ):
+        with pytest.raises(ConfigError):
+            task.set_loss(reserved_loss)
+        assert task.loss is None
+
+        task.set_loss()
         previous = task.loss
         with pytest.raises(ConfigError):
             task.set_loss(reserved_loss)
@@ -416,7 +411,7 @@ def test_multilabel_task_rejects_nested_info_nce_and_reports_term_path() -> None
     composite = CompositeLoss({"bce": nn.BCEWithLogitsLoss(), "aux": InfoNCELoss(temperature=0.1)})
 
     with pytest.raises(ConfigError, match=r"loss\.aux"):
-        MultilabelTask(ml_info, loss=composite)
+        MultilabelTask(ml_info).set_loss(composite)
 
 
 def test_project_loss_returning_python_number_reports_task_and_type() -> None:
@@ -424,6 +419,7 @@ def test_project_loss_returning_python_number_reports_task_and_type() -> None:
         def forward(self, *embeddings: Tensor) -> Any:
             return embeddings[0].mean().item()
 
-    task = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=2, loss=DetachedLoss())
+    task = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=2)
+    task.set_loss(DetachedLoss())
     with pytest.raises(ModelError, match=r"appearance.*DetachedLoss.*scalar.*float"):
         task.compute(ModelOutput(outputs={"appearance": torch.ones(2, 2, 2)}), _empty_target_batch(2), Stage.TRAIN)

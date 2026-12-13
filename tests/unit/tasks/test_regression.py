@@ -1,7 +1,6 @@
-"""Unit tests for RegressionTask (scalar 1-output and multi-output)."""
+"""Regression tasks with continuous predictions or ordered bin logits."""
 
 import math
-from typing import Any
 
 import pytest
 import torch
@@ -21,13 +20,28 @@ from mlfw.core import (
     TargetInfo,
     TensorInfo,
 )
-from mlfw.losses import CompositeLoss, ExpectationLoss, HLGaussLoss, TwoHotLoss
+from mlfw.losses import BinnedRegressionLoss, CompositeLoss, ExpectationLoss, HLGaussLoss, TwoHotLoss
 from mlfw.tasks import BinnedRegressionTask, RegressionTask
+
+
+def test_regression_can_predict_before_loss_setup_but_compute_requires_a_loss() -> None:
+    task = RegressionTask(TargetInfo("age", num_outputs=1))
+    predictions = torch.tensor([[2.0]])
+    batch = Batch(inputs={}, size=1, targets={"age": torch.tensor([5.0])})
+    output = ModelOutput(outputs={"age": predictions})
+    with pytest.raises(ConfigError, match=r"age.*set_loss"):
+        task.compute(output, batch, Stage.TRAIN)
+    torch.testing.assert_close(task.predict(output=predictions), predictions)
+    task.set_loss(nn.L1Loss())
+    assert task.compute(output, batch, Stage.TRAIN).loss.item() == 3.0
+    task.set_loss()
+    assert task.compute(output, batch, Stage.TRAIN).loss.item() == 9.0
 
 
 def test_regression_task_scalar_aligns_1d_and_2d_targets_without_broadcasting_bug() -> None:
     info = TargetInfo(name="age", num_outputs=1)
     task = RegressionTask(info)
+    task.set_loss()
 
     assert CATALOG.registry("tasks").get("regression") is RegressionTask
     assert task.prediction_info == TensorInfo(layout=Layout.GLOBAL, channels=1)
@@ -66,9 +80,29 @@ def test_regression_task_scalar_aligns_1d_and_2d_targets_without_broadcasting_bu
     assert task.predict(preds).shape == (3, 1)
 
 
+@pytest.mark.parametrize(("dtype", "offset"), [(torch.bfloat16, 0.125), (torch.float16, 0.015625)])
+def test_regression_preserves_target_precision_for_loss_gradient_and_metrics(dtype: torch.dtype, offset: float) -> None:
+    task = RegressionTask(TargetInfo("age", num_outputs=1))
+    task.set_loss()
+    predictions = torch.tensor([[100.0]], dtype=dtype, requires_grad=True)
+    output = ModelOutput(outputs={"age": predictions})
+    batch = Batch(inputs={}, size=1, targets={"age": torch.tensor([100.0 + offset])})
+
+    with torch.autocast("cpu", dtype=dtype):
+        result = task.compute(output, batch, Stage.TRAIN)
+        pair = task.metric_inputs(output, batch, Stage.TRAIN)
+
+    torch.testing.assert_close(result.loss, torch.tensor(offset**2), rtol=0, atol=0)
+    result.loss.backward()
+    torch.testing.assert_close(predictions.grad, torch.tensor([[-2 * offset]], dtype=dtype), rtol=0, atol=0)
+    assert pair is not None
+    torch.testing.assert_close(MeanAbsoluteError()(*pair), torch.tensor(offset), rtol=0, atol=0)
+
+
 def test_regression_task_multi_output_and_validation() -> None:
     info = TargetInfo(name="coords", num_outputs=3)
-    task = RegressionTask(info, loss=nn.L1Loss())
+    task = RegressionTask(info)
+    task.set_loss(nn.L1Loss())
 
     assert task.prediction_info == TensorInfo(layout=Layout.GLOBAL, channels=3)
     preds = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
@@ -112,6 +146,7 @@ def test_regression_task_multi_output_and_validation() -> None:
 def test_binned_regression_acceptance_pins_hl_gauss_predict_expectation_mae_and_bins_view() -> None:
     info = TargetInfo(name="age", num_outputs=1, value_range=(0.0, 100.0))
     task = BinnedRegressionTask(info, num_bins=21)
+    task.set_loss()
 
     assert CATALOG.registry("tasks").get("binned_regression") is BinnedRegressionTask
     assert task.metric_views == ("bins",)
@@ -158,6 +193,24 @@ def test_binned_regression_acceptance_pins_hl_gauss_predict_expectation_mae_and_
     assert acc.compute().item() == pytest.approx(1.0)
 
 
+def test_binned_regression_preserves_each_point_for_vector_distances() -> None:
+    class MeanEuclideanDistance(nn.Module):
+        def forward(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+            distances: torch.Tensor = torch.linalg.vector_norm(prediction - target, dim=-1)
+            return distances.mean()
+
+    task = BinnedRegressionTask(TargetInfo("xy", num_outputs=2, value_range=(0, 10)), num_bins=3)
+    task.set_loss(ExpectationLoss(task.bin_centers, distance=MeanEuclideanDistance()))
+    logits = torch.zeros(2, 6, requires_grad=True)
+    batch = Batch(inputs={}, size=2, targets={"xy": torch.tensor([[2.0, 1.0], [5.0, 5.0]])})
+    result = task.compute(ModelOutput(outputs={"xy": logits}), batch, Stage.TRAIN)
+
+    # Both points decode to (5, 5). Their distances are 5 and 0.
+    torch.testing.assert_close(result.loss, torch.tensor(2.5))
+    result.loss.backward()
+    torch.testing.assert_close(logits.grad, torch.tensor([[-0.5, 0, 0.5, -2 / 3, 0, 2 / 3], [0.0] * 6]))
+
+
 def test_binned_regression_multi_output_and_composite_loss() -> None:
     info = TargetInfo(name="pose", num_outputs=3, value_range=(-90.0, 90.0))
     task = BinnedRegressionTask(info, num_bins=19)
@@ -200,28 +253,41 @@ def test_binned_regression_multi_output_and_composite_loss() -> None:
     assert task.state_dict() == {}
 
 
-@pytest.mark.parametrize("bad_loss_cls", [nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss])
+class CustomMSE(nn.Module):
+    def forward(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return (prediction - target).square().mean()
+
+
+@pytest.mark.parametrize("bad_loss_cls", [nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss, CustomMSE])
 def test_binned_regression_rejects_raw_scalar_regression_losses(bad_loss_cls: type[nn.Module]) -> None:
     info = TargetInfo(name="age", num_outputs=1, value_range=(0.0, 100.0))
     with pytest.raises(ConfigError, match="expectation"):
-        BinnedRegressionTask(info, num_bins=5, loss=bad_loss_cls())
+        BinnedRegressionTask(info, num_bins=5).set_loss(bad_loss_cls())
 
     task = BinnedRegressionTask(info, num_bins=5)
     composite = CompositeLoss(
         losses={"hl_gauss": HLGaussLoss(task.loss_context()["bin_centers"]), "bad": bad_loss_cls()},
     )
-    with pytest.raises(ConfigError, match="expectation"):
+    with pytest.raises(ConfigError, match=r"loss\.bad.*expectation"):
         task.set_loss(composite)
 
 
-def test_binned_regression_accepts_custom_loss_and_rejects_invalid_configs() -> None:
+def test_regression_rejects_binned_loss_on_continuous_predictions() -> None:
+    task = RegressionTask(TargetInfo("age", num_outputs=1))
+    with pytest.raises(ConfigError, match=r"RegressionTask 'age'.*loss\.bins"):
+        task.set_loss(CompositeLoss({"value": nn.MSELoss(), "bins": TwoHotLoss([0, 1, 2])}))
+
+
+def test_binned_regression_accepts_custom_loss() -> None:
+    class CustomBinnedLoss(BinnedRegressionLoss):
+        def forward(self, outputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            assert outputs.shape == (2, 1, 5)
+            assert targets.shape == (2, 1)
+            return (outputs.mean(dim=-1) - targets).abs().mean()
+
     info = TargetInfo(name="age", num_outputs=1, value_range=(0.0, 100.0))
-
-    class _CustomBinnedLoss(nn.Module):
-        def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-            return (logits.mean(dim=1) - target).abs().mean()
-
-    task = BinnedRegressionTask(info, num_bins=5, loss=_CustomBinnedLoss())
+    task = BinnedRegressionTask(info, num_bins=5)
+    task.set_loss(CustomBinnedLoss([0, 25, 50, 75, 100]))
     out = task.compute(
         ModelOutput(outputs={"age": torch.zeros(2, 5)}),
         Batch(inputs={}, size=2, targets={"age": torch.tensor([10.0, 20.0])}),
@@ -229,6 +295,10 @@ def test_binned_regression_accepts_custom_loss_and_rejects_invalid_configs() -> 
     )
     assert out.loss.item() == pytest.approx(15.0)
 
+
+def test_binned_regression_rejects_invalid_configs() -> None:
+    info = TargetInfo(name="age", num_outputs=1, value_range=(0.0, 100.0))
+    task = BinnedRegressionTask(info, num_bins=5)
     with pytest.raises(ConfigError, match="value_range"):
         BinnedRegressionTask(TargetInfo(name="age", num_outputs=1), num_bins=5)
     with pytest.raises(ConfigError, match="without classes"):
@@ -275,6 +345,5 @@ def test_binned_regression_accepts_custom_loss_and_rejects_invalid_configs() -> 
             Stage.TRAIN,
         )
 
-    bad_logits: Any = torch.zeros(2, 4)
     with pytest.raises(ModelError):
-        task.predict(bad_logits)
+        task.predict(torch.zeros(2, 4))

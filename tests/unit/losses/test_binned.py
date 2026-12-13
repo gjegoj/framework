@@ -165,6 +165,18 @@ def test_expectation_loss_compares_against_exact_target_and_supports_custom_dist
 
 
 @pytest.mark.parametrize("loss_cls", [TwoHotLoss, HLGaussLoss, ExpectationLoss])
+def test_binned_losses_reduce_over_points_and_coordinates(loss_cls: type[nn.Module]) -> None:
+    loss = loss_cls([0.0, 1.0, 2.0])
+    logits = torch.tensor([[[1.0, 2.0, 0.0], [2.0, 0.0, 1.0]], [[0.0, 1.0, 2.0], [0.0, 0.0, 0.0]]], requires_grad=True)
+    targets = torch.tensor([[0.5, 0.0], [2.0, 1.25]])
+    actual = loss(logits, targets)
+    # Each coordinate contributes equally, just as in four independent scalar examples.
+    reference = loss(logits.reshape(4, 3), targets.reshape(4))
+    torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(torch.autograd.grad(actual, logits)[0], torch.autograd.grad(reference, logits)[0])
+
+
+@pytest.mark.parametrize("loss_cls", [TwoHotLoss, HLGaussLoss, ExpectationLoss])
 def test_binned_losses_reject_invalid_tensor_shapes(
     loss_cls: type[TwoHotLoss | HLGaussLoss | ExpectationLoss],
 ) -> None:
@@ -175,6 +187,8 @@ def test_binned_losses_reject_invalid_tensor_shapes(
         loss_fn(torch.zeros(2, 3), torch.zeros(2, 3))
     with pytest.raises(DataError):
         loss_fn(torch.zeros(2, 3), torch.zeros(3))
+    with pytest.raises(DataError):
+        loss_fn(torch.zeros(2, 2, 3), torch.zeros(4))
 
 
 def test_binned_losses_instantiate_from_registry_with_injected_centers_and_nested_distance() -> None:

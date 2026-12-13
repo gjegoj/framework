@@ -305,13 +305,14 @@ def _build_tasks(
             head = task_config.head
             if config.model.projection and head and head.source not in (None, FeatureKey.EMBEDDING):
                 raise ConfigError(f"Task '{task_name}' must read 'embedding' when using model.projection.")
+            if task_config.loss is None:
+                raise ConfigError(f"{task.context} requires an explicit loss.")
 
         predictions[task_name] = task.prediction_info
+        loss = None
         if task_config.loss is not None:
             loss = _build_task_loss(task_config.loss, catalog, task_name=task_name, loss_context=task.loss_context())
-            task.set_loss(loss)
-        elif group_size > 1 or not hasattr(task, "loss"):
-            raise ConfigError(f"Task '{task_name}' requires an explicit loss.")
+        task.set_loss(loss)
         if getattr(task.loss, "uses_in_batch_negatives", False):
             _validate_in_batch_negatives(config, prepared)
         tasks[task_name] = task
@@ -469,7 +470,7 @@ def _validate_head_loss_pairs(model: Model, tasks: Mapping[str, Task]) -> None:
         head = model.heads[task_name]
         if getattr(head, "outputs_cosines", False):
             continue
-        for path, term in iter_loss_terms(task.loss, f"tasks.{task_name}.loss"):
+        for path, term in iter_loss_terms(task.require_loss(), f"tasks.{task_name}.loss"):
             if getattr(term, "requires_cosines", False):
                 raise ConfigError(
                     f"{path}: {type(term).__name__} requires a head that outputs cosines "

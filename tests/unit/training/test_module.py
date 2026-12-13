@@ -10,7 +10,7 @@ from torch import nn
 from torchmetrics import Metric
 
 from mlfw.core import Batch, ConfigError, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
-from mlfw.tasks import Task, TaskResult
+from mlfw.tasks import MetricLearningTask, Task, TaskResult
 from mlfw.training import TaskMetricGroups, TrainingModule
 
 
@@ -27,7 +27,7 @@ class _ConstantTask(Task):
         self.value = value
         self.extra_metrics = extra_metrics or {}
         self.seen_outputs: list[ModelOutput] = []
-        self.loss = nn.Identity()
+        self.set_loss(nn.Identity())
 
     @property
     def prediction_info(self) -> TensorInfo:
@@ -42,12 +42,12 @@ class _ConstantTask(Task):
         self.seen_outputs.append(model_output)
         prediction = model_output.outputs[self.name]
         return TaskResult(
-            loss=self.loss(prediction.sum() * 0.0 + self.value),
+            loss=self.require_loss()(prediction.sum() * 0.0 + self.value),
             metrics=dict(self.extra_metrics),
         )
 
-    def predict(self, logits: torch.Tensor) -> torch.Tensor:
-        return logits
+    def predict(self, output: torch.Tensor) -> torch.Tensor:
+        return output
 
 
 class _MappingMetric(Metric):
@@ -233,6 +233,16 @@ def test_training_requires_at_least_one_positive_task_weight(names: tuple[str, .
         TrainingModule(
             model=_TinyModel(),
             tasks={name: _ConstantTask(name, weight=0.0, value=1.0) for name in names},
+            optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+        )
+
+
+def test_training_rejects_unconfigured_loss_before_optimizer_setup() -> None:
+    task = MetricLearningTask(TargetInfo("identity", classes=("a", "b")), embedding_dim=2)
+    with pytest.raises(ConfigError, match=r"identity.*set_loss"):
+        TrainingModule(
+            model=_TinyModel(),
+            tasks={"identity": task},
             optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         )
 

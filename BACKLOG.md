@@ -91,6 +91,6 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Why** — PyTorch skips the tensors inside our custom `Batch` when `data.loader.pin_memory` is enabled.
 - **What's needed** — Verify pinning of inputs and targets on CUDA with a `Batch.pin_memory()` prototype. Compare throughput and host memory usage with pinning enabled and disabled for single images and grouped views.
 
-### Review Regression Tasks for Simplification
+### Review Regression Tasks for Simplification (DONE)
 - **Why** — [RegressionTask and BinnedRegressionTask](src/mlfw/tasks/regression.py) handle scalar and multi-output targets differently across losses and metrics. Some of that complexity may be avoidable.
 - **What's needed** — Review shape handling, loss compatibility checks, and metric preparation. Identify simplifications that preserve prediction shapes, prevent unintended broadcasting, and keep both continuous and bin-level metrics correct.

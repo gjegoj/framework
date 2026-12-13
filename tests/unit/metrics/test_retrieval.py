@@ -136,7 +136,7 @@ def test_training_module_skips_unupdated_stage_metrics_and_logs_verification_dic
     class _ValOnlyTask(Task):
         def __init__(self) -> None:
             super().__init__(TargetInfo("identity"), weight=1.0)
-            self.loss = nn.Identity()
+            self.set_loss(nn.Identity())
 
         @property
         def prediction_info(self) -> TensorInfo:
@@ -157,8 +157,8 @@ def test_training_module_skips_unupdated_stage_metrics_and_logs_verification_dic
                 return None
             return model_output.outputs[self.name], batch.targets[self.name]
 
-        def predict(self, logits: torch.Tensor) -> torch.Tensor:
-            return F.normalize(logits, dim=1)
+        def predict(self, output: torch.Tensor) -> torch.Tensor:
+            return F.normalize(output, dim=1)
 
     class _IdentityModel(nn.Module):
         def __init__(self) -> None:

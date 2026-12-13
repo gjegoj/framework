@@ -56,10 +56,13 @@ def test_ranking_rejects_bad_group_before_loss_binding(num_scores: Any) -> None:
 
 def test_ranking_task_is_registered_and_preserves_prediction_shapes() -> None:
     assert task_registry.get("ranking") is RankingTask
-    task = RankingTask(_hard_target_info(), loss=RankNetLoss())
+    task = RankingTask(_hard_target_info())
+    task.set_loss(RankNetLoss())
 
     assert task.prediction_info == TensorInfo(Layout.GLOBAL, 1)
-    assert RankingTask(_prob_target_info(), loss=RankNetLoss()).prediction_info == TensorInfo(Layout.GLOBAL, 1)
+    probability_task = RankingTask(_prob_target_info())
+    probability_task.set_loss(RankNetLoss())
+    assert probability_task.prediction_info == TensorInfo(Layout.GLOBAL, 1)
     assert task.loss_context() == {}
 
     two_scores = torch.tensor([[2.0], [-1.0]])
@@ -74,7 +77,8 @@ def test_ranking_task_is_registered_and_preserves_prediction_shapes() -> None:
 
 @pytest.mark.parametrize("classes", [("right", "left"), ("0", "1"), ("first", "second"), ("-1", "1")])
 def test_hard_preferences_use_class_indices_with_custom_label_names(classes: tuple[str, str]) -> None:
-    task = RankingTask(TargetInfo(name="q", classes=classes), loss=MarginRankingLoss(margin=1))
+    task = RankingTask(TargetInfo(name="q", classes=classes))
+    task.set_loss(MarginRankingLoss(margin=1))
     output = ModelOutput(outputs={"q": torch.tensor([[2.0], [1.0], [1.0], [2.0]]).view(-1, 2, 1)})
     batch = _pair_batch("q", torch.tensor([1, 0]))
     assert task.compute(output, batch, Stage.TRAIN).loss.item() == 0.0
@@ -90,7 +94,8 @@ def test_ranking_task_margin_ranking_exact_mean_and_swap_flip_invariance() -> No
     targets = torch.tensor([1, 1], dtype=torch.int64)
     batch = _pair_batch("quality", targets)
 
-    task = RankingTask(_hard_target_info(), loss=MarginRankingLoss(margin=1.0))
+    task = RankingTask(_hard_target_info())
+    task.set_loss(MarginRankingLoss(margin=1.0))
     result = task.compute(ModelOutput(outputs={"quality": scores.view(-1, 2, 1)}), batch, Stage.TRAIN)
     assert result.loss.ndim == 0 and result.loss.dtype is torch.float32
     assert result.loss.item() == pytest.approx(1.5, rel=1e-6)
@@ -120,7 +125,8 @@ def test_ranking_task_margin_ranking_exact_mean_and_swap_flip_invariance() -> No
 
 
 def test_ranking_task_probabilistic_targets_accept_1d_and_2d_and_single_row_fp16() -> None:
-    task = RankingTask(_prob_target_info(), loss=RankNetLoss())
+    task = RankingTask(_prob_target_info())
+    task.set_loss(RankNetLoss())
 
     # Single pair with 2D (1, 1) target and 1D (1,) target match exactly.
     scores = torch.tensor([[2.0], [1.0]], requires_grad=True)
@@ -160,6 +166,8 @@ def test_ranking_task_probabilistic_targets_accept_1d_and_2d_and_single_row_fp16
 
 def test_ranking_task_deferred_loss_and_failed_switch_preserve_state() -> None:
     task = RankingTask(_prob_target_info())
+    with pytest.raises(ConfigError, match=r"quality.*explicit loss"):
+        task.set_loss()
     with pytest.raises(ConfigError, match=r"quality.*set_loss"):
         task.compute(
             ModelOutput(outputs={"quality": torch.randn(2, 1)}),
@@ -190,7 +198,7 @@ def test_ranking_task_deferred_loss_and_failed_switch_preserve_state() -> None:
 )
 def test_ranking_task_rejects_incompatible_target_metadata(bad_target: TargetInfo) -> None:
     with pytest.raises(ConfigError):
-        RankingTask(bad_target, loss=RankNetLoss())
+        RankingTask(bad_target).set_loss(RankNetLoss())
 
 
 @pytest.mark.parametrize(
@@ -210,7 +218,7 @@ def test_ranking_task_rejects_incompatible_or_invalid_losses(
     match: str,
 ) -> None:
     with pytest.raises(ConfigError, match=match):
-        RankingTask(target_info, loss=bad_loss)
+        RankingTask(target_info).set_loss(bad_loss)
 
 
 def test_ranking_task_allows_zero_weight_and_rejects_negative_weight() -> None:
@@ -220,7 +228,8 @@ def test_ranking_task_allows_zero_weight_and_rejects_negative_weight() -> None:
 
 
 def test_ranking_task_rejects_invalid_runtime_shapes_or_dtypes() -> None:
-    hard_task = RankingTask(_hard_target_info(), loss=RankNetLoss())
+    hard_task = RankingTask(_hard_target_info())
+    hard_task.set_loss(RankNetLoss())
     scores = torch.randn(4, 1)
     with pytest.raises(DataError, match="int64"):
         hard_task.compute(
@@ -241,7 +250,8 @@ def test_ranking_task_rejects_invalid_runtime_shapes_or_dtypes() -> None:
             Stage.TRAIN,
         )
 
-    prob_task = RankingTask(_prob_target_info(), loss=RankNetLoss())
+    prob_task = RankingTask(_prob_target_info())
+    prob_task.set_loss(RankNetLoss())
     with pytest.raises(DataError, match="floating-point"):
         prob_task.compute(
             ModelOutput(outputs={"quality": scores.view(-1, 2, 1)}),
@@ -268,11 +278,12 @@ class OrderedMarginLoss(RankingLoss):
 
 def test_ordered_scores_reject_a_target_even_without_class_or_shape_metadata() -> None:
     with pytest.raises(ConfigError, match="without a target"):
-        RankingTask(TargetInfo("quality"), loss=OrderedMarginLoss())
+        RankingTask(TargetInfo("quality")).set_loss(OrderedMarginLoss())
 
 
 def test_ordered_scores_without_targets_and_exact_gradients() -> None:
-    task = RankingTask(TargetInfo("quality", has_target=False), loss=OrderedMarginLoss())
+    task = RankingTask(TargetInfo("quality", has_target=False))
+    task.set_loss(OrderedMarginLoss())
     scores = torch.tensor([[4.0, 2.0, 0.0], [2.0, 0.0, 1.0]], requires_grad=True)
     batch = Batch(inputs={}, size=2)
     result = task.compute(ModelOutput(outputs={"quality": scores.unsqueeze(-1)}), batch, Stage.TRAIN)
@@ -289,8 +300,9 @@ def test_ordered_scores_without_targets_and_exact_gradients() -> None:
 @pytest.mark.parametrize("loss", [RankNetLoss(), MarginRankingLoss()])
 def test_pairwise_losses_require_supervision_and_two_scores(loss: nn.Module) -> None:
     with pytest.raises(ConfigError, match="target"):
-        RankingTask(TargetInfo("quality", has_target=False), loss=loss)
-    task = RankingTask(_hard_target_info(), loss=loss)
+        RankingTask(TargetInfo("quality", has_target=False)).set_loss(loss)
+    task = RankingTask(_hard_target_info())
+    task.set_loss(loss)
     with pytest.raises(ModelError, match="two"):
         task.compute(
             ModelOutput(outputs={"quality": torch.ones(2, 3, 1)}),
@@ -301,7 +313,8 @@ def test_pairwise_losses_require_supervision_and_two_scores(loss: nn.Module) -> 
 
 def test_margin_receives_unchanged_scores_and_preferences_and_rejects_float_labels() -> None:
     loss = MarginRankingLoss()
-    task = RankingTask(_hard_target_info(), loss=loss)
+    task = RankingTask(_hard_target_info())
+    task.set_loss(loss)
     observed: list[tuple[torch.Tensor, ...]] = []
     loss.register_forward_pre_hook(lambda module, args: observed.append(args))
     output = ModelOutput(outputs={"quality": torch.tensor([[[2.0], [1.0]], [[0.0], [3.0]]])})
@@ -326,13 +339,15 @@ def test_project_ranking_receives_the_original_target() -> None:
             torch.testing.assert_close(target, torch.tensor([[2, 0, 1]], dtype=torch.int32))
             return (scores * target).sum()
 
-    task = RankingTask(TargetInfo("q", num_outputs=3), loss=OrderedLabels())
+    task = RankingTask(TargetInfo("q", num_outputs=3))
+    task.set_loss(OrderedLabels())
     output = ModelOutput(outputs={"q": torch.tensor([[[1.0], [3.0], [2.0]]])})
     assert task.compute(output, Batch(inputs={}, size=1, targets={"q": target}), Stage.TRAIN).loss.item() == 4.0
 
 
 def test_supervised_ranking_rejects_unexpected_additional_target() -> None:
-    task = RankingTask(_hard_target_info(), loss=RankNetLoss())
+    task = RankingTask(_hard_target_info())
+    task.set_loss(RankNetLoss())
     batch = _pair_batch("quality", torch.tensor([1]))
     batch.targets["extra"] = torch.tensor([0])
     with pytest.raises(DataError, match="unexpected"):
@@ -344,4 +359,4 @@ def test_custom_ranking_loss_must_use_mean_reduction() -> None:
         reduction = "sum"
 
     with pytest.raises(ConfigError, match="reduction='mean'"):
-        RankingTask(TargetInfo("quality", has_target=False), loss=SumLoss())
+        RankingTask(TargetInfo("quality", has_target=False)).set_loss(SumLoss())

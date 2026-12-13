@@ -24,38 +24,34 @@ class MetricLearningTask(Task):
     Args:
         target_info (TargetInfo): Target metadata from ``IdentityEncoder`` or ``LabelEncoder``.
         embedding_dim (int): Output embedding dimensionality shared with the head and default ``ArcFaceLoss``.
-        weight (float): Multi-task loss weight. Defaults to ``1.0``.
-        loss (nn.Module | None): Optional custom loss; defaults to ``ArcFaceLoss``.
+        weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
-    def __init__(
-        self,
-        target_info: TargetInfo,
-        embedding_dim: int,
-        weight: float = 1.0,
-        loss: nn.Module | None = None,
-    ) -> None:
+    def __init__(self, target_info: TargetInfo, embedding_dim: int, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
-        if isinstance(embedding_dim, bool) or not isinstance(embedding_dim, int) or embedding_dim < 1:
+        if type(embedding_dim) is not int or embedding_dim < 1:
             raise ConfigError(
-                f"MetricLearningTask '{self.name}': embedding_dim must be a positive integer, got {embedding_dim!r}.",
+                f"{self.context}: embedding_dim must be a positive integer, got {embedding_dim!r}.",
             )
-        self.embedding_dim = embedding_dim
         if target_info.geometry is not Geometry.NONE:
-            raise ConfigError(f"MetricLearningTask '{self.name}' requires a global target.")
+            raise ConfigError(f"{self.context} requires a global target.")
         if target_info.num_classes is None or target_info.num_classes < 2:
-            raise ConfigError(f"MetricLearningTask '{self.name}' requires a target_encoder with at least 2 identities.")
-        if loss is None:
-            loss = ArcFaceLoss(
-                num_classes=target_info.num_classes,
-                embedding_dim=self.embedding_dim,
-                ignore_index=target_info.ignore_index,
-            )
-        self.set_loss(loss)
+            raise ConfigError(f"{self.context} requires a target_encoder with at least 2 identities.")
+        if target_info.num_outputs is not None:
+            raise ConfigError(f"{self.context} requires one identity index per sample.")
+        self.embedding_dim = embedding_dim
 
     @property
     def prediction_info(self) -> TensorInfo:
         return TensorInfo(Layout.GLOBAL, self.embedding_dim)
+
+    def default_loss(self) -> nn.Module:
+        assert self.target_info.num_classes is not None
+        return ArcFaceLoss(
+            num_classes=self.target_info.num_classes,
+            embedding_dim=self.embedding_dim,
+            ignore_index=self.target_info.ignore_index,
+        )
 
     def loss_context(self) -> dict[str, Any]:
         """Inject ``embedding_dim`` alongside ``num_classes`` and optional ``ignore_index``."""
@@ -63,20 +59,16 @@ class MetricLearningTask(Task):
 
     def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute training loss, returning 0 on open-set evaluation splits with unseen identities."""
-        embeddings = model_output.outputs[self.name]
-        if embeddings.ndim != 2 or embeddings.shape[1] != self.embedding_dim:
-            raise ModelError(
-                f"MetricLearningTask '{self.name}' requires embeddings (B, {self.embedding_dim}), "
-                f"got {tuple(embeddings.shape)}.",
-            )
-        # In open-set runs, validation/test identities are unseen during training so training prototypes do not apply.
+        embeddings, target = self._prepare_batch(model_output, batch)
+        # Training prototypes do not cover unseen identities.
         if self.target_info.open_set and stage is not Stage.TRAIN:
+            self.require_loss()
             return TaskResult(loss=(embeddings * 0.0).sum())
-        return self._evaluate_loss(embeddings, batch.targets[self.name])
+        return self._evaluate_loss(embeddings, target)
 
-    def predict(self, logits: Tensor) -> Tensor:
+    def predict(self, output: Tensor) -> Tensor:
         """Return unit-length L2-normalized embedding directions (float32-safe for fp16 inputs)."""
-        return F.normalize(logits.float(), dim=1).to(dtype=logits.dtype)
+        return F.normalize(output.float(), dim=1).to(dtype=output.dtype)
 
     def metric_inputs(
         self,
@@ -90,17 +82,20 @@ class MetricLearningTask(Task):
         self.validate_metric_view(view)
         if stage is Stage.TRAIN or self.name not in model_output.outputs or self.name not in batch.targets:
             return None
-        embeddings = model_output.outputs[self.name]
-        if embeddings.ndim != 2 or embeddings.shape[1] != self.embedding_dim:
-            raise ModelError(
-                f"MetricLearningTask '{self.name}' requires embeddings (B, {self.embedding_dim}), "
-                f"got {tuple(embeddings.shape)}.",
-            )
-        targets = batch.targets[self.name].long()
+        embeddings, target = self._prepare_batch(model_output, batch)
+        target = target.long()
         if self.target_info.ignore_index is not None:
-            valid = targets != self.target_info.ignore_index
+            valid = target != self.target_info.ignore_index
             if not valid.any():
                 return None
             if not valid.all():
-                embeddings, targets = embeddings[valid], targets[valid]
-        return self.predict(embeddings), targets
+                embeddings, target = embeddings[valid], target[valid]
+        return self.predict(embeddings), target
+
+    def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
+        embeddings = self._require_output(model_output)
+        if embeddings.ndim != 2 or embeddings.shape[1] != self.embedding_dim:
+            raise ModelError(
+                f"{self.context} requires embeddings (B, {self.embedding_dim}), got {tuple(embeddings.shape)}."
+            )
+        return embeddings, self._require_target(batch)

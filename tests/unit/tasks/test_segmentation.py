@@ -25,6 +25,7 @@ from mlfw.tasks import BinarySegmentationTask, SegmentationTask
 def test_mask_metadata_drives_prediction_loss_and_metrics() -> None:
     target = TargetInfo(name="mask", geometry=Geometry.MASK, classes=("bg", "fg"), ignore_index=255)
     task = SegmentationTask(target)
+    task.set_loss()
     logits = torch.tensor([[[[0.0, 7.0]], [[2.0, -3.0]]]], requires_grad=True)
     mask = torch.tensor([[[1, 255]]])
     output = ModelOutput(outputs={"mask": logits})
@@ -48,6 +49,11 @@ def test_segmentation_handles_all_ignored_mask_and_composite_loss() -> None:
     logits = torch.randn(2, 3, 4, 4, requires_grad=True)
     all_ignored = torch.full((2, 4, 4), 255, dtype=torch.long)
 
+    with pytest.raises(ConfigError, match=r"mask.*set_loss"):
+        task.compute(
+            ModelOutput(outputs={"mask": logits}), Batch(inputs={}, size=2, targets={"mask": all_ignored}), Stage.TRAIN
+        )
+    task.set_loss()
     zero_res = task.compute(
         ModelOutput(outputs={"mask": logits}), Batch(inputs={}, size=2, targets={"mask": all_ignored}), Stage.TRAIN
     )
@@ -84,6 +90,7 @@ def test_segmentation_requires_mask_and_class_count(target: TargetInfo, error: s
 def test_segmentation_rejects_mismatched_logits_and_target_resolution() -> None:
     target = TargetInfo(name="mask", geometry=Geometry.MASK, classes=("bg", "fg"))
     task = SegmentationTask(target)
+    task.set_loss()
     with pytest.raises(ModelError, match=r"mask.*resolution"):
         task.compute(
             ModelOutput(outputs={"mask": torch.zeros(1, 2, 4, 4)}),
@@ -92,9 +99,18 @@ def test_segmentation_rejects_mismatched_logits_and_target_resolution() -> None:
         )
 
 
+def test_segmentation_rejects_extra_channels_even_when_every_pixel_is_ignored() -> None:
+    task = SegmentationTask(TargetInfo("mask", geometry=Geometry.MASK, classes=("bg", "fg"), ignore_index=255))
+    task.set_loss()
+    batch = Batch(inputs={}, size=1, targets={"mask": torch.full((1, 2, 2), 255)})
+    with pytest.raises(ModelError, match=r"mask.*\(B, 2, H, W\).*\(1, 3, 2, 2\)"):
+        task.compute(ModelOutput(outputs={"mask": torch.zeros(1, 3, 2, 2)}), batch, Stage.TRAIN)
+
+
 def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None:
     target = TargetInfo(name="fg", geometry=Geometry.MASK, classes=("bg", "fg"), ignore_index=255)
     task = BinarySegmentationTask(target)
+    task.set_loss()
 
     assert CATALOG.registry("tasks").get("binary_segmentation") is BinarySegmentationTask
     assert task.prediction_info == TensorInfo(layout=Layout.SPATIAL, channels=1)
@@ -148,7 +164,7 @@ def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None
     assert small_iou.compute().item() == 1.0
 
     with pytest.raises(ConfigError, match="_target_: bce"):
-        BinarySegmentationTask(target, loss=nn.BCEWithLogitsLoss())
+        BinarySegmentationTask(target).set_loss(nn.BCEWithLogitsLoss())
     with pytest.raises(ConfigError, match="exactly 2 classes"):
         BinarySegmentationTask(
             TargetInfo(name="fg", geometry=Geometry.MASK, classes=("bg", "a", "b")),

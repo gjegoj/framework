@@ -1,5 +1,8 @@
 """Tests for ClassificationTask."""
 
+import math
+from typing import Literal
+
 import pytest
 import torch
 from torch import nn
@@ -9,6 +12,7 @@ from mlfw.core import (
     CATALOG,
     Batch,
     ConfigError,
+    DataError,
     Geometry,
     Layout,
     ModelError,
@@ -24,6 +28,7 @@ from mlfw.tasks import BinaryClassificationTask, ClassificationTask, MultilabelT
 def test_classification_task_derives_head_width_and_uses_cross_entropy_with_ignore_index() -> None:
     info = TargetInfo(name="breed", classes=("a", "b", "c"), ignore_index=-100)
     task = ClassificationTask(info)
+    task.set_loss()
     outputs = {"breed": torch.tensor([[2.0, 0.0, -1.0], [0.0, 3.0, 1.0], [5.0, 0.0, 0.0]], requires_grad=True)}
     targets = torch.tensor([0, 1, -100])
 
@@ -39,9 +44,32 @@ def test_classification_task_derives_head_width_and_uses_cross_entropy_with_igno
     assert CATALOG.registry("tasks").get("classification") is ClassificationTask
 
 
+def test_classification_requires_the_declared_channel_count() -> None:
+    task = ClassificationTask(TargetInfo("species", classes=("cat", "dog")))
+    task.set_loss()
+    batch = Batch(inputs={}, size=2, targets={"species": torch.tensor([0, 1])})
+    with pytest.raises(ModelError, match=r"species.*\(B, 2\).*\(2, 3\)"):
+        task.compute(ModelOutput(outputs={"species": torch.zeros(2, 3)}), batch, Stage.TRAIN)
+
+
+def test_missing_supervision_fails_for_loss_but_skips_metric_updates() -> None:
+    task = ClassificationTask(TargetInfo("species", classes=("cat", "dog")))
+    task.set_loss()
+    batch = Batch(inputs={}, size=1)
+    output = ModelOutput(outputs={"species": torch.zeros(1, 2)})
+    missing = ModelOutput(outputs={})
+    with pytest.raises(ModelError, match=r"species.*missing model output"):
+        task.compute(missing, batch, Stage.TRAIN)
+    with pytest.raises(DataError, match=r"species.*missing target"):
+        task.compute(output, batch, Stage.TRAIN)
+    assert task.metric_inputs(output, batch, Stage.VAL) is None
+    assert task.metric_inputs(missing, batch, Stage.VAL) is None
+
+
 def test_classification_task_handles_all_ignored_batch_without_nan() -> None:
     info = TargetInfo(name="breed", classes=("a", "b"), ignore_index=255)
     task = ClassificationTask(info)
+    task.set_loss()
     logits = torch.tensor([[1.0, -1.0], [0.5, 0.2]], requires_grad=True)
     result = task.compute(
         ModelOutput(outputs={"breed": logits}),
@@ -65,6 +93,16 @@ def test_classification_task_handles_all_ignored_batch_without_nan() -> None:
 def test_classification_task_rejects_incompatible_target_info(target: TargetInfo, match: str) -> None:
     with pytest.raises(ConfigError, match=match):
         ClassificationTask(target)
+
+
+def test_inherited_task_errors_identify_the_project_class_and_configured_name() -> None:
+    class BreedTask(ClassificationTask):
+        pass
+
+    with pytest.raises(ConfigError, match=r"BreedTask 'breed'.*at least 2 classes"):
+        BreedTask(TargetInfo("breed"))
+    with pytest.raises(ConfigError, match=r"BreedTask 'breed'.*weight"):
+        BreedTask(TargetInfo("breed", classes=("a", "b")), weight=-1)
 
 
 @pytest.mark.parametrize("task", [ClassificationTask, BinaryClassificationTask])
@@ -126,6 +164,7 @@ def test_classification_task_logs_composite_loss_components() -> None:
 def test_classification_task_soft_targets_work_with_custom_ignore_index_and_exclude_zero_rows() -> None:
     info = TargetInfo(name="breed", classes=("a", "b", "c"), ignore_index=255)
     task = ClassificationTask(info)
+    task.set_loss()
     logits = torch.tensor([[2.0, 0.0, -1.0], [0.0, 2.0, 0.0], [5.0, -5.0, 0.0]], requires_grad=True)
     # Row 2 was zeroed by MixUp/CutMix because it touched ignore_index=255.
     soft = torch.tensor([[0.8, 0.2, 0.0], [0.1, 0.9, 0.0], [0.0, 0.0, 0.0]])
@@ -142,6 +181,7 @@ def test_classification_task_soft_targets_work_with_custom_ignore_index_and_excl
 
 def test_binary_classification_reports_the_rejected_bce_term_and_keeps_its_loss() -> None:
     task = BinaryClassificationTask(TargetInfo(name="defect", classes=("ok", "bad")))
+    task.set_loss()
     original = task.loss
     nested = CompositeLoss({"aux": CompositeLoss({"raw": nn.BCEWithLogitsLoss()})})
 
@@ -150,9 +190,42 @@ def test_binary_classification_reports_the_rejected_bce_term_and_keeps_its_loss(
     assert task.loss is original
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["binary", "multilabel"])
+@pytest.mark.parametrize("focal", [False, True])
+def test_soft_targets_preserve_small_gradients_under_autocast(
+    dtype: torch.dtype, mode: Literal["binary", "multilabel"], focal: bool
+) -> None:
+    # Both probabilities round to 0.5 in FP16 and BF16, which would erase the gradient at zero logits.
+    delta = 2**-13
+    target = torch.tensor([[0.5 + delta, 0.5 - delta]])
+    task: BinaryClassificationTask | MultilabelTask
+    if mode == "binary":
+        task = BinaryClassificationTask(TargetInfo("label", classes=("a", "b")))
+        expected = torch.tensor([[delta]])
+    else:
+        task = MultilabelTask(TargetInfo("label", classes=("a", "b"), num_outputs=2))
+        expected = torch.tensor([[-delta / 2, delta / 2]])
+    if focal:
+        task.set_loss(FocalLoss(mode=mode, gamma=2))
+        # At zero logits the derivative for gamma=2 is this multiple of the BCE derivative.
+        expected *= 0.25 + 0.5 * math.log(2)
+    else:
+        task.set_loss()
+
+    logits = torch.zeros_like(expected, dtype=dtype, requires_grad=True)
+    batch = Batch(inputs={}, size=1, targets={"label": target})
+    with torch.autocast("cpu", dtype=dtype):
+        result = task.compute(ModelOutput(outputs={"label": logits}), batch, Stage.TRAIN)
+    result.loss.backward()
+
+    torch.testing.assert_close(logits.grad, expected.to(dtype), rtol=0, atol=0)
+
+
 def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
     info = TargetInfo(name="defect", classes=("ok", "defect"), ignore_index=255)
     task = BinaryClassificationTask(info)
+    task.set_loss()
 
     assert CATALOG.registry("tasks").get("binary_classification") is BinaryClassificationTask
     assert task.prediction_info == TensorInfo(layout=Layout.GLOBAL, channels=1)
@@ -200,7 +273,7 @@ def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
 
     # Raw torch.nn.BCEWithLogitsLoss is rejected directly and inside CompositeLoss.
     with pytest.raises(ConfigError, match="_target_: bce"):
-        BinaryClassificationTask(info, loss=nn.BCEWithLogitsLoss())
+        BinaryClassificationTask(info).set_loss(nn.BCEWithLogitsLoss())
     with pytest.raises(ConfigError, match="_target_: bce"):
         task.set_loss(CompositeLoss({"bce": nn.BCEWithLogitsLoss()}))
 
@@ -217,6 +290,7 @@ def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
 def test_multilabel_task_contracts_soft_targets_and_torchmetrics() -> None:
     info = TargetInfo(name="tags", classes=("sun", "rain", "fog"), num_outputs=3)
     task = MultilabelTask(info)
+    task.set_loss()
 
     assert CATALOG.registry("tasks").get("multilabel") is MultilabelTask
     assert task.prediction_info == TensorInfo(layout=Layout.GLOBAL, channels=3)
