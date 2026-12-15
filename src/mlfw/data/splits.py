@@ -11,15 +11,44 @@ import pandas as pd
 from sklearn.model_selection import GroupShuffleSplit, train_test_split
 
 from mlfw.core import CATALOG, Category, ConfigError, DataError, Registry, SplitStrategy, Stage
+from mlfw.data.columns import normalize_label, require_column_values, validate_column
 
 log = logging.getLogger(__name__)
 split_registry: Registry[SplitStrategy] = CATALOG.registry(Category.SPLITS)
 
 
-def _validate_column(column: str, strategy: str) -> str:
-    if not isinstance(column, str) or not column.strip():
-        raise ConfigError(f"{strategy}: 'column' must be a non-empty string, got {column!r}.")
-    return column
+def split_table(frame: pd.DataFrame, strategy: SplitStrategy) -> dict[str, pd.DataFrame]:
+    """Partition the original rows in the order returned by the strategy.
+
+    The strategy sees zero-based positions even when the source has a custom index.
+    Validate each position before selecting rows from the unmodified source.
+    """
+    indices = strategy.split(frame.reset_index(drop=True))
+    validate_split_names(indices)
+    _validate_partition(indices, len(frame))
+    return {stage: frame.iloc[positions] for stage, positions in indices.items()}
+
+
+def validate_split_names(splits: Mapping[str, object]) -> None:
+    """Reject unknown stages, including empty splits that preparation would discard."""
+    for name in splits:
+        if name not in Stage:
+            raise DataError(f"Unknown split {name!r}. Expected one of {sorted(Stage)}.")
+
+
+def _validate_partition(splits: Mapping[str, list[int]], rows: int) -> None:
+    assigned: list[str | None] = [None] * rows
+    for name, positions in splits.items():
+        for pos in positions:
+            if isinstance(pos, bool) or not isinstance(pos, (int, np.integer)) or not 0 <= pos < rows:
+                raise DataError(
+                    f"Split '{name}' contains invalid row position {pos!r}. Expected an integer in [0, {rows})."
+                )
+            if (previous := assigned[pos]) is not None:
+                raise DataError(f"Row position {pos} appears twice in splits '{previous}' and '{name}'.")
+            assigned[pos] = name
+    if None in assigned:
+        raise DataError(f"Row position {assigned.index(None)} has no split. Filter unwanted rows in the DataSource.")
 
 
 def _validate_ratio_params(val_size: float, test_size: float, seed: int) -> None:
@@ -38,15 +67,6 @@ def _validate_ratio_params(val_size: float, test_size: float, seed: int) -> None
 def _require_non_empty(frame: pd.DataFrame) -> None:
     if len(frame) == 0:
         raise DataError("Cannot split an empty dataset table.")
-
-
-def _require_column(frame: pd.DataFrame, column: str, strategy: str) -> pd.Series[Any]:
-    if column not in frame.columns:
-        raise ConfigError(f"{strategy}: column '{column}' not found in dataset columns {list(frame.columns)}.")
-    series = frame[column]
-    if series.isna().any():
-        raise DataError(f"{strategy}: column '{column}' contains missing values.")
-    return series
 
 
 def _format_counts(splits: Mapping[str, list[int]]) -> str:
@@ -105,7 +125,7 @@ class ColumnSplit(SplitStrategy):
     """Partitions rows according to explicit subset labels in a table column."""
 
     def __init__(self, column: str = "split", mapping: Mapping[str, str] | None = None) -> None:
-        self.column = _validate_column(column, "ColumnSplit")
+        self.column = validate_column(column, context="ColumnSplit")
         if mapping is None:
             self.mapping: dict[str, str] | None = None
         else:
@@ -126,7 +146,7 @@ class ColumnSplit(SplitStrategy):
     def split(self, frame: pd.DataFrame) -> dict[str, list[int]]:
         """Group row indices by column value, optionally normalized through `mapping`."""
         _require_non_empty(frame)
-        series = _require_column(frame, self.column, "ColumnSplit")
+        series = require_column_values(frame, self.column, context="ColumnSplit")
 
         subsets: dict[str, list[int]] = {}
         for pos, raw_val in enumerate(series.tolist()):
@@ -173,7 +193,7 @@ class RandomSplit(SplitStrategy):
 
 @split_registry.register("stratified")
 class StratifiedSplit(SplitStrategy):
-    """Class-stratified (or quantile-binned continuous) partition preserving target proportions."""
+    """Stratify by raw column values or quantile bins. Use one spelling per class for categorical labels."""
 
     def __init__(
         self,
@@ -183,7 +203,7 @@ class StratifiedSplit(SplitStrategy):
         seed: int = 42,
         bins: int | None = None,
     ) -> None:
-        self.column = _validate_column(column, "StratifiedSplit")
+        self.column = validate_column(column, context="StratifiedSplit")
         _validate_ratio_params(val_size, test_size, seed)
         if bins is not None and (isinstance(bins, bool) or not isinstance(bins, int) or bins < 2):
             raise ConfigError(f"StratifiedSplit: 'bins' must be an int >= 2, got {bins!r}.")
@@ -195,7 +215,7 @@ class StratifiedSplit(SplitStrategy):
     def split(self, frame: pd.DataFrame) -> dict[str, list[int]]:
         """Stratify positional row indices by `self.column` (or quantile bins when `bins` is set)."""
         _require_non_empty(frame)
-        labels = _require_column(frame, self.column, "StratifiedSplit")
+        labels = require_column_values(frame, self.column, context="StratifiedSplit")
         if self.bins is not None:
             if not pd.api.types.is_numeric_dtype(labels) or pd.api.types.is_bool_dtype(labels):
                 raise DataError(
@@ -226,7 +246,11 @@ class StratifiedSplit(SplitStrategy):
 
 @split_registry.register("group")
 class GroupSplit(SplitStrategy):
-    """Group-aware partition guaranteeing no group ID leaks across subsets."""
+    """Keep each group in one split. Trim text IDs as in IdentityEncoder and preserve numeric group order.
+
+    For IDs such as ``001``, set ``dtype: {identity: string}`` on the CSV source when
+    splitting by ``column: identity``. Zeros lost during import cannot be recovered here.
+    """
 
     def __init__(
         self,
@@ -235,7 +259,7 @@ class GroupSplit(SplitStrategy):
         test_size: float = 0.0,
         seed: int = 42,
     ) -> None:
-        self.column = _validate_column(column, "GroupSplit")
+        self.column = validate_column(column, context="GroupSplit")
         _validate_ratio_params(val_size, test_size, seed)
         self.val_size = val_size
         self.test_size = test_size
@@ -244,7 +268,11 @@ class GroupSplit(SplitStrategy):
     def split(self, frame: pd.DataFrame) -> dict[str, list[int]]:
         """Partition positional row indices without sharing `self.column` groups across splits."""
         _require_non_empty(frame)
-        groups = _require_column(frame, self.column, "GroupSplit")
+        groups = require_column_values(frame, self.column, context="GroupSplit")
+        if not pd.api.types.is_numeric_dtype(groups):
+            groups = groups.map(normalize_label)
+            if groups.eq("").any():
+                raise DataError(f"GroupSplit: empty group ID in column '{self.column}'.")
         indices = np.arange(len(frame))
 
         try:

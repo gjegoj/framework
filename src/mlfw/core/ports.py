@@ -27,7 +27,13 @@ class DataSource(ABC):
 
 
 class InputEncoder(ABC):
-    """Decodes and validates one named input stream across load -> transform -> encode."""
+    """Decode one model input or auxiliary stream.
+
+    For model inputs, ``describe(name)`` declares the modality. Set ``geometry`` to
+    ``Geometry.IMAGE`` for images that participate in spatial transforms.
+    Auxiliary streams use only ``validate`` and ``load``. Transforms see the raw
+    values in ``sample.aux``, which the dataset discards before collation.
+    """
 
     @property
     def geometry(self) -> Geometry:
@@ -37,6 +43,10 @@ class InputEncoder(ABC):
     @abstractmethod
     def describe(self, name: str) -> InputInfo:
         """Return modality metadata for this input stream."""
+
+    def validate(self, frame: Any) -> None:
+        """Check each retained split before target fitting, without decoding samples."""
+        del frame
 
     @abstractmethod
     def load(self, row: Mapping[str, Any]) -> Any:

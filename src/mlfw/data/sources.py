@@ -127,7 +127,12 @@ def _normalize_split_sources(value: SplitSourceValue, *, context: str) -> list[t
 
 @source_registry.register("table")
 class TableSource(DataSource):
-    """Loads `.csv`, `.tsv`, `.json`, or `.jsonl` manifests into DataFrames with a `_source` column."""
+    """Load tables and pass reader options such as ``dtype`` and ``engine`` directly to pandas.
+
+    Each CSV, TSV, JSON or JSONL file is read separately before concatenation.
+    For CSV identifiers with leading zeros, use e.g. ``dtype: {identity: string}``.
+    Each row retains its source in ``_source``.
+    """
 
     def __init__(
         self,

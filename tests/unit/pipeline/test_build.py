@@ -783,7 +783,7 @@ def test_example_inputs_prefers_val_over_train() -> None:
 def test_build_rejects_batch_transform_in_sample_section(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     config.transforms.train = ComponentConfig(target="MixUp", alpha=0.4)
-    with pytest.raises(ConfigError, match=r"\[transforms\.train\].*Batch transform"):
+    with pytest.raises(ConfigError, match="Split 'train': Batch transform 'MixUp' cannot run on individual samples"):
         build_experiment(config)
 
 

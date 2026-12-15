@@ -8,40 +8,27 @@ from typing import Any
 import pandas as pd
 import torch
 
-from mlfw.core import DataError, TargetInfo
-from mlfw.data.encoders.base import (
-    TargetEncoder,
-    is_missing,
-    normalize_label,
-    read_cell,
-    require_columns,
-    target_registry,
-    validate_column,
-    validate_ignore_index,
-)
-from mlfw.data.encoders.vocabulary import (
-    ClassVocabulary,
-    build_class_lookup,
-    lookup_class,
-    raise_unknown_classes,
-    resolve_classes,
-)
+from mlfw.core import ConfigError, DataError, TargetEncoder, TargetInfo
+from mlfw.data.columns import is_missing, normalize_label, read_cell, require_columns, validate_column
+from mlfw.data.encoders.base import target_registry, validate_ignore_index
+from mlfw.data.encoders.vocabulary import ClassVocabulary, lookup_class, raise_unknown_classes, resolve_classes
 
 
 @target_registry.register("label")
 class LabelEncoder(TargetEncoder):
-    """Encodes closed-set class labels into ``int64`` indices against an explicit vocabulary.
+    """Match cells to declared class names. Mapping keys specify output indices.
 
-    Cells may contain either a declared class name or its integer index. Missing cells map to ``ignore_index`` when
-    set, or raise ``DataError`` when ``ignore_index`` is ``None``.
+    Both ``classes: [cat, dog]`` and ``classes: {0: cat, 1: dog}`` read ``cat`` and ``dog``
+    and emit ``int64`` indices 0 and 1. For a column containing 0 and 1, declare
+    ``classes: ["0", "1"]``. Read the column as a string to preserve signs or leading zeros.
 
     Args:
         name (str): Task key supplied by the experiment builder.
         column (str): Table column containing class labels.
         classes (ClassVocabulary): Ordered class names, contiguous ``0..N-1`` index mapping, or path to a ``.txt`` file
             with one class name per line.
-        ignore_index (int | None): Index emitted for missing cells; ``None`` forbids missing labels with a
-            ``DataError``. Defaults to ``None``.
+        ignore_index (int | None): Index outside the class range for missing cells. By default missing labels
+            raise ``DataError``.
     """
 
     def __init__(
@@ -57,7 +44,12 @@ class LabelEncoder(TargetEncoder):
         self.column = validate_column(column, context=self._context)
         self.ignore_index = validate_ignore_index(ignore_index, context=self._context)
         self.classes = resolve_classes(classes, context=self._context)
-        self._lookup = build_class_lookup(self.classes, context=self._context)
+        if self.ignore_index is not None and 0 <= self.ignore_index < len(self.classes):
+            raise ConfigError(
+                f"{self._context}: ignore_index={self.ignore_index} conflicts with class "
+                f"{self.classes[self.ignore_index]!r}. Choose an unused index such as -100."
+            )
+        self._lookup = {label: index for index, label in enumerate(self.classes)}
 
     def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
         """Validate ``train_frame`` against the declared vocabulary and return ``TargetInfo``."""
@@ -95,7 +87,7 @@ class LabelEncoder(TargetEncoder):
             if self.ignore_index is None:
                 self._raise_missing()
             return torch.tensor(self.ignore_index, dtype=torch.long)
-        idx = lookup_class(normalize_label(value), self._lookup, classes=self.classes, context=self._context)
+        idx = lookup_class(normalize_label(value), self._lookup, context=self._context)
         return torch.tensor(idx, dtype=torch.long)
 
     def _raise_missing(self) -> None:

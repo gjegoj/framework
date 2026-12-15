@@ -59,6 +59,16 @@ def test_mask_encoder_resolves_classes_from_file_and_requires_at_least_two(tmp_p
         MaskEncoder(name="seg", column="mask", classes=["bg", "fg"], ignore_index=True)
 
 
+def test_target_mask_paths_are_required_before_decoding() -> None:
+    encoder = MaskEncoder("region", "mask_path", classes=["bg", "fg"])
+    frame = pd.DataFrame({"mask_path": ["a.png", None]})
+    with pytest.raises(DataError, match=r"region.*missing.*mask_path"):
+        encoder.fit(frame)
+    encoder.fit(frame.iloc[:1])
+    with pytest.raises(DataError, match=r"region.*missing.*mask_path"):
+        encoder.validate(frame)
+
+
 def test_mask_input_encoder_loads_and_encodes_negative_stride_view(tmp_path: Path) -> None:
     assert input_registry.get("mask") is MaskInputEncoder
     pixels = [[0, 1], [1, 0]]
@@ -80,12 +90,14 @@ def test_mask_input_encoder_loads_and_encodes_negative_stride_view(tmp_path: Pat
 
 
 def test_mask_encoder_preserves_16bit_indices_and_rejects_paletted_rgb_and_out_of_range(tmp_path: Path) -> None:
-    arr16 = np.array([[0, 1, 2], [2, 1, 0]], dtype=np.uint16)
+    arr16 = np.array([[0, 1, 2], [2, 1, 65535]], dtype=np.uint16)
     cv2.imwrite(str(tmp_path / "m16.png"), arr16)
-    enc = MaskEncoder(name="seg", column="mask", classes=["bg", "cat", "dog"], root_dir=tmp_path)
-    raw16 = enc.load({"mask": "m16.png"})
-    assert raw16.dtype == np.uint16
-    assert enc.encode(raw16).tolist() == [[0, 1, 2], [2, 1, 0]]
+    enc = MaskEncoder(name="seg", column="mask", classes=["bg", "cat", "dog"], root_dir=tmp_path, ignore_index=65535)
+    aux = MaskInputEncoder("mask", root_dir=tmp_path)
+    for encoder in (enc, aux):
+        raw16 = encoder.load({"mask": "m16.png"})
+        assert raw16.dtype == np.uint16
+        assert encoder.encode(raw16).tolist() == [[0, 1, 2], [2, 1, 65535]]
 
     pal = Image.fromarray(np.array([[0, 1]], dtype=np.uint8), mode="P")
     pal.putpalette([0, 0, 0, 255, 0, 0] + [0] * 762)
@@ -94,8 +106,9 @@ def test_mask_encoder_preserves_16bit_indices_and_rejects_paletted_rgb_and_out_o
         enc.load({"mask": "pal.png"})
 
     Image.fromarray(np.zeros((2, 2, 3), dtype=np.uint8), mode="RGB").save(tmp_path / "rgb.png")
-    with pytest.raises(DataError, match="single-channel integer"):
-        enc.load({"mask": "rgb.png"})
+    for encoder in (enc, aux):
+        with pytest.raises(DataError, match="single-channel integer"):
+            encoder.load({"mask": "rgb.png"})
 
     # Out-of-range pixel values fail on encode unless declared as ignore_index.
     Image.fromarray(np.array([[0, 255]], dtype=np.uint8), mode="L").save(tmp_path / "ignore.png")

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 
-import numpy as np
 import pandas as pd
 from torch.utils.data import Sampler
 
@@ -29,6 +29,7 @@ from mlfw.core import (
 from mlfw.data.dataset import TableDataset
 from mlfw.data.samplers import TrainSampler
 from mlfw.data.sources import SOURCE_COLUMN, cap_frame, validate_max_samples
+from mlfw.data.splits import split_table, validate_split_names
 
 log = logging.getLogger(__name__)
 
@@ -42,46 +43,160 @@ class PreparedData:
     train_sampler: Sampler[int] | None = None
 
 
-def _validate_split_names(splits: Mapping[str, object]) -> None:
-    for name in splits:
-        if name not in Stage:
-            raise DataError(f"Unknown split {name!r}. Expected one of {sorted(Stage)}.")
+def prepare_table_data(
+    source: DataSource,
+    *,
+    inputs: Mapping[str, InputEncoder],
+    targets: Mapping[str, TargetEncoder],
+    aux: Mapping[str, InputEncoder] | None = None,
+    split: SplitStrategy | None = None,
+    transforms: Mapping[str, Sequence[SampleTransform]] | None = None,
+    sampler: TrainSampler | None = None,
+    max_samples: int | float | None = None,
+    meta_columns: Sequence[str] = (),
+) -> PreparedData:
+    """Prepare a dataset per split and fit target encoders on the retained training rows.
+
+    Datasets retain the supplied encoders. Create fresh stateful encoders inside each fold
+    so fitting the next fold cannot change how an earlier dataset encodes its rows.
+    """
+    if not inputs:
+        raise ConfigError("prepare_table_data requires at least one declared input encoder.")
+    validate_max_samples(max_samples)
+    aux = aux or {}
+    transforms = transforms or {}
+    unknown_stages = sorted(stage for stage in transforms if stage not in Stage)
+    if unknown_stages:
+        raise ConfigError(f"Unknown transform stages {unknown_stages}; expected {sorted(Stage)}.")
+
+    frames = _prepare_frames(source, split, max_samples)
+    _validate_inputs(frames, inputs, role="input")
+    _validate_inputs(frames, aux, role="aux")
+
+    input_infos = {name: encoder.describe(name) for name, encoder in inputs.items()}
+    target_infos = _fit_targets(frames[Stage.TRAIN], targets)
+    stage_transforms = _resolve_transforms(transforms, inputs, targets, target_infos, aux)
+    _validate_eval_targets(frames, targets)
+
+    train_sampler = None
+    if sampler is not None:
+        train_sampler = sampler.build(frames[Stage.TRAIN])
+        log.info("Using training sampler: %s", type(sampler).__name__)
+
+    datasets = {}
+    for stage, frame in frames.items():
+        columns = list(dict.fromkeys(meta_columns))
+        if SOURCE_COLUMN in frame.columns and SOURCE_COLUMN not in columns:
+            columns.append(SOURCE_COLUMN)
+        datasets[stage] = TableDataset(
+            frame,
+            inputs=inputs,
+            targets=targets,
+            aux=aux,
+            transforms=stage_transforms.get(stage, ()),
+            meta_columns=columns,
+        )
+
+    info = DatasetInfo(
+        inputs=input_infos,
+        targets=target_infos,
+        split_sizes={stage: len(frame) for stage, frame in frames.items()},
+    )
+    return PreparedData(datasets=datasets, info=info, train_sampler=train_sampler)
 
 
-def _validate_partition(splits: Mapping[str, list[int]], rows: int) -> None:
-    assigned: list[str | None] = [None] * rows
-    for name, positions in splits.items():
-        for pos in positions:
-            if isinstance(pos, bool) or not isinstance(pos, (int, np.integer)) or not 0 <= pos < rows:
-                raise DataError(
-                    f"Split '{name}' contains invalid row position {pos!r}. Expected an integer in [0, {rows})."
-                )
-            if (previous := assigned[pos]) is not None:
-                raise DataError(f"Row position {pos} appears twice in splits '{previous}' and '{name}'.")
-            assigned[pos] = name
-    if None in assigned:
-        raise DataError(f"Row position {assigned.index(None)} has no split. Filter unwanted rows in the DataSource.")
-
-
-def _load_split_frames(source: DataSource, split: SplitStrategy | None) -> dict[str, pd.DataFrame]:
+def _prepare_frames(
+    source: DataSource, split: SplitStrategy | None, max_samples: int | float | None
+) -> dict[str, pd.DataFrame]:
     loaded = source.load()
     if isinstance(loaded, Mapping):
         if split is not None:
             raise ConfigError(
-                "Conflicting configuration: pre-split DataSource cannot be combined with a SplitStrategy.",
+                "Conflicting configuration: pre-split DataSource cannot be combined with a SplitStrategy."
             )
-        _validate_split_names(loaded)
-        return {name: frame.reset_index(drop=True) for name, frame in loaded.items()}
-
-    if not isinstance(loaded, pd.DataFrame):
+        validate_split_names(loaded)
+        frames = loaded
+    elif isinstance(loaded, pd.DataFrame):
+        if split is None:
+            raise ConfigError("Single-table DataSource requires an explicit SplitStrategy.")
+        frames = split_table(loaded, split)
+    else:
         raise DataError(f"Expected DataSource to return DataFrame or dict, got {type(loaded).__name__}.")
-    if split is None:
-        raise ConfigError("Single-table DataSource requires an explicit SplitStrategy.")
 
-    split_indices = split.split(loaded.reset_index(drop=True))
-    _validate_split_names(split_indices)
-    _validate_partition(split_indices, len(loaded))
-    return {name: loaded.iloc[indices].reset_index(drop=True) for name, indices in split_indices.items()}
+    if Stage.TRAIN not in frames or len(frames[Stage.TRAIN]) == 0:
+        raise DataError(f"Dataset must contain a non-empty '{Stage.TRAIN}' split.")
+    if max_samples is not None:
+        log.info("Capping each split to max_samples=%s", max_samples)
+    return {stage: cap_frame(frame, max_samples) for stage, frame in frames.items() if len(frame) > 0}
+
+
+def _validate_inputs(frames: Mapping[str, pd.DataFrame], encoders: Mapping[str, InputEncoder], *, role: str) -> None:
+    for stage, frame in frames.items():
+        for name, encoder in encoders.items():
+            with _encoder_context(stage, role, name):
+                encoder.validate(frame)
+
+
+def _fit_targets(train_frame: pd.DataFrame, targets: Mapping[str, TargetEncoder]) -> dict[str, TargetInfo]:
+    target_infos = {}
+    for name, encoder in targets.items():
+        with _encoder_context(Stage.TRAIN, "target", name):
+            info = encoder.fit(train_frame)
+            if not isinstance(info, TargetInfo) or info.name != name or not info.has_target:
+                raise ConfigError("Expected TargetInfo with the same name and has_target=True.")
+        target_infos[name] = info
+    return target_infos
+
+
+def _validate_eval_targets(frames: Mapping[str, pd.DataFrame], targets: Mapping[str, TargetEncoder]) -> None:
+    """Preserve split order because open-set encoders assign unseen IDs during validation."""
+    for stage, frame in frames.items():
+        if stage == Stage.TRAIN:
+            continue
+        for name, encoder in targets.items():
+            with _encoder_context(stage, "target", name):
+                encoder.validate(frame)
+
+
+@contextmanager
+def _encoder_context(stage: str, role: str, name: str) -> Iterator[None]:
+    try:
+        yield
+    except (ConfigError, DataError) as exc:
+        raise type(exc)(f"Split '{stage}', {role} '{name}': {exc}") from exc
+
+
+def _resolve_transforms(
+    transforms: Mapping[str, Sequence[SampleTransform]],
+    inputs: Mapping[str, InputEncoder],
+    targets: Mapping[str, TargetEncoder],
+    target_infos: Mapping[str, TargetInfo],
+    aux: Mapping[str, InputEncoder],
+) -> dict[str, tuple[SampleTransform, ...]]:
+    mask_inputs = [name for name, encoder in inputs.items() if encoder.geometry is Geometry.MASK]
+    if mask_inputs:
+        raise ConfigError(f"Masks {mask_inputs} cannot be model inputs. Declare them in 'aux'.")
+
+    images = tuple(name for name, encoder in inputs.items() if encoder.geometry is Geometry.IMAGE)
+    target_masks = {name: encoder for name, encoder in targets.items() if target_infos[name].geometry is Geometry.MASK}
+    aux_masks = {name: encoder for name, encoder in aux.items() if encoder.geometry is Geometry.MASK}
+    masks_by_image = _group_masks_by_image(images, target_masks)
+    aux_masks_by_image = _group_masks_by_image(images, aux_masks)
+
+    resolved = {}
+    for stage, steps in transforms.items():
+        pipeline: list[SampleTransform] = []
+        for step in steps:
+            if isinstance(step, BatchTransformPipeline):
+                raise ConfigError(
+                    f"Split '{stage}': Batch transform '{type(step).__name__}' cannot run on individual samples."
+                )
+            if isinstance(step, ImageTransformPipeline):
+                pipeline.append(step.resolve_targets(images, masks_by_image, aux_masks_by_image))
+            else:
+                pipeline.append(step)
+        resolved[stage] = tuple(pipeline)
+    return resolved
 
 
 def _group_masks_by_image(
@@ -100,107 +215,3 @@ def _group_masks_by_image(
             )
         grouped.setdefault(image, []).append(name)
     return grouped
-
-
-def _resolve_transforms(
-    transforms: Mapping[str, Sequence[SampleTransform]],
-    inputs: Mapping[str, InputEncoder],
-    targets: Mapping[str, TargetEncoder],
-    target_infos: Mapping[str, TargetInfo],
-    aux: Mapping[str, InputEncoder],
-) -> dict[str, tuple[SampleTransform, ...]]:
-    mask_inputs = [name for name, encoder in inputs.items() if encoder.geometry is Geometry.MASK]
-    if mask_inputs:
-        raise ConfigError(f"Mask inputs {mask_inputs} are unsupported in data.inputs. Declare them in data.aux.")
-    images = tuple(name for name, encoder in inputs.items() if encoder.geometry is Geometry.IMAGE)
-    masks = _group_masks_by_image(
-        images, {name: targets[name] for name, info in target_infos.items() if info.geometry is Geometry.MASK}
-    )
-    aux_masks = _group_masks_by_image(
-        images, {name: encoder for name, encoder in aux.items() if encoder.geometry is Geometry.MASK}
-    )
-    resolved = {}
-    for stage, steps in transforms.items():
-        pipeline: list[SampleTransform] = []
-        for step in steps:
-            if isinstance(step, BatchTransformPipeline):
-                raise ConfigError(
-                    f"[transforms.{stage}] Batch transform '{type(step).__name__}' cannot run on samples."
-                )
-            if isinstance(step, ImageTransformPipeline):
-                pipeline.append(step.resolve_targets(images, masks, aux_masks))
-            else:
-                pipeline.append(step)
-        resolved[stage] = tuple(pipeline)
-    return resolved
-
-
-def prepare_table_data(
-    source: DataSource,
-    *,
-    inputs: Mapping[str, InputEncoder],
-    targets: Mapping[str, TargetEncoder],
-    aux: Mapping[str, InputEncoder] | None = None,
-    split: SplitStrategy | None = None,
-    transforms: Mapping[str, Sequence[SampleTransform]] | None = None,
-    sampler: TrainSampler | None = None,
-    max_samples: int | float | None = None,
-    meta_columns: Sequence[str] = (),
-) -> PreparedData:
-    """Split tables, fit targets on train and align image transforms with fitted masks before building datasets."""
-    if not inputs:
-        raise ConfigError("prepare_table_data requires at least one declared input encoder.")
-    validate_max_samples(max_samples)
-    transforms = transforms or {}
-    unknown_stages = sorted(stage for stage in transforms if stage not in Stage)
-    if unknown_stages:
-        raise ConfigError(f"Unknown transform stages {unknown_stages}; expected {sorted(Stage)}.")
-
-    split_frames = _load_split_frames(source, split)
-    if Stage.TRAIN not in split_frames or len(split_frames[Stage.TRAIN]) == 0:
-        raise DataError(f"Dataset must contain a non-empty '{Stage.TRAIN}' split.")
-    split_frames = {name: frame for name, frame in split_frames.items() if len(frame) > 0}
-
-    if max_samples is not None:
-        log.info("Capping each split to max_samples=%s", max_samples)
-        split_frames = {name: cap_frame(frame, max_samples) for name, frame in split_frames.items()}
-
-    input_infos = {name: encoder.describe(name) for name, encoder in inputs.items()}
-    train_frame = split_frames[Stage.TRAIN]
-    target_infos = {}
-    for name, encoder in targets.items():
-        info = encoder.fit(train_frame)
-        if not isinstance(info, TargetInfo) or info.name != name or not info.has_target:
-            raise ConfigError(f"Target encoder '{name}' must return TargetInfo with the same name and has_target=True.")
-        target_infos[name] = info
-
-    stage_transforms = _resolve_transforms(transforms, inputs, targets, target_infos, aux or {})
-    for split_name, frame in split_frames.items():
-        if split_name != Stage.TRAIN:
-            for encoder in targets.values():
-                encoder.validate(frame)
-
-    train_sampler: Sampler[int] | None = None
-    if sampler is not None:
-        train_sampler = sampler.build(train_frame)
-        log.info("Using training sampler: %s", type(sampler).__name__)
-
-    datasets = {
-        split_name: TableDataset(
-            frame,
-            inputs=inputs,
-            targets=targets,
-            aux=aux,
-            transforms=stage_transforms.get(split_name, ()),
-            meta_columns=tuple(
-                dict.fromkeys((*meta_columns, *((SOURCE_COLUMN,) if SOURCE_COLUMN in frame.columns else ()))),
-            ),
-        )
-        for split_name, frame in split_frames.items()
-    }
-    dataset_info = DatasetInfo(
-        inputs=input_infos,
-        targets=target_infos,
-        split_sizes={name: len(frame) for name, frame in split_frames.items()},
-    )
-    return PreparedData(datasets=datasets, info=dataset_info, train_sampler=train_sampler)

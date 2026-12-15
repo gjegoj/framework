@@ -1,5 +1,6 @@
 """Dataset loading, splitting, encoders, samplers, and tabular data preparation."""
 
+from mlfw.core import InputEncoder, TargetEncoder
 from mlfw.data.dataset import TableDataset, collate_batch
 from mlfw.data.encoders import (
     ContinuousEncoder,
@@ -10,7 +11,6 @@ from mlfw.data.encoders import (
     MaskInputEncoder,
     MultilabelEncoder,
     RawEncoder,
-    TargetEncoder,
     TextEncoder,
     input_registry,
     single_threaded_cv2,
@@ -29,6 +29,7 @@ __all__ = [
     "GroupSplit",
     "IdentityEncoder",
     "ImageEncoder",
+    "InputEncoder",
     "LabelEncoder",
     "MaskEncoder",
     "MaskInputEncoder",

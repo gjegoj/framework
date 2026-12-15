@@ -40,6 +40,12 @@ def test_continuous_encoder_rejects_invalid_values_on_validate_and_load(bad_valu
         encoder.load({"age": bad_value})
 
 
+@pytest.mark.parametrize("column", [{"yaw", "pitch"}, {"yaw": 0, "pitch": 1}])
+def test_continuous_columns_require_an_ordered_sequence(column: Any) -> None:
+    with pytest.raises(ConfigError, match="ordered"):
+        ContinuousEncoder("pose", column)
+
+
 def test_continuous_encoder_rejects_empty_column_sequence() -> None:
     with pytest.raises(ConfigError, match="empty"):
         ContinuousEncoder(name="coords", column=[])

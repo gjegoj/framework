@@ -9,23 +9,16 @@ from typing import Any
 import pandas as pd
 import torch
 
-from mlfw.core import ConfigError, DataError, TargetInfo
-from mlfw.data.encoders.base import (
-    TargetEncoder,
-    is_missing,
-    normalize_label,
-    read_cell,
-    require_columns,
-    target_registry,
-    validate_column,
-)
+from mlfw.core import ConfigError, DataError, TargetEncoder, TargetInfo
+from mlfw.data.columns import is_missing, normalize_label, read_cell, require_columns, validate_column
+from mlfw.data.encoders.base import target_registry
 
 log = logging.getLogger(__name__)
 
 
 @target_registry.register("identity")
 class IdentityEncoder(TargetEncoder):
-    """Learns open-set identity indices from the training split and interns unseen eval identities.
+    """Assign indices to training IDs first, then to unseen evaluation IDs.
 
     Training identities are sorted deterministically so prototype indices stay reproducible. Calling
     ``validate(frame)`` on evaluation splits pre-registers unseen identities above the training range before DataLoader
@@ -63,7 +56,7 @@ class IdentityEncoder(TargetEncoder):
         )
 
     def validate(self, frame: pd.DataFrame) -> None:
-        """Deterministically intern unseen evaluation identities before workers spawn."""
+        """Assign indices to unseen evaluation IDs before workers spawn."""
         if not self._train_to_idx:
             raise ConfigError(f"{self._context} must be fitted before validate().")
         require_columns(frame, (self.column,), context=self._context)

@@ -10,6 +10,7 @@ import pandas as pd
 from torch.utils.data import Sampler, WeightedRandomSampler
 
 from mlfw.core import CATALOG, Category, ConfigError, DataError, Registry
+from mlfw.data.columns import require_column_values, validate_column
 
 
 class TrainSampler(ABC):
@@ -32,7 +33,10 @@ sampler_registry: Registry[TrainSampler] = CATALOG.registry(Category.SAMPLERS)
 
 @sampler_registry.register("weighted")
 class WeightedClassSampler(TrainSampler):
-    """Balances training batches by weighting each row as ``1 / count(value) ** power``.
+    """Weight training draws by ``1 / count(value) ** power`` using raw column values.
+
+    Use one spelling per class when balancing labels. Individual batches can be imbalanced.
+    Drawing every row without replacement changes only the order.
 
     Args:
         column (str): Table column whose value frequencies determine sample weights.
@@ -50,8 +54,7 @@ class WeightedClassSampler(TrainSampler):
         num_samples: int | None = None,
         replacement: bool = True,
     ) -> None:
-        if not isinstance(column, str) or not column.strip():
-            raise ConfigError(f"WeightedClassSampler: 'column' must be a non-empty string, got {column!r}.")
+        self.column = validate_column(column, context="WeightedClassSampler")
         if (
             isinstance(power, bool)
             or not isinstance(power, (int, float))
@@ -63,7 +66,6 @@ class WeightedClassSampler(TrainSampler):
             isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1
         ):
             raise ConfigError(f"WeightedClassSampler: 'num_samples' must be an int >= 1, got {num_samples!r}.")
-        self.column = column
         self.power = float(power)
         self.num_samples = num_samples
         self.replacement = replacement
@@ -83,16 +85,7 @@ class WeightedClassSampler(TrainSampler):
         """
         if len(train_frame) == 0:
             raise DataError("WeightedClassSampler: cannot build sampler for an empty training split.")
-        if self.column not in train_frame.columns:
-            raise ConfigError(
-                f"WeightedClassSampler: column '{self.column}' not found in dataset columns "
-                f"{list(train_frame.columns)}.",
-            )
-        series = train_frame[self.column]
-        if series.isna().any():
-            raise DataError(f"WeightedClassSampler: column '{self.column}' contains missing values.")
-
-        values = series.tolist()
+        values = require_column_values(train_frame, self.column, context="WeightedClassSampler").tolist()
         counts = Counter(values)
         weights = [1.0 / (counts[val] ** self.power) for val in values]
         sample_count = self.num_samples if self.num_samples is not None else len(weights)

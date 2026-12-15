@@ -89,29 +89,11 @@ def resolve_classes(classes: ClassVocabulary, *, context: str, min_classes: int 
     return tuple(names)
 
 
-def build_class_lookup(classes: tuple[str, ...], *, context: str) -> dict[str, int]:
-    """Map class names and their stringified indices (``'0'``, ``'1'``, ...) to class indices.
-
-    Refuses vocabularies where a class name spells another class's integer index, because table cells may use either
-    spelling.
-    """
-    ambiguous = [
-        f"{idx}: {name!r}"
-        for idx, name in enumerate(classes)
-        if name.isdecimal() and 0 <= int(name) < len(classes) and int(name) != idx
-    ]
-    if ambiguous:
-        raise ConfigError(
-            f"{context}: class name cannot spell another class's index ({', '.join(ambiguous)}).",
-        )
-    return {name: idx for idx, name in enumerate(classes)} | {str(idx): idx for idx in range(len(classes))}
-
-
-def lookup_class(label: str, lookup: Mapping[str, int], *, classes: tuple[str, ...], context: str) -> int:
+def lookup_class(label: str, lookup: Mapping[str, int], *, context: str) -> int:
     """Resolve one normalized label string to its integer class index or raise ``DataError``."""
     idx = lookup.get(label)
     if idx is None:
-        raise DataError(f"{context}: unknown class '{label}'; expected one of {list(classes)}.")
+        raise DataError(f"{context}: unknown class '{label}'; expected one of {list(lookup)}.")
     return idx
 
 

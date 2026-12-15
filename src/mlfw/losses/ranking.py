@@ -30,7 +30,11 @@ class RankingLoss(nn.Module, ABC):
 
 @loss_registry.register("ranknet")
 class RankNetLoss(RankingLoss):
-    """Pairwise logistic ranking with P(first preferred) = sigmoid(first score - second score)."""
+    """Rank pairs by preference for the first input. Target 1 favors the first, 0 the second.
+
+    The probability of preferring the first input is ``sigmoid(first score - second score)``.
+    For ``model.inputs: [left, right]`` and a winner column, use ``classes: [right, left]``.
+    """
 
     def validate_layout(self, *, num_scores: int | None, target: TargetInfo) -> None:
         _validate_pair(num_scores, target, allow_probability=True)
@@ -51,7 +55,7 @@ class RankNetLoss(RankingLoss):
 
 @loss_registry.register("margin_ranking")
 class MarginRankingLoss(RankingLoss):
-    """Require the preferred image to outscore the other image by a margin.
+    """Enforce a score margin. Class index 1 favors the first input, 0 the second.
 
     Args:
         margin (float): Nonnegative minimum gap between the two scores.

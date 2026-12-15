@@ -82,6 +82,12 @@ def test_group_split_never_shares_groups_between_subsets() -> None:
     assert sorted(splits["train"] + splits["val"] + splits["test"]) == list(range(len(frame)))
 
 
+def test_group_split_preserves_numeric_order_and_normalizes_mixed_keys() -> None:
+    split = GroupSplit("person", val_size=0.25, seed=42)
+    assert split.split(pd.DataFrame({"person": [10, 2, 3, 14]})) == {"train": [0, 1, 3], "val": [2]}
+    assert split.split(pd.DataFrame({"person": [1, 2, "1 ", "bob"]})) == {"train": [1, 3], "val": [0, 2]}
+
+
 @pytest.mark.parametrize(
     ("val_size", "test_size", "seed"),
     [
@@ -129,6 +135,7 @@ def test_split_strategies_reject_invalid_constructor_args(factory: Any, msg_frag
         (ColumnSplit(column="split"), pd.DataFrame({"split": ["train", "valid"]}), DataError, "Unknown split"),
         (StratifiedSplit(column="y"), pd.DataFrame({"y": ["a", None, "b", "b"]}), DataError, "missing values"),
         (GroupSplit(column="g"), pd.DataFrame({"g": ["g1", "g1", "g1"]}), DataError, "GroupSplit failed"),
+        (GroupSplit(column="g"), pd.DataFrame({"g": ["g1", "  ", "g2"]}), DataError, "empty.*'g'"),
         (StratifiedSplit(column="y"), pd.DataFrame({"y": ["a", "a", "b"]}), DataError, "column 'y'"),
         (
             StratifiedSplit(column="y", bins=4),

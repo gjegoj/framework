@@ -194,7 +194,7 @@ def test_inspect_distinguishes_framework_arguments_from_user_options(
 ) -> None:
     result = runner.invoke(app, ["inspect", category, component], env={"COLUMNS": "140"})
     assert result.exit_code == 0
-    row = next(line for line in result.stdout.splitlines() if parameter in line)
+    row = next(line for line in result.stdout.splitlines() if line.startswith(f"│ {parameter} "))
     assert source in row
 
 

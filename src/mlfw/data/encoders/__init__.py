@@ -1,12 +1,7 @@
 """Input and target encoders for tabular vision and multimodal datasets."""
 
-from mlfw.data.encoders.base import (
-    TargetEncoder,
-    input_registry,
-    single_threaded_cv2,
-    target_registry,
-    to_contiguous_tensor,
-)
+from mlfw.core import InputEncoder, TargetEncoder
+from mlfw.data.encoders.base import input_registry, single_threaded_cv2, target_registry, to_contiguous_tensor
 from mlfw.data.encoders.continuous import ContinuousEncoder
 from mlfw.data.encoders.identity import IdentityEncoder
 from mlfw.data.encoders.image import ImageEncoder
@@ -22,6 +17,7 @@ __all__ = [
     "ContinuousEncoder",
     "IdentityEncoder",
     "ImageEncoder",
+    "InputEncoder",
     "LabelEncoder",
     "MaskEncoder",
     "MaskInputEncoder",

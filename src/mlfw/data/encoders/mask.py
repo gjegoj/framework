@@ -11,23 +11,34 @@ import numpy as np
 import pandas as pd
 import torch
 
-from mlfw.core import DataError, Geometry, InputEncoder, InputInfo, Modality, TargetInfo
+from mlfw.core import DataError, Geometry, InputEncoder, InputInfo, Modality, TargetEncoder, TargetInfo
+from mlfw.data.columns import validate_column
 from mlfw.data.encoders.base import (
-    TargetEncoder,
     input_registry,
     load_image_cell,
-    require_columns,
+    require_path_column,
     target_registry,
     to_contiguous_tensor,
-    validate_column,
     validate_ignore_index,
 )
 from mlfw.data.encoders.vocabulary import ClassVocabulary, resolve_classes
 
 
+def _load_mask(row: Mapping[str, Any], column: str, *, root_dir: Path | None, context: str) -> np.ndarray[Any, Any]:
+    mask = load_image_cell(row, column, root_dir=root_dir, flags=cv2.IMREAD_UNCHANGED, context=context)
+    if mask.ndim != 2 or not np.issubdtype(mask.dtype, np.integer):
+        raise DataError(
+            f"{context}: mask must be a single-channel integer image (8-bit or 16-bit grayscale), "
+            f"got shape {mask.shape} and dtype {mask.dtype} (paletted or RGB/RGBA masks are not supported).",
+        )
+    return mask
+
+
 @input_registry.register("mask")
 class MaskInputEncoder(InputEncoder):
     """Decodes grayscale mask files for transform-only auxiliary ROI masks in ``data.aux``.
+
+    Masks use stored pixels. Align them with the EXIF-oriented image before training.
 
     Args:
         column (str): Table column containing mask file paths.
@@ -60,17 +71,12 @@ class MaskInputEncoder(InputEncoder):
         """Describe this input stream as ``Modality.IMAGE``."""
         return InputInfo(name=name, modality=Modality.IMAGE)
 
+    def validate(self, frame: pd.DataFrame) -> None:
+        require_path_column(frame, self.column, context=self._context)
+
     def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
         """Decode single-channel integer mask into a 2D array before spatial transforms run."""
-        mask = load_image_cell(
-            row, self.column, root_dir=self.root_dir, flags=cv2.IMREAD_UNCHANGED, context=self._context
-        )
-        if mask.ndim != 2 or not np.issubdtype(mask.dtype, np.integer):
-            raise DataError(
-                f"{self._context}: mask must be a single-channel integer image (8-bit or 16-bit grayscale), "
-                f"got shape {mask.shape} and dtype {mask.dtype} (paletted or RGB/RGBA masks are not supported).",
-            )
-        return mask
+        return _load_mask(row, self.column, root_dir=self.root_dir, context=self._context)
 
     def encode(self, value: Any) -> torch.Tensor:
         """Convert post-transform mask into an ``int64`` tensor."""
@@ -80,6 +86,8 @@ class MaskInputEncoder(InputEncoder):
 @target_registry.register("mask")
 class MaskEncoder(TargetEncoder):
     """Encodes semantic or binary segmentation masks as ``torch.long`` spatial index planes.
+
+    Masks use stored pixels. Align them with the EXIF-oriented image before training.
 
     Args:
         name (str): Task key supplied by the experiment builder.
@@ -114,8 +122,8 @@ class MaskEncoder(TargetEncoder):
         return self._image_input
 
     def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
-        """Verify mask column exists and emit ``Geometry.MASK`` ``TargetInfo``."""
-        require_columns(train_frame, (self.column,), context=self._context)
+        """Check training paths and describe the mask for spatial transforms."""
+        self.validate(train_frame)
         return TargetInfo(
             name=self.name,
             classes=self.classes,
@@ -124,20 +132,12 @@ class MaskEncoder(TargetEncoder):
         )
 
     def validate(self, frame: pd.DataFrame) -> None:
-        """Verify mask column exists on evaluation splits without decoding every file upfront."""
-        require_columns(frame, (self.column,), context=self._context)
+        """Require a path for every row without decoding mask files."""
+        require_path_column(frame, self.column, context=self._context)
 
     def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
         """Decode single-channel integer mask into a 2D array before spatial transforms run."""
-        mask = load_image_cell(
-            row, self.column, root_dir=self.root_dir, flags=cv2.IMREAD_UNCHANGED, context=self._context
-        )
-        if mask.ndim != 2 or not np.issubdtype(mask.dtype, np.integer):
-            raise DataError(
-                f"{self._context}: mask must be a single-channel integer image (8-bit or 16-bit grayscale), "
-                f"got shape {mask.shape} and dtype {mask.dtype} (paletted or RGB/RGBA masks are not supported).",
-            )
-        return mask
+        return _load_mask(row, self.column, root_dir=self.root_dir, context=self._context)
 
     def encode(self, value: Any) -> torch.Tensor:
         """Convert post-transform mask into an ``int64`` class-index tensor and verify index bounds."""

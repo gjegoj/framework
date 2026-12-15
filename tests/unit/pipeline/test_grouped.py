@@ -8,11 +8,12 @@ from typing import Any
 import pandas as pd
 import pytest
 import torch
+import yaml
 from PIL import Image
 from torch import Tensor, nn
 from torch.utils.data import Sampler
 
-from mlfw.config import ExperimentConfig
+from mlfw.config import ExperimentConfig, format_config_yaml, load_config
 from mlfw.core import (
     Batch,
     Category,
@@ -123,7 +124,7 @@ def _config(tmp_path: Path, layout: str = "views", *, val_size: int = 4) -> dict
         }
     return {
         "data": {
-            "source": {"_target_": "table", "path": path},
+            "source": {"_target_": "table", "path": str(path)},
             "split": {"_target_": "column", "column": "split"},
             "inputs": {name: {"_target_": "image", "column": name} for name in reversed(names)},
             "loader": {"batch_size": 4, "drop_last": True, "num_workers": 0},
@@ -169,6 +170,35 @@ def test_ordered_groups_restore_rows_and_keep_the_final_validation_batch(tmp_pat
         assert task.compute(prediction, batch, Stage.VAL).loss.item() == 1.0
         task.set_loss(RankNetLoss())
     assert task.compute(model(batches[1].inputs), batches[1], Stage.VAL).loss.isfinite()
+
+
+@pytest.mark.parametrize(
+    ("loss", "gradient"),
+    [({"_target_": "ranknet"}, 0.25), ({"_target_": "margin_ranking", "margin": 1.0}, 0.5)],
+)
+def test_pairwise_gradients_favor_the_csv_winner(tmp_path: Path, loss: dict[str, Any], gradient: float) -> None:
+    raw = _config(tmp_path, "ranking", val_size=2)
+    inputs = raw["data"]["inputs"]
+    raw["data"]["inputs"] = {"b": inputs["y"], "a": inputs["x"]}
+    raw["model"]["inputs"] = ["a", "b"]
+    raw["tasks"]["score"]["target_encoder"]["classes"] = {1: "a", 0: "b"}
+    raw["tasks"]["score"]["loss"] = loss
+    path = tmp_path / "ranking.yaml"
+    path.write_text(yaml.safe_dump(raw, sort_keys=False))
+    built = build_experiment(load_config(path))
+    batch = next(iter(built.data.val_dataloader()))
+    task = built.training_module.tasks["score"]
+    assert isinstance(task, RankingTask)
+    model = built.training_module.model
+    nn.init.ones_(model.get_parameter("heads.score.fc.weight"))
+    images = {name: torch.zeros_like(image, requires_grad=True) for name, image in batch.inputs.items()}
+    task.compute(model(images), batch, Stage.TRAIN).loss.backward()
+
+    # The first validation row favors a (first input), the next favors b (second).
+    for name, expected in (("a", [-gradient, gradient]), ("b", [gradient, -gradient])):
+        grad = images[name].grad
+        assert grad is not None
+        torch.testing.assert_close(grad[:, 0, 0, 0], torch.tensor(expected))
 
 
 def test_views_from_catalog_keep_pair_order_and_recheck_replacements(tmp_path: Path) -> None:
@@ -647,8 +677,6 @@ def test_view_pipeline_decodes_each_image_once_and_runs_one_encoder_call(
 
 
 def test_inherited_config_uses_explicit_named_order(tmp_path: Path) -> None:
-    from mlfw.config import format_config_yaml, load_config
-
     config = ExperimentConfig.model_validate(_config(tmp_path, "triplet"))
     (tmp_path / "base.yaml").write_text(format_config_yaml(config))
     path = tmp_path / "child.yaml"

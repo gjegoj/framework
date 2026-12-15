@@ -17,7 +17,7 @@ from mlfw.tasks.registry import task_registry
 class MetricLearningTask(Task):
     """Learn directional embeddings separating identities with trainable loss prototypes.
 
-    Pairs naturally with ``IdentityEncoder`` (``open_set=True``) and ``GroupedSplit`` so held-out
+    Pairs naturally with ``IdentityEncoder`` (``open_set=True``) and ``GroupSplit`` so held-out
     identities are evaluated via gallery retrieval metrics (``recall_at_k``, ``map``, ``verification``)
     while exported models ship only the backbone and embedding projection.
 

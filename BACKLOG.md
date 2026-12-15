@@ -73,9 +73,9 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 
 ## 2026-12-12
 
-### Numeric Class Names and Label Indices
-- **Why** — `LabelEncoder` accepts both class names and integer indices. With `classes: ["-1", "1"]`, both `-1` and `0` map to index 0. In ranking data, this can turn a tie into a win.
-- **What's needed** — Evaluate how to disambiguate numeric labels at the encoder boundary while preserving existing datasets that use class indices or numeric names such as years.
+### Numeric Class Names and Label Indices (DONE)
+- **Why** — Automatic index aliases let a tie (`0`) match the first class in `["-1", "1"]`.
+- **Resolution** — Label and multilabel encoders accept only declared class names. Their order defines the output indices. For numeric labels, declare the actual values, e.g. `["0", "1"]`.
 
 ### Multi-Encoder Models
 - **Why** — Support multiple encoders for inputs of the same or different modalities, such as several image streams or images and text (e.g., CLIP and SigLIP).
@@ -96,6 +96,11 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **What's needed** — Review shape handling, loss compatibility checks, and metric preparation. Identify simplifications that preserve prediction shapes, prevent unintended broadcasting, and keep both continuous and bin-level metrics correct.
 
 ## 2026-12-15
+
+### Replacing Collections in Inherited Configs and CLI Overrides
+- **Why** — Overriding `{0: red, 1: green, 2: blue}` with `{0: cat, 1: dog}` retains `blue` and builds a three-output head. Switching between a list and a mapping fails during composition.
+- **What's needed** — Define how to replace a collection explicitly while preserving partial updates to ordinary mappings. Test both `extends` and CLI overrides without special-casing `classes` in the loader.
+- **Workaround** — Declare the complete vocabulary in a fresh variable such as `vars.pets` and reference it as `classes: ${vars.pets}` in the child config.
 
 ### Custom Loss Arguments
 - **Why** — A task author must declare a new argument in the loss registry for static validation and supply its value in `Task.loss_context()`. The registry declaration applies to every task, so a missing value may only surface during assembly.

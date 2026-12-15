@@ -1,13 +1,14 @@
 """Unit tests for MultilabelEncoder."""
 
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
 import torch
 
 from mlfw.core import ConfigError, DataError, Geometry
-from mlfw.data.encoders import MultilabelEncoder
+from mlfw.data import MultilabelEncoder, TableSource
 
 
 def test_multilabel_encoder_handles_delimited_column_with_explicit_classes(tmp_path: Path) -> None:
@@ -35,6 +36,62 @@ def test_multilabel_encoder_handles_indicator_columns() -> None:
     assert info.classes == ("indoor", "night")
     assert encoder.classes == ("indoor", "night")
     assert torch.equal(encoder.encode(encoder.load({"indoor": 0, "night": 1})), torch.tensor([0.0, 1.0]))
+
+
+@pytest.mark.parametrize("cell", [None, float("nan"), pd.NA, ["cat", None]])
+def test_missing_annotations_are_rejected_during_validation_and_loading(cell: object) -> None:
+    encoder = MultilabelEncoder("attributes", "tags", classes=["cat", "None"])
+    with pytest.raises(DataError, match=r"attributes.*missing.*tags"):
+        encoder.validate(pd.DataFrame({"tags": [cell]}))
+    with pytest.raises(DataError, match=r"attributes.*missing.*tags"):
+        encoder.load({"tags": cell})
+
+
+def test_empty_tag_sets_are_distinct_from_missing_annotations(tmp_path: Path) -> None:
+    csv = tmp_path / "tags.csv"
+    csv.write_text("id,tags\n1,\n2,NA\n")
+    jsonl = tmp_path / "tags.jsonl"
+    jsonl.write_text('{"tags": []}\n{"tags": null}\n')
+    encoder = MultilabelEncoder("attributes", "tags", classes=["cat", "dog"])
+    for source in (TableSource(csv, keep_default_na=False, na_values={"tags": ["NA"]}), TableSource(jsonl)):
+        frame = source.load()
+        assert isinstance(frame, pd.DataFrame)
+        encoder.fit(frame.iloc[:1])
+        assert encoder.encode(encoder.load(frame.iloc[0].to_dict())).tolist() == [0.0, 0.0]
+        with pytest.raises(DataError, match=r"missing.*tags"):
+            encoder.validate(frame.iloc[1:])
+
+
+def test_python_csv_reader_distinguishes_empty_tags_from_an_omitted_final_field(tmp_path: Path) -> None:
+    csv = tmp_path / "tags.csv"
+    csv.write_text("id,tags\n1,\n2\n")
+    frame = TableSource(csv, engine="python", keep_default_na=False).load()
+    assert isinstance(frame, pd.DataFrame)
+    encoder = MultilabelEncoder("attributes", "tags", classes=["cat", "dog"])
+    assert encoder.encode(encoder.load(frame.iloc[0].to_dict())).tolist() == [0.0, 0.0]
+    with pytest.raises(DataError, match=r"missing.*tags"):
+        encoder.validate(frame.iloc[1:])
+
+
+def test_multilabel_uses_declared_names_for_strings_lists_and_numeric_cells() -> None:
+    encoder = MultilabelEncoder("attrs", "tags", classes=["cat", "dog"])
+    with pytest.raises(DataError, match=r"unknown class.*'1'"):
+        encoder.fit(pd.DataFrame({"tags": ["cat,1"]}))
+    with pytest.raises(DataError, match=r"unknown class.*'0'"):
+        encoder.encode(encoder.load({"tags": [0]}))
+
+    numeric = MultilabelEncoder("attrs", "tags", classes=["1", "2"])
+    numeric.fit(pd.DataFrame({"tags": [1.0, [2.0], "1,2"]}))
+    assert numeric.encode(numeric.load({"tags": 1.0})).tolist() == [1.0, 0.0]
+    assert numeric.encode(numeric.load({"tags": [2.0]})).tolist() == [0.0, 1.0]
+
+
+def test_indicator_columns_follow_the_declared_order() -> None:
+    unordered: Any = {"night", "indoor"}
+    with pytest.raises(ConfigError, match="ordered"):
+        MultilabelEncoder("attrs", unordered, classes=["dark", "inside"])
+    encoder = MultilabelEncoder("attrs", ["night", "indoor"], classes=["dark", "inside"])
+    assert encoder.encode(encoder.load({"indoor": 0, "night": 1})).tolist() == [1.0, 0.0]
 
 
 def test_multilabel_encoder_rejects_missing_or_duplicate_classes() -> None:

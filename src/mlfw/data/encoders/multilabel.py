@@ -8,33 +8,18 @@ from typing import Any
 import pandas as pd
 import torch
 
-from mlfw.core import ConfigError, DataError, TargetInfo
-from mlfw.data.encoders.base import (
-    TargetEncoder,
+from mlfw.core import ConfigError, DataError, TargetEncoder, TargetInfo
+from mlfw.data.columns import (
     is_missing,
     normalize_label,
     parse_finite_float,
     read_cell,
     require_columns,
-    target_registry,
     validate_column,
     validate_columns,
 )
-from mlfw.data.encoders.vocabulary import (
-    ClassVocabulary,
-    build_class_lookup,
-    lookup_class,
-    raise_unknown_classes,
-    resolve_classes,
-)
-
-
-def _parse_delimited_cell(raw: Any, *, delimiter: str) -> list[str]:
-    if is_missing(raw):
-        return []
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        return [normalize_label(item) for item in raw if normalize_label(item)]
-    return [part.strip() for part in str(raw).split(delimiter) if part.strip()]
+from mlfw.data.encoders.base import target_registry
+from mlfw.data.encoders.vocabulary import ClassVocabulary, lookup_class, raise_unknown_classes, resolve_classes
 
 
 def _parse_binary_indicator(raw: Any, column: str, *, context: str) -> bool:
@@ -46,12 +31,17 @@ def _parse_binary_indicator(raw: Any, column: str, *, context: str) -> bool:
 
 @target_registry.register("multilabel")
 class MultilabelEncoder(TargetEncoder):
-    """Encodes multi-label annotations into ``float32`` multi-hot vectors of shape ``(num_classes,)``.
+    """Read class names from one column with explicit classes, or binary flags from a list of columns.
 
-    Supports two table layouts:
-    - A single delimited column (``column: "tags"``), where ``classes`` must be declared explicitly.
-    - Binary indicator columns (``column: ["indoor", "night"]``), whose column names serve as the explicit vocabulary
-      (optionally renamed via ``classes``).
+    With ``column: tags``, cells contain delimited names or lists. For example,
+    ``classes: {0: cat, 1: dog}`` reads ``cat`` and ``dog`` in that output order.
+    With ``column: [cat, dog]``, each column contains 0 or 1. Both layouts produce a
+    ``float32`` multi-hot vector of shape ``(num_classes,)``.
+
+    An empty string or list means no active labels. Missing annotations raise ``DataError``.
+    For CSV blanks, set ``keep_default_na: false`` and declare missing tokens with
+    ``na_values: {tags: ["NA"]}``. Add ``engine: python`` if rows may omit the final field
+    so pandas distinguishes an incomplete row from an explicit blank.
 
     Args:
         name (str): Task key supplied by the experiment builder.
@@ -76,27 +66,33 @@ class MultilabelEncoder(TargetEncoder):
         self.delimiter = delimiter
 
         if isinstance(column, str):
-            self._single_column: str | None = validate_column(column, context=self._context)
-            self._indicator_columns: tuple[str, ...] = ()
+            self.column: str | tuple[str, ...] = validate_column(column, context=self._context)
             if classes is None:
                 raise ConfigError(f"{self._context}: explicit 'classes' is required for a single delimited column.")
             self.classes = resolve_classes(classes, context=self._context)
         else:
-            cols = validate_columns(column, context=self._context, unique=True)
-            self._single_column = None
-            self._indicator_columns = cols
-            if classes is not None:
-                resolved = resolve_classes(classes, context=self._context)
-                if len(resolved) != len(cols):
-                    raise ConfigError(
-                        f"{self._context}: explicit classes count ({len(resolved)}) "
-                        f"must match indicator columns count ({len(cols)}).",
-                    )
-                self.classes = resolved
-            else:
-                self.classes = resolve_classes(cols, context=self._context)
+            self.column = validate_columns(column, context=self._context)
+            self.classes = resolve_classes(self.column if classes is None else classes, context=self._context)
+            if len(self.classes) != len(self.column):
+                raise ConfigError(
+                    f"{self._context}: expected one class per indicator column, "
+                    f"got {len(self.classes)} classes for {len(self.column)} columns."
+                )
 
-        self._lookup = build_class_lookup(self.classes, context=self._context)
+        self._lookup = {label: index for index, label in enumerate(self.classes)}
+
+    def _parse_labels(self, raw: Any) -> list[str]:
+        if isinstance(raw, str):
+            return [part.strip() for part in raw.split(self.delimiter) if part.strip()]
+        items = raw if isinstance(raw, Sequence) and not isinstance(raw, bytes) else (raw,)
+        labels = []
+        for item in items:
+            if is_missing(item):
+                raise DataError(f"{self._context}: missing label in column '{self.column}'.")
+            label = normalize_label(item)
+            if label:
+                labels.append(label)
+        return labels
 
     def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
         """Validate ``train_frame`` and return ``TargetInfo`` for the declared vocabulary."""
@@ -109,39 +105,38 @@ class MultilabelEncoder(TargetEncoder):
 
     def validate(self, frame: pd.DataFrame) -> None:
         """Verify columns and every row's labels or numeric indicator values."""
-        if self._single_column is not None:
-            require_columns(frame, (self._single_column,), context=self._context)
+        if isinstance(self.column, str):
+            require_columns(frame, (self.column,), context=self._context)
             unknown = {
                 label
-                for raw in frame[self._single_column].tolist()
-                for label in _parse_delimited_cell(raw, delimiter=self.delimiter)
+                for raw in frame[self.column].tolist()
+                for label in self._parse_labels(raw)
                 if label not in self._lookup
             }
             if unknown:
-                raise_unknown_classes(unknown, classes=self.classes, column=self._single_column, context=self._context)
+                raise_unknown_classes(unknown, classes=self.classes, column=self.column, context=self._context)
             return
 
-        require_columns(frame, self._indicator_columns, context=self._context)
-        for col in self._indicator_columns:
+        require_columns(frame, self.column, context=self._context)
+        for col in self.column:
             for raw in frame[col].tolist():
                 _parse_binary_indicator(raw, col, context=self._context)
 
     def load(self, row: Mapping[str, Any]) -> list[str]:
         """Read active label names from ``row``."""
-        if self._single_column is not None:
-            raw = read_cell(row, self._single_column, context=self._context, allow_missing=True)
-            return _parse_delimited_cell(raw, delimiter=self.delimiter)
+        if isinstance(self.column, str):
+            return self._parse_labels(read_cell(row, self.column, context=self._context))
 
         return [
             label
-            for col, label in zip(self._indicator_columns, self.classes, strict=True)
+            for col, label in zip(self.column, self.classes, strict=True)
             if _parse_binary_indicator(read_cell(row, col, context=self._context), col, context=self._context)
         ]
 
     def encode(self, value: Any) -> torch.Tensor:
-        """Encode active label names (or indices) into a ``float32`` multi-hot vector."""
+        """Encode active label names into a ``float32`` multi-hot vector."""
         vector = torch.zeros(len(self.classes), dtype=torch.float32)
         for label in value:
-            idx = lookup_class(label, self._lookup, classes=self.classes, context=self._context)
+            idx = lookup_class(label, self._lookup, context=self._context)
             vector[idx] = 1.0
         return vector

@@ -6,10 +6,10 @@ import pandas as pd
 import pytest
 
 from mlfw.core import ConfigError, DataError, Geometry
-from mlfw.data.encoders import LabelEncoder
+from mlfw.data import LabelEncoder, TableSource
 
 
-def test_label_encoder_supports_list_mapping_file_and_index_cells(tmp_path: Path) -> None:
+def test_label_encoder_uses_only_declared_names_from_list_mapping_or_file(tmp_path: Path) -> None:
     classes_file = tmp_path / "classes.txt"
     classes_file.write_text("cat\n\ndog\nzebra\n", encoding="utf-8")
 
@@ -17,7 +17,7 @@ def test_label_encoder_supports_list_mapping_file_and_index_cells(tmp_path: Path
     by_mapping = LabelEncoder(name="species", column="species", classes={0: "cat", 1: "dog", 2: "zebra"})
     by_file = LabelEncoder(name="species", column="species", classes=classes_file)
 
-    train_df = pd.DataFrame({"species": [" zebra ", "cat", 1]})
+    train_df = pd.DataFrame({"species": [" zebra ", "cat", "dog"]})
     for encoder in (by_list, by_mapping, by_file):
         info = encoder.fit(train_df)
         assert info.classes == ("cat", "dog", "zebra")
@@ -27,13 +27,52 @@ def test_label_encoder_supports_list_mapping_file_and_index_cells(tmp_path: Path
         assert info.geometry is Geometry.NONE
         assert info.open_set is False
         assert encoder.encode(encoder.load({"species": "cat"})).item() == 0
-        assert encoder.encode(encoder.load({"species": 1})).item() == 1
-        assert encoder.encode(encoder.load({"species": 2.0})).item() == 2
+        assert encoder.encode(encoder.load({"species": "dog"})).item() == 1
+        assert encoder.encode(encoder.load({"species": " zebra "})).item() == 2
+        with pytest.raises(DataError, match=r"unknown class.*'1'"):
+            encoder.validate(pd.DataFrame({"species": [1]}))
+        with pytest.raises(DataError, match=r"unknown class.*'0'"):
+            encoder.encode("0")
 
-    with_ignore = LabelEncoder(name="species", column="species", classes=["cat", "dog", "zebra"], ignore_index=-100)
+
+@pytest.mark.parametrize("ignore_index", [-100, 2])
+def test_missing_label_uses_an_index_outside_the_vocabulary(ignore_index: int) -> None:
+    with_ignore = LabelEncoder(name="species", column="species", classes=["cat", "dog"], ignore_index=ignore_index)
     ignore_info = with_ignore.fit(pd.DataFrame({"species": ["cat", None]}))
-    assert ignore_info.ignore_index == -100
-    assert with_ignore.encode(with_ignore.load({"species": None})).item() == -100
+    assert ignore_info.ignore_index == ignore_index
+    assert with_ignore.encode(with_ignore.load({"species": None})).item() == ignore_index
+
+
+@pytest.mark.parametrize(("index", "name"), [(0, "cat"), (1, "dog")])
+def test_ignore_index_cannot_hide_a_class(index: int, name: str) -> None:
+    with pytest.raises(ConfigError, match=rf"species.*ignore_index.*{index}.*{name}"):
+        LabelEncoder("species", "label", classes=["cat", "dog"], ignore_index=index)
+
+
+def test_numeric_labels_follow_declared_order_and_reject_undeclared_ties() -> None:
+    encoder = LabelEncoder("y", "label", classes=["1", "0"])
+    assert encoder.encode(1).item() == 0
+    assert encoder.encode(0.0).item() == 1
+
+    preference = LabelEncoder("winner", "label", classes=["-1", "1"])
+    assert preference.encode(-1).item() == 0
+    assert preference.encode(1).item() == 1
+    with pytest.raises(DataError, match=r"unknown class.*'0'"):
+        preference.fit(pd.DataFrame({"label": [-1, 0, 1]}))
+
+
+def test_signed_class_names_require_the_sign_to_survive_csv_parsing(tmp_path: Path) -> None:
+    path = tmp_path / "pairs.csv"
+    path.write_text("label\n+1\n-1\n")
+    encoder = LabelEncoder("winner", "label", classes=["+1", "-1"])
+    inferred = TableSource(path).load()
+    assert isinstance(inferred, pd.DataFrame)
+    with pytest.raises(DataError, match=r"unknown class.*'1'"):
+        encoder.fit(inferred)
+    frame = TableSource(path, dtype={"label": "string"}).load()
+    assert isinstance(frame, pd.DataFrame)
+    encoder.fit(frame)
+    assert [encoder.encode(value).item() for value in frame["label"]] == [0, 1]
 
 
 def test_label_encoder_validates_train_and_eval_splits_upfront() -> None:
@@ -56,12 +95,11 @@ def test_label_encoder_refuses_invalid_vocabularies_and_files(tmp_path: Path) ->
         LabelEncoder(name="y", column="y", classes=["a", "a"])
     with pytest.raises(ConfigError, match="contiguous"):
         LabelEncoder(name="y", column="y", classes={1: "a", 2: "b"})
-    with pytest.raises(ConfigError, match="spell another class"):
-        LabelEncoder(name="y", column="y", classes=["1", "0"])
     with pytest.raises(DataError, match="class file"):
         LabelEncoder(name="y", column="y", classes=tmp_path / "missing.txt")
 
-    # Numeric class names outside 0..N-1 do not collide with any class index.
+
+def test_years_are_class_names() -> None:
     years = LabelEncoder(name="year", column="year", classes=["2020", "2021"])
     assert years.encode(years.load({"year": "2020"})).item() == 0
     assert years.encode(years.load({"year": "2021"})).item() == 1

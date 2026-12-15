@@ -9,16 +9,9 @@ import numpy as np
 import pandas as pd
 import torch
 
-from mlfw.core import ConfigError, DataError, TargetInfo, normalize_value_range
-from mlfw.data.encoders.base import (
-    TargetEncoder,
-    parse_finite_float,
-    read_cell,
-    require_columns,
-    target_registry,
-    validate_column,
-    validate_columns,
-)
+from mlfw.core import ConfigError, DataError, TargetEncoder, TargetInfo, normalize_value_range
+from mlfw.data.columns import parse_finite_float, read_cell, require_columns, validate_column, validate_columns
+from mlfw.data.encoders.base import target_registry
 
 
 @target_registry.register("continuous")
@@ -44,7 +37,7 @@ class ContinuousEncoder(TargetEncoder):
             self._columns: tuple[str, ...] = (validate_column(column, context=self._context),)
             self._scalar = True
         else:
-            self._columns = validate_columns(column, context=self._context, unique=True)
+            self._columns = validate_columns(column, context=self._context)
             self._scalar = False
 
         self.value_range = None if value_range is None else normalize_value_range(value_range, context=self._context)

@@ -8,10 +8,12 @@ from typing import Any, Literal
 
 import cv2
 import numpy as np
+import pandas as pd
 import torch
 
 from mlfw.core import ConfigError, Geometry, InputEncoder, InputInfo, Modality
-from mlfw.data.encoders.base import input_registry, load_image_cell, validate_column
+from mlfw.data.columns import validate_column
+from mlfw.data.encoders.base import input_registry, load_image_cell, require_path_column
 
 _COLOR_MODE_FLAGS: dict[str, int] = {
     "RGB": cv2.IMREAD_COLOR_RGB,
@@ -22,6 +24,9 @@ _COLOR_MODE_FLAGS: dict[str, int] = {
 @input_registry.register("image")
 class ImageEncoder(InputEncoder):
     """Decodes image files into uint8 arrays and ensures contiguous output after transforms.
+
+    Images follow EXIF orientation. Masks use stored pixels. Align both in the
+    same orientation when preparing paired files.
 
     Args:
         column (str): Table column containing relative or absolute image paths.
@@ -52,6 +57,9 @@ class ImageEncoder(InputEncoder):
     def describe(self, name: str) -> InputInfo:
         """Describe this input stream as ``Modality.IMAGE``."""
         return InputInfo(name=name, modality=Modality.IMAGE)
+
+    def validate(self, frame: pd.DataFrame) -> None:
+        require_path_column(frame, self.column, context=self._context)
 
     def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
         """Load raw pixels in ``self.color_mode`` before spatial transforms run."""
