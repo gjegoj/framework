@@ -54,7 +54,7 @@ class MultilabelEncoder(TargetEncoder):
       (optionally renamed via ``classes``).
 
     Args:
-        name (str): Task name injected by the registry.
+        name (str): Task key supplied by the experiment builder.
         column (str | Sequence[str]): Delimited label column or sequence of binary indicator columns.
         classes (ClassVocabulary | None): Explicit class vocabulary (required for a single delimited column; optional
             renaming for indicator columns).

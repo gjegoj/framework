@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -54,6 +54,11 @@ def _resolve_mask_keys(
         raise ConfigError(
             f"AlbumentationsPipeline {field} {invalid} are not aligned with selected inputs "
             f"{list(resolved_inputs)}; aligned {field}: {list(aligned)}.",
+        )
+    if missing := [key for key in aligned if key not in explicit]:
+        raise ConfigError(
+            f"AlbumentationsPipeline '{field}' must include {missing} for selected inputs {list(resolved_inputs)}. "
+            f"Omit '{field}' to include all aligned masks automatically."
         )
     return explicit
 
@@ -107,6 +112,9 @@ def _stack_views(drawn: Sequence[Any], *, key: str) -> torch.Tensor:
 @transform_registry.register("albumentations")
 class AlbumentationsPipeline(ImageTransformPipeline):
     """Applies Albumentations steps to one or more image inputs and their aligned mask targets.
+
+    When resolving targets, omitted or empty ``masks`` and ``aux_masks`` select all aligned masks.
+    Each nonempty list must cover all masks of its kind for the selected inputs.
 
     Args:
         steps (Sequence[Any]): Ordered Albumentations transforms (including containers like ``OneOf``).
@@ -341,14 +349,12 @@ class AlbumentationsPipeline(ImageTransformPipeline):
 
 def resolve_image_views(
     transforms: Mapping[str, Sequence[SampleTransform]],
-    splits: Collection[str],
     *,
     grouped_inputs: Sequence[str] | None,
 ) -> int:
     """Resolve the draw count from the pipelines bound to actual splits, without sampling images."""
     views = None
-    for split in splits:
-        steps = transforms.get(split, ())
+    for split, steps in transforms.items():
         pipelines = [step for step in steps if isinstance(step, AlbumentationsPipeline)]
         if grouped_inputs is not None:
             if any(p.views != 1 for p in pipelines):

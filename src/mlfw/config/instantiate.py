@@ -85,7 +85,8 @@ def instantiate(
         registry (Registry[Any] | None): Optional registry for short-name lookup and nested components.
         context (Mapping[str, Any] | None): Optional framework context; only keys present in the callable
             signature are forwarded.
-        coercers (Mapping[type, TypeCoercer] | None): Optional parameter type converters (defaults to `CATALOG`).
+        coercers (Mapping[type, TypeCoercer] | None): Defaults to the registry's converters, or the global
+            catalog's converters when no registry is supplied.
         **kwargs (Any): Explicit framework-injected keyword arguments passed unconditionally.
     """
     factory = resolve_callable(config, registry)

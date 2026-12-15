@@ -207,6 +207,6 @@ def _require_continuous_target(target_info: TargetInfo, *, context: str) -> int:
         raise ConfigError(
             f"{context} expects continuous targets without classes; use ContinuousEncoder instead.",
         )
-    if target_info.num_outputs is None or target_info.num_outputs < 1:
+    if target_info.num_outputs is None:
         raise ConfigError(f"{context} requires a target_encoder with num_outputs >= 1.")
     return target_info.num_outputs

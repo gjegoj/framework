@@ -37,8 +37,7 @@ def test_albumentations_pipeline_applies_nested_containers_and_multiple_masks() 
     steps = [instantiate(cfg, transform_registry) for cfg in declarations]
     raw_pipeline = AlbumentationsPipeline(steps, seed=42)
     assert isinstance(raw_pipeline, ImageTransformPipeline)
-    pipeline = raw_pipeline.resolve_targets(("photo",), {"photo": ("seg", "vessel")})
-    assert isinstance(pipeline, SampleTransform)
+    pipeline: SampleTransform = raw_pipeline.resolve_targets(("photo",), {"photo": ("seg", "vessel")})
 
     out = pipeline(
         Sample(
@@ -51,6 +50,7 @@ def test_albumentations_pipeline_applies_nested_containers_and_multiple_masks() 
             meta={"id": "s0"},
         ),
     )
+    assert isinstance(out, Sample)
     assert isinstance(out.inputs["photo"], torch.Tensor)
     assert out.inputs["photo"].shape == (3, 20, 24)
     assert out.targets["seg"].shape == (20, 24)
@@ -384,6 +384,30 @@ def test_albumentations_pipeline_validates_explicit_masks() -> None:
             ("left", "right"),
             aux_masks_by_image={"left": ("left_roi",), "right": ("right_roi",)},
         )
+
+
+def test_pipeline_rejects_partial_masks_for_the_selected_image() -> None:
+    pipeline = AlbumentationsPipeline([albumentations.HorizontalFlip(p=1.0)], inputs="left", masks=["region"])
+    with pytest.raises(ConfigError, match=r"masks.*parts.*left"):
+        pipeline.resolve_targets(("left", "right"), {"left": ("region", "parts")})
+
+
+def test_pipeline_rejects_partial_aux_masks_for_the_selected_image() -> None:
+    pipeline = AlbumentationsPipeline([albumentations.HorizontalFlip(p=1.0)], inputs="left", aux_masks=["roi"])
+    with pytest.raises(ConfigError, match=r"aux_masks.*edges.*left"):
+        pipeline.resolve_targets(("left", "right"), aux_masks_by_image={"left": ("roi", "edges")})
+
+
+def test_pipeline_resolves_all_masks_for_selected_inputs_in_declared_order() -> None:
+    pipeline = AlbumentationsPipeline(
+        [albumentations.HorizontalFlip(p=1.0)], inputs="left", masks=["parts", "region"], aux_masks=[]
+    ).resolve_targets(
+        ("left", "right"),
+        {"left": ("region", "parts"), "right": ("other",)},
+        {"left": ("roi", "edges"), "right": ("other_roi",)},
+    )
+    assert pipeline.masks == ("parts", "region")
+    assert pipeline.aux_masks == ("roi", "edges")
 
 
 def test_repeated_views_log_shared_input_once_at_resolution(caplog: pytest.LogCaptureFixture) -> None:

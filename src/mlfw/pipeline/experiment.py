@@ -12,7 +12,7 @@ from lightning.pytorch.callbacks import ModelCheckpoint
 from torch import Tensor
 
 from mlfw.config import ExperimentConfig, format_config_yaml
-from mlfw.core import CATALOG, ComponentCatalog, ConfigError, RunResult, Stage
+from mlfw.core import ComponentCatalog, ConfigError, RunResult, Stage
 from mlfw.pipeline.build import build_experiment
 from mlfw.pipeline.logging import configure_logging, global_rank, log_file_only, reset_logging
 
@@ -26,8 +26,8 @@ def _extract_scalar_metrics(raw_metrics: Mapping[str, Any]) -> dict[str, float]:
     }
 
 
-def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CATALOG) -> RunResult:
-    """Run fit and optional test, returning scalar metrics and checkpoint information."""
+def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> RunResult:
+    """Run fit and optional test with a complete custom catalog or the process defaults."""
     configure_logging(config.run.log_level, config.run.output_dir / "run.log")
     try:
         if global_rank() == 0:

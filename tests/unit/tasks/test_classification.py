@@ -234,11 +234,13 @@ def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
 
     logits = torch.tensor([[2.0], [-2.0], [5.0]], requires_grad=True)
     targets = torch.tensor([1, 0, 255])
-    result = task.compute(
-        ModelOutput(outputs={"defect": logits}), Batch(inputs={}, size=3, targets={"defect": targets}), Stage.TRAIN
-    )
+    batch = Batch(inputs={}, size=3, targets={"defect": targets}).to("cpu")
+    result = task.compute(ModelOutput(outputs={"defect": logits}), batch, Stage.TRAIN)
     expected = nn.BCEWithLogitsLoss()(logits[:2], torch.tensor([[1.0], [0.0]]))
     assert torch.isclose(result.loss, expected)
+    result.loss.backward()
+    assert logits.grad is not None
+    assert logits.grad[2].item() == 0.0
 
     # Real BinaryAccuracy metric receives metric_context + metric_inputs cleanly.
     metric = BinaryAccuracy(**task.metric_context())

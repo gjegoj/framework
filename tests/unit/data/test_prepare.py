@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import albumentations
 import numpy as np
@@ -9,13 +10,15 @@ import pandas as pd
 import pytest
 from PIL import Image
 
-from mlfw.core import CATALOG, ConfigError, DataError, Geometry, Modality, Sample, Stage, TargetInfo
+from mlfw.core import CATALOG, ConfigError, DataError, Geometry, Modality, Sample, SplitStrategy, Stage, TargetInfo
 from mlfw.data import (
     IdentityEncoder,
     ImageEncoder,
     LabelEncoder,
     MaskEncoder,
+    MaskInputEncoder,
     RandomSplit,
+    RawEncoder,
     StratifiedSplit,
     TableSource,
     WeightedClassSampler,
@@ -99,8 +102,168 @@ def test_prepare_table_data_discovers_metadata_and_builds_split_datasets(
 
     sample = prepared.datasets[Stage.TEST][0]
     assert sample.inputs["image"].shape == (4, 4, 3)
+    assert sample.targets["seg"].shape == (4, 4)
     assert "id" in sample.meta
     assert sample.meta["_source"] == csv_path.stem
+
+
+def test_prepare_aligns_masks_with_their_image_across_shared_and_separate_transforms(tmp_path: Path) -> None:
+    pixels = np.array([[1, 0, 0], [1, 0, 0]], dtype=np.uint8)
+    Image.fromarray(pixels).save(tmp_path / "mask.png")
+    Image.fromarray(pixels * 255).save(tmp_path / "photo.png")
+    path = tmp_path / "rows.csv"
+    path.write_text("img,mask\nphoto.png,mask.png\n")
+    prepared = prepare_table_data(
+        TableSource({"train": path, "val": path}),
+        inputs={name: ImageEncoder("img", root_dir=tmp_path) for name in ("left", "right")},
+        targets={"seg": MaskEncoder("seg", "mask", classes=["bg", "fg"], root_dir=tmp_path, image_input="left")},
+        aux={"roi": MaskInputEncoder("mask", root_dir=tmp_path, image_input="right")},
+        transforms={
+            "train": [AlbumentationsPipeline([albumentations.HorizontalFlip(p=1.0)])],
+            "val": [
+                AlbumentationsPipeline([albumentations.Resize(4, 4)], inputs="left"),
+                AlbumentationsPipeline([albumentations.Resize(6, 6)], inputs="right"),
+            ],
+        },
+    )
+    (shared,) = prepared.datasets["train"].transforms
+    assert isinstance(shared, AlbumentationsPipeline)
+    assert shared.inputs == ("left", "right")
+    assert shared.masks == ("seg",)
+    assert shared.aux_masks == ("roi",)
+    left, right = prepared.datasets["val"].transforms
+    assert isinstance(left, AlbumentationsPipeline) and isinstance(right, AlbumentationsPipeline)
+    assert left.inputs == ("left",) and left.masks == ("seg",) and left.aux_masks == ()
+    assert right.inputs == ("right",) and right.masks == () and right.aux_masks == ("roi",)
+    train = prepared.datasets["train"][0]
+    for key in ("left", "right"):
+        np.testing.assert_array_equal(train.inputs[key][:, :, 0], [[0, 0, 255], [0, 0, 255]])
+    assert train.targets["seg"].tolist() == [[0, 0, 1], [0, 0, 1]]
+    val = prepared.datasets["val"][0]
+    assert val.inputs["left"].shape == (4, 4, 3)
+    assert val.inputs["right"].shape == (6, 6, 3)
+    assert val.targets["seg"].tolist() == [[1, 1, 0, 0]] * 4
+
+
+def test_prepare_rejects_ambiguous_or_unknown_image_references(
+    make_image_dataset: Callable[[list[str]], tuple[Path, Path]],
+) -> None:
+    path, root = make_image_dataset(["cat"])
+    source = TableSource({"train": path})
+    image = ImageEncoder("img", root_dir=root)
+    with pytest.raises(ConfigError, match=r"data\.aux"):
+        prepare_table_data(source, inputs={"image": image, "roi": MaskInputEncoder("mask")}, targets={})
+    with pytest.raises(ConfigError, match="requires explicit 'image_input'"):
+        prepare_table_data(
+            source,
+            inputs={"left": image, "right": image},
+            targets={"seg": MaskEncoder("seg", "mask", classes=["bg", "fg"])},
+        )
+    with pytest.raises(ConfigError, match="unknown or non-image"):
+        prepare_table_data(
+            source,
+            inputs={"image": image},
+            targets={},
+            transforms={"train": [AlbumentationsPipeline([albumentations.ToTensorV2()], inputs="missing")]},
+        )
+
+
+def test_split_positions_use_source_order_and_preserve_the_splitters_order(tmp_path: Path) -> None:
+    class ByFold(SplitStrategy):
+        def split(self, frame: pd.DataFrame) -> dict[str, list[int]]:
+            return {str(k): list(group.index.to_numpy()[::-1]) for k, group in frame.groupby("fold")}
+
+    path = tmp_path / "rows.csv"
+    path.write_text("row,id,fold\n2,a,train\n3,b,train\n0,c,val\n1,d,val\n")
+    data = prepare_table_data(
+        TableSource(path, index_col="row"),
+        inputs={"person": RawEncoder("id")},
+        targets={"id": IdentityEncoder("id", "id")},
+        split=ByFold(),
+    )
+    train, val = data.datasets["train"], data.datasets["val"]
+    assert [train[i].inputs["person"] for i in range(len(train))] == ["b", "a"]
+    assert [val[i].inputs["person"] for i in range(len(val))] == ["d", "c"]
+    assert data.info.targets["id"].classes == ("a", "b")
+
+
+def test_splitter_edits_cannot_change_training_rows_or_vocabulary(tmp_path: Path) -> None:
+    class ByTime(SplitStrategy):
+        def split(self, frame: pd.DataFrame) -> dict[str, list[int]]:
+            frame["id"] = frame["id"].str.lower()
+            ordered = frame.sort_values("time")
+            return {"train": ordered.index[:2].tolist(), "val": ordered.index[2:].tolist()}
+
+    path = tmp_path / "rows.csv"
+    path.write_text("id,time\nA,30\nB,10\nC,20\n")
+    data = prepare_table_data(
+        TableSource(path),
+        inputs={"person": RawEncoder("id")},
+        targets={"id": IdentityEncoder("id", "id")},
+        split=ByTime(),
+    )
+    train = data.datasets["train"]
+    assert [train[i].inputs["person"] for i in range(len(train))] == ["B", "C"]
+    assert data.info.targets["id"].classes == ("B", "C")
+
+
+def test_splitter_cannot_add_rows_before_partition_validation(tmp_path: Path) -> None:
+    class ExtraRow(SplitStrategy):
+        def split(self, frame: pd.DataFrame) -> dict[str, list[int]]:
+            frame.loc[2, "id"] = "c"
+            return {"train": [0, 1, 2]}
+
+    path = tmp_path / "rows.csv"
+    path.write_text("id\na\nb\n")
+    encoder = IdentityEncoder("id", "id")
+    with pytest.raises(DataError, match=r"train.*position 2"):
+        prepare_table_data(
+            TableSource(path), inputs={"person": RawEncoder("id")}, targets={"id": encoder}, split=ExtraRow()
+        )
+    assert encoder.classes == ()
+
+
+@pytest.mark.parametrize(
+    ("positions", "reason"),
+    [
+        ({"train": [0, 1], "val": [1, 3]}, "1.*train.*val"),
+        ({"train": [0, 0, 1], "val": [2, 3]}, "0.*train.*train"),
+        ({"train": [0, 1], "val": [3]}, "2.*DataSource"),
+        ({"train": [0, 1], "val": [2, -1]}, "val.*-1"),
+        ({"train": [0, 1], "val": [2, 4]}, "val.*4"),
+        ({"train": [0, True], "val": [2, 3]}, "train.*True"),
+        ({"train": [0, 1.0], "val": [2, 3]}, "train.*1.0"),
+        ({"train": [0, 1], "validation": [2, 3]}, "validation"),
+    ],
+)
+def test_invalid_partition_fails_before_capping_or_fitting(
+    tmp_path: Path, positions: dict[str, list[Any]], reason: str
+) -> None:
+    class CustomSplit(SplitStrategy):
+        def split(self, frame: pd.DataFrame) -> dict[str, list[int]]:
+            return positions
+
+    path = tmp_path / "rows.csv"
+    path.write_text("id\na\nb\nc\nd\n")
+    encoder = IdentityEncoder("id", "id")
+    with pytest.raises(DataError, match=reason):
+        prepare_table_data(
+            TableSource(path),
+            inputs={"person": RawEncoder("id")},
+            targets={"id": encoder},
+            split=CustomSplit(),
+            max_samples=1,
+        )
+    assert encoder.classes == ()
+
+
+def test_prepare_rejects_unknown_presplit_stage(tmp_path: Path) -> None:
+    path = tmp_path / "rows.csv"
+    path.write_text("id\na\n")
+    with pytest.raises(DataError, match="validation"):
+        prepare_table_data(
+            TableSource({"train": path, "validation": path}), inputs={"person": RawEncoder("id")}, targets={}
+        )
 
 
 def test_prepare_table_data_validates_closed_set_upfront_and_supports_identity_open_set(tmp_path: Path) -> None:

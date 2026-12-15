@@ -82,7 +82,7 @@ class MaskEncoder(TargetEncoder):
     """Encodes semantic or binary segmentation masks as ``torch.long`` spatial index planes.
 
     Args:
-        name (str): Task name injected by the registry.
+        name (str): Task key supplied by the experiment builder.
         column (str): Table column containing mask file paths.
         classes (ClassVocabulary): Ordered class names, contiguous ``0..N-1`` index mapping, or path to a ``.txt`` file
             with one class name per line (>= 2 classes).
@@ -108,11 +108,6 @@ class MaskEncoder(TargetEncoder):
         self.ignore_index = validate_ignore_index(ignore_index, context=self._context)
         self.root_dir = Path(root_dir) if root_dir is not None else None
         self._image_input = image_input
-
-    @property
-    def geometry(self) -> Geometry:
-        """Masks move jointly with their aligned image input under spatial transforms."""
-        return Geometry.MASK
 
     @property
     def image_input(self) -> str | None:

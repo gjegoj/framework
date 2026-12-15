@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence, Sized
+from collections.abc import Callable, Mapping, Sized
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -21,21 +21,14 @@ from mlfw.config import (
 )
 from mlfw.config.schema import LossTermConfig, MetricConfig
 from mlfw.core import (
-    CATALOG,
-    BatchTransformPipeline,
     Category,
     ComponentCatalog,
     ConfigError,
     FrameworkError,
-    Geometry,
-    ImageAligned,
-    ImageTransformPipeline,
-    InputEncoder,
     Layout,
     Modality,
     SampleTransform,
     Stage,
-    TargetEncoder,
     TargetInfo,
     TensorInfo,
 )
@@ -72,89 +65,37 @@ def _reject_unsupported(config: ExperimentConfig) -> None:
         raise ConfigError("Model export is not supported in this pipeline yet.")
 
 
-def _group_masks_by_image_input(
-    image_inputs: Sequence[str],
-    mask_sources: Mapping[str, InputEncoder | TargetEncoder],
-) -> dict[str, tuple[str, ...]]:
-    masks_by_image: dict[str, list[str]] = {}
-
-    for mask_name, encoder in mask_sources.items():
-        if encoder.geometry is not Geometry.MASK:
-            continue
-        target_image = encoder.image_input if isinstance(encoder, ImageAligned) else None
-        if target_image is None:
-            if len(image_inputs) != 1:
-                raise ConfigError(
-                    f"Mask '{mask_name}' requires explicit 'image_input' when dataset has "
-                    f"{len(image_inputs)} image inputs ({list(image_inputs)}).",
-                )
-            target_image = image_inputs[0]
-        elif target_image not in image_inputs:
-            raise ConfigError(
-                f"Mask '{mask_name}' references unknown or non-image input '{target_image}'; "
-                f"available image inputs: {list(image_inputs)}.",
-            )
-        masks_by_image.setdefault(target_image, []).append(mask_name)
-
-    return {image_key: tuple(mask_keys) for image_key, mask_keys in masks_by_image.items()}
-
-
-def _build_transforms(
-    config: ExperimentConfig,
-    catalog: ComponentCatalog,
-    inputs: Mapping[str, InputEncoder],
-    targets: Mapping[str, TargetEncoder],
-    aux: Mapping[str, InputEncoder] | None = None,
-) -> dict[str, tuple[SampleTransform, ...]]:
-    mask_inputs = [name for name, encoder in inputs.items() if encoder.geometry is Geometry.MASK]
-    if mask_inputs:
-        raise ConfigError(
-            f"Mask inputs {mask_inputs} are not supported in data.inputs; declare auxiliary masks under data.aux.",
-        )
-    image_inputs = tuple(name for name, encoder in inputs.items() if encoder.geometry is Geometry.IMAGE)
-    masks_by_image = _group_masks_by_image_input(image_inputs, targets)
-    aux_masks_by_image = _group_masks_by_image_input(image_inputs, aux or {})
-    registry = catalog.registry(Category.TRANSFORMS)
-
-    transforms: dict[str, tuple[SampleTransform, ...]] = {}
+def _build_transforms(config: ExperimentConfig, catalog: ComponentCatalog) -> dict[str, list[SampleTransform]]:
+    registry = catalog.lookup(Category.TRANSFORMS)
+    transforms: dict[str, list[SampleTransform]] = {}
     for stage in Stage:
         declared = getattr(config.transforms, stage)
         if declared is None:
             continue
         items = (declared,) if isinstance(declared, ComponentConfig) else declared
-        resolved: list[SampleTransform] = []
-        for item in items:
-            transform = instantiate(item, registry)
-            if isinstance(transform, BatchTransformPipeline):
-                raise ConfigError(
-                    f"[transforms.{stage}] Batch transform '{item.target}' cannot be placed in sample transforms.",
-                )
-            if isinstance(transform, ImageTransformPipeline):
-                transform = transform.resolve_targets(image_inputs, masks_by_image, aux_masks_by_image)
-            resolved.append(transform)
+        steps = [instantiate(item, registry) for item in items]
         if config.model.grouped_inputs is not None:
-            resolved.append(validate_named_images)
-        transforms[stage] = tuple(resolved)
+            steps.append(validate_named_images)
+        transforms[stage] = steps
     return transforms
 
 
 def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[PreparedData, int]:
-    source = instantiate(config.data.source, catalog.registry(Category.SOURCES))
-    input_registry = catalog.registry(Category.INPUTS)
+    source = instantiate(config.data.source, catalog.lookup(Category.SOURCES))
+    input_registry = catalog.lookup(Category.INPUTS)
     inputs = {name: instantiate(encoder, input_registry) for name, encoder in config.data.inputs.items()}
     aux = {name: instantiate(encoder, input_registry) for name, encoder in config.data.aux.items()}
     targets = {
-        name: instantiate(task.target_encoder, catalog.registry(Category.TARGETS), name=name)
+        name: instantiate(task.target_encoder, catalog.lookup(Category.TARGETS), name=name)
         for name, task in config.tasks.items()
         if task.target_encoder is not None
     }
-    split = instantiate(config.data.split, catalog.registry(Category.SPLITS)) if config.data.split is not None else None
+    split = instantiate(config.data.split, catalog.lookup(Category.SPLITS)) if config.data.split is not None else None
     sampler = (
-        instantiate(config.data.loader.sampler, catalog.registry(Category.SAMPLERS))
+        instantiate(config.data.loader.sampler, catalog.lookup(Category.SAMPLERS))
         if config.data.loader.sampler is not None
         else None
     )
-    transforms = _build_transforms(config, catalog, inputs, targets, aux)
 
     prepared = prepare_table_data(
         source,
@@ -162,7 +103,7 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[Pr
         targets=targets,
         aux=aux,
         split=split,
-        transforms=transforms,
+        transforms=_build_transforms(config, catalog),
         sampler=sampler,
         max_samples=config.data.max_samples,
     )
@@ -170,7 +111,8 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[Pr
     images = {key for key, info in prepared.info.inputs.items() if info.modality == Modality.IMAGE}
     if names is not None and set(names) != images:
         raise ConfigError(f"model.inputs must match the image inputs {sorted(images)}, got {list(names)}.")
-    views = resolve_image_views(transforms, prepared.info.split_sizes.keys(), grouped_inputs=names)
+    transforms = {stage: dataset.transforms for stage, dataset in prepared.datasets.items()}
+    views = resolve_image_views(transforms, grouped_inputs=names)
     if names is not None or views > 1:
         if aux or images != inputs.keys():
             raise ConfigError("Grouped tasks require image inputs only and do not support data.aux.")
@@ -218,7 +160,7 @@ def _instantiate_loss(
                 )
             context.pop(key)
     try:
-        built = instantiate(loss_config, catalog.registry(Category.LOSSES), context=context)
+        built = instantiate(loss_config, catalog.lookup(Category.LOSSES), context=context)
     except ConfigError as exc:
         raise ConfigError(f"tasks.{task_name}.loss: {exc}") from exc
     except FrameworkError:
@@ -253,7 +195,7 @@ def _build_task_metrics(
     task: Task,
     catalog: ComponentCatalog,
 ) -> dict[str | None, dict[str, Any]]:
-    metric_registry = catalog.registry(Category.METRICS)
+    metric_registry = catalog.lookup(Category.METRICS)
     contexts: dict[str | None, dict[str, Any]] = {}
     built: dict[str | None, dict[str, Any]] = {}
     for metric_name, metric_config in declared.items():
@@ -268,7 +210,7 @@ def _instantiate_task(task_config: TaskConfig, catalog: ComponentCatalog, target
     """Check that the task preserves its configured name, supervision and weight."""
     task_name = target_info.name
     task = instantiate(
-        task_config, catalog.registry(Category.TASKS), target_info=target_info, context={"weight": task_config.weight}
+        task_config, catalog.lookup(Category.TASKS), target_info=target_info, context={"weight": task_config.weight}
     )
     if not isinstance(task, Task):
         raise ConfigError(f"Task '{task_name}' must build an mlfw.tasks.Task.")
@@ -384,7 +326,7 @@ def _attach_heads(
         else:
             head = instantiate(
                 head_config,
-                catalog.registry(Category.HEADS),
+                catalog.lookup(Category.HEADS),
                 in_features=in_features,
                 out_features=prediction.channels,
             )
@@ -410,7 +352,7 @@ def _build_model(
     predictions: Mapping[str, TensorInfo],
     views: int,
 ) -> Model:
-    model: Model = instantiate(config.model, catalog.registry(Category.MODELS))
+    model: Model = instantiate(config.model, catalog.lookup(Category.MODELS))
     if not isinstance(model, Model):
         raise ConfigError(f"model '{config.model.target}' must build an mlfw.models.Model.")
     available_inputs = data.dataset_info.inputs
@@ -429,7 +371,7 @@ def _build_model(
         out_features = declared.params().get("out_features")
         if type(out_features) is not int or out_features < 1:
             raise ConfigError("model.projection.out_features must be a positive integer.")
-        projection = instantiate(declared, catalog.registry(Category.PROJECTIONS), in_features=pooled.channels)
+        projection = instantiate(declared, catalog.lookup(Category.PROJECTIONS), in_features=pooled.channels)
     model.configure_features(config.model.features, projection)
     _attach_heads(model, config, catalog, data, predictions)
     return model
@@ -442,7 +384,7 @@ def _build_optimization(
     def optimizer_factory(params: ParamsT) -> Optimizer:
         return cast(
             Optimizer,
-            instantiate(config.training.optimizer, catalog.registry(Category.OPTIMIZERS), params=params),
+            instantiate(config.training.optimizer, catalog.lookup(Category.OPTIMIZERS), params=params),
         )
 
     scheduler_config = config.training.scheduler
@@ -451,7 +393,7 @@ def _build_optimization(
 
     def scheduler_factory(optimizer: Optimizer) -> dict[str, Any]:
         policy: dict[str, Any] = {
-            "scheduler": instantiate(scheduler_config, catalog.registry(Category.SCHEDULERS), optimizer=optimizer),
+            "scheduler": instantiate(scheduler_config, catalog.lookup(Category.SCHEDULERS), optimizer=optimizer),
             "interval": scheduler_config.interval,
         }
         if scheduler_config.monitor is not None:
@@ -462,7 +404,7 @@ def _build_optimization(
 
 
 def _build_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> list[Callback]:
-    return [instantiate(callback, catalog.registry(Category.CALLBACKS)) for callback in config.callbacks.values()]
+    return [instantiate(callback, catalog.lookup(Category.CALLBACKS)) for callback in config.callbacks.values()]
 
 
 def _validate_head_loss_pairs(model: Model, tasks: Mapping[str, Task]) -> None:
@@ -478,10 +420,14 @@ def _validate_head_loss_pairs(model: Model, tasks: Mapping[str, Task]) -> None:
                 )
 
 
-def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog = CATALOG) -> BuiltExperiment:
-    """Build data, model, tasks, metrics, optimization factories, and callbacks."""
+def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> BuiltExperiment:
+    """Assemble an experiment using the supplied catalog or the process defaults.
+
+    An explicit catalog must already contain all registrations the experiment needs.
+    """
     _reject_unsupported(config)
-    load_builtin_packages(catalog)
+    if catalog is None:
+        catalog = load_builtin_packages()
     validate_experiment_components(config, catalog)
 
     prepared, views = _build_data(config, catalog)

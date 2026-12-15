@@ -4,30 +4,36 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
 from PIL import Image
 from torch import Tensor, nn
 
-from mlfw.config import ComponentConfig, ExperimentConfig, ModelConfig
+from mlfw.config import ComponentConfig, ExperimentConfig, ModelConfig, validate_experiment_components
 from mlfw.config.schema import HeadConfig, TaskConfig
 from mlfw.core import (
     Category,
     ComponentCatalog,
     ConfigError,
     DataSource,
+    Geometry,
     InputEncoder,
     InputInfo,
     Layout,
     Modality,
     ModelError,
     Stage,
+    TargetEncoder,
+    TargetInfo,
     TensorInfo,
 )
-from mlfw.data import TableDataset
+from mlfw.data import LabelEncoder, TableDataset
 from mlfw.models import LinearHead, Model
+from mlfw.pipeline import bootstrap, load_builtin_packages
 from mlfw.pipeline.build import build_experiment
+from mlfw.tasks import ClassificationTask
 from mlfw.transforms import AlbumentationsPipeline
 
 
@@ -158,6 +164,90 @@ def test_build_rejects_unsupported_true_precision_modes(tmp_path: Path, precisio
         build_experiment(config)
 
 
+def test_build_does_not_populate_an_explicit_empty_catalog(tmp_path: Path) -> None:
+    catalog = ComponentCatalog()
+    with pytest.raises(ConfigError, match=r"data.source.*table"):
+        build_experiment(make_config(tmp_path), catalog=catalog)
+    assert catalog.categories() == []
+    assert catalog.type_coercers() == {}
+
+
+def test_dotted_targets_do_not_add_categories_to_a_local_catalog(tmp_path: Path) -> None:
+    catalog = ComponentCatalog()
+    catalog.registry(Category.TARGETS, injected_params="name").register("label")(LabelEncoder)
+    catalog.registry(Category.TASKS, injected_params="target_info").register("classification")(ClassificationTask)
+    catalog.registry(Category.OPTIMIZERS, injected_params="params").register("SGD")(torch.optim.SGD)
+    categories = catalog.categories()
+    config = make_config(tmp_path)
+    config.data.source.target = "mlfw.data.TableSource"
+    config.data.split = ComponentConfig(target="mlfw.data.RandomSplit", val_size=0.25)
+    config.tasks["label"].metrics = {}
+    config.training.scheduler = None
+
+    build_experiment(config, catalog=catalog)
+
+    assert catalog.categories() == categories
+
+
+def test_build_preserves_local_tensor_conversion(tmp_path: Path) -> None:
+    catalog = load_builtin_packages(ComponentCatalog())
+    catalog.register_type_coercer(Tensor, lambda value: torch.as_tensor(value, dtype=torch.float64))
+    config = make_config(tmp_path)
+    config.tasks["label"].loss = ComponentConfig(target="cross_entropy", weight=[1.0, 2.0])
+    built = build_experiment(config, catalog=catalog)
+    loss = built.training_module.tasks["label"].loss
+    assert isinstance(loss, nn.CrossEntropyLoss)
+    torch.testing.assert_close(loss.weight, torch.tensor([1.0, 2.0], dtype=torch.float64))
+
+
+def test_later_build_does_not_change_an_existing_optimizer_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = load_builtin_packages(ComponentCatalog())
+    config = make_config(tmp_path)
+    module = build_experiment(config, catalog=catalog).training_module
+    assert isinstance(module.optimizer_factory(module.parameters()), torch.optim.SGD)
+
+    process_catalog = load_builtin_packages(ComponentCatalog())
+    monkeypatch.setattr(bootstrap, "CATALOG", process_catalog)
+    process_catalog.registry(Category.OPTIMIZERS).register("SGD")(torch.optim.AdamW)
+    second = build_experiment(config, catalog=catalog).training_module
+    assert isinstance(module.optimizer_factory(module.parameters()), torch.optim.SGD)
+    assert isinstance(second.optimizer_factory(second.parameters()), torch.optim.SGD)
+
+
+def test_new_loss_context_argument_needs_a_declaration_and_a_value(tmp_path: Path) -> None:
+    class SpeciesTask(ClassificationTask):
+        def loss_context(self) -> dict[str, Any]:
+            return {**super().loss_context(), "class_names": self.target_info.classes}
+
+    def species_loss(class_names: tuple[str, ...]) -> nn.Module:
+        weights = {"negative": 1.0, "positive": 3.0}
+        return nn.CrossEntropyLoss(weight=torch.tensor([weights[name] for name in class_names]))
+
+    catalog = load_builtin_packages(ComponentCatalog())
+    catalog.registry(Category.TASKS).register("species")(SpeciesTask)
+    losses = catalog.registry(Category.LOSSES)
+    losses.register("species_loss")(species_loss)
+    config = make_config(tmp_path)
+    task = config.tasks["label"]
+    task.target = "species"
+    task.loss = ComponentConfig(target="species_loss")
+    with pytest.raises(ConfigError, match=r"tasks.label.loss.*class_names"):
+        validate_experiment_components(config, catalog)
+
+    losses.add_injected_params("class_names")
+    built = build_experiment(config, catalog=catalog)
+    loss = built.training_module.tasks["label"].loss
+    assert isinstance(loss, nn.CrossEntropyLoss)
+    torch.testing.assert_close(loss.weight, torch.tensor([1.0, 3.0]))
+
+    task.target = "classification"
+    validate_experiment_components(config, catalog)
+    with pytest.raises(ConfigError, match=r"tasks.label.loss.*class_names"):
+        build_experiment(config, catalog=catalog)
+
+
 def test_build_supports_isolated_catalog_and_unseeded_albumentations_pipeline(tmp_path: Path) -> None:
     img_path = tmp_path / "img.png"
     Image.new("RGB", (8, 8), color=(10, 20, 30)).save(img_path)
@@ -198,12 +288,12 @@ def test_build_supports_isolated_catalog_and_unseeded_albumentations_pipeline(tm
         },
     )
 
-    isolated = ComponentCatalog()
+    isolated = load_builtin_packages(ComponentCatalog())
     built = build_experiment(config, catalog=isolated)
 
     train_dataset = built.data.train_dataloader().dataset
     assert isinstance(train_dataset, TableDataset)
-    train_pipeline = train_dataset._transforms[0]
+    train_pipeline = train_dataset.transforms[0]
     assert isinstance(train_pipeline, AlbumentationsPipeline)
     assert "seed" not in train_pipeline.compose_kwargs
     assert train_pipeline.inputs == ("image",)
@@ -260,7 +350,7 @@ def test_build_wires_data_aux_without_leaking_into_model_inputs(tmp_path: Path) 
     assert set(built.data.dataset_info.inputs) == {"image"}
     train_dataset = built.data.train_dataloader().dataset
     assert isinstance(train_dataset, TableDataset)
-    train_pipeline = train_dataset._transforms[0]
+    train_pipeline = train_dataset.transforms[0]
     assert isinstance(train_pipeline, AlbumentationsPipeline)
     assert train_pipeline.aux_masks == ("roi_mask",)
 
@@ -277,85 +367,61 @@ def test_build_validates_components_before_loading_data(tmp_path: Path) -> None:
         build_experiment(config)
 
 
-def test_build_transforms_binds_shared_separate_and_mask_aligned_pipelines(tmp_path: Path) -> None:
-    from mlfw.data import ImageEncoder, LabelEncoder, MaskEncoder, MaskInputEncoder
-    from mlfw.pipeline.bootstrap import load_builtin_packages
-    from mlfw.pipeline.build import _build_transforms
+class _PixelModel(Model):
+    @property
+    def feature_info(self) -> dict[str, TensorInfo]:
+        return {"decoder": TensorInfo(Layout.SPATIAL, 3)}
 
-    catalog = ComponentCatalog()
-    load_builtin_packages(catalog)
-    base = make_config(tmp_path)
+    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
+        return {"decoder": inputs["image"].float()}
 
-    # Mask encoders in data.inputs fail fast until multi-input mask routing is implemented
-    with pytest.raises(ConfigError, match=r"data\.aux"):
-        _build_transforms(
-            base,
-            catalog,
-            {"image": ImageEncoder("img", root_dir=tmp_path), "roi": MaskInputEncoder("roi", root_dir=tmp_path)},
-            {},
-        )
 
-    # Ambiguous mask across 2 image inputs fails fast
-    two_images = {"left": ImageEncoder("left", root_dir=tmp_path), "right": ImageEncoder("right", root_dir=tmp_path)}
-    ambiguous_mask = {"seg": MaskEncoder("seg", "mask", classes=["bg", "fg"], root_dir=tmp_path)}
-    with pytest.raises(ConfigError, match="requires explicit 'image_input'"):
-        _build_transforms(base, catalog, two_images, ambiguous_mask)
+class _InlineMask(TargetEncoder):
+    def __init__(self, name: str) -> None:
+        self.name = name
 
-    # Shared + independent AlbumentationsPipeline binding
-    explicit_mask = {"seg": MaskEncoder("seg", "mask", classes=["bg", "fg"], root_dir=tmp_path, image_input="left")}
-    cfg_shared = base.model_copy(
-        update={
-            "transforms": base.transforms.model_validate(
-                {
-                    "train": {"_target_": "albumentations", "steps": [{"_target_": "HorizontalFlip", "p": 1.0}]},
-                    "val": [
-                        {
-                            "_target_": "albumentations",
-                            "inputs": ["left"],
-                            "steps": [{"_target_": "Resize", "height": 4, "width": 4}],
-                        },
-                        {
-                            "_target_": "albumentations",
-                            "inputs": ["right"],
-                            "steps": [{"_target_": "Resize", "height": 6, "width": 6}],
-                        },
-                    ],
+    def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
+        return TargetInfo(self.name, classes=("bg", "fg"), geometry=Geometry.MASK)
+
+    def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
+        return np.array([[1, 0, 0], [1, 0, 0]], dtype=np.uint8)
+
+    def encode(self, value: Any) -> Tensor:
+        return torch.as_tensor(value, dtype=torch.long)
+
+
+def test_build_uses_fitted_target_geometry_for_custom_masks(tmp_path: Path) -> None:
+    pixels = np.array([[255, 0, 0], [255, 0, 0]], dtype=np.uint8)
+    Image.fromarray(pixels).save(tmp_path / "photo.png")
+    path = tmp_path / "rows.csv"
+    path.write_text("img\nphoto.png\n")
+    config = ExperimentConfig.model_validate(
+        {
+            "data": {
+                "source": {"_target_": "table", "path": {"train": path}},
+                "inputs": {"image": {"_target_": "image", "column": "img", "root_dir": tmp_path}},
+                "loader": {"batch_size": 1, "num_workers": 0},
+            },
+            "transforms": {
+                "train": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "HorizontalFlip", "p": 1.0}, {"_target_": "ToTensorV2"}],
                 },
-            ),
-        },
+            },
+            "model": {"_target_": f"{__name__}._PixelModel"},
+            "tasks": {
+                "seg": {
+                    "_target_": "segmentation",
+                    "target_encoder": {"_target_": f"{__name__}._InlineMask"},
+                    "head": {"_target_": "conv"},
+                }
+            },
+            "training": {"optimizer": {"_target_": "SGD", "lr": 0.1}},
+        }
     )
-    bound = _build_transforms(cfg_shared, catalog, two_images, explicit_mask)
-    shared = cast(AlbumentationsPipeline, bound[Stage.TRAIN][0])
-    assert shared.inputs == ("left", "right")
-    assert shared.masks == ("seg",)
-
-    left_pipe, right_pipe = (cast(AlbumentationsPipeline, item) for item in bound[Stage.VAL])
-    assert left_pipe.inputs == ("left",)
-    assert left_pipe.masks == ("seg",)
-    assert right_pipe.inputs == ("right",)
-    assert right_pipe.masks == ()
-
-    # Unknown pipeline input fails fast at build time
-    cfg_bad = base.model_copy(
-        update={
-            "transforms": base.transforms.model_validate(
-                {
-                    "train": {
-                        "_target_": "albumentations",
-                        "inputs": ["missing"],
-                        "steps": [{"_target_": "ToTensorV2"}],
-                    },
-                },
-            ),
-        },
-    )
-    with pytest.raises(ConfigError, match="unknown or non-image"):
-        _build_transforms(
-            cfg_bad,
-            catalog,
-            {"image": ImageEncoder("img")},
-            {"y": LabelEncoder("y", "label", classes=["a", "b"])},
-        )
+    batch = next(iter(build_experiment(config).data.train_dataloader()))
+    assert batch.inputs["image"][0, 0].tolist() == [[0, 0, 255], [0, 0, 255]]
+    assert batch.targets["seg"][0].tolist() == [[0, 0, 1], [0, 0, 1]]
 
 
 class VectorModel(Model):
@@ -597,7 +663,7 @@ def test_build_uses_custom_catalog_type_coercers(tmp_path: Path) -> None:
     Image.fromarray(img_arr).save(tmp_path / "img.png")
     pd.DataFrame({"img": ["img.png"] * 4, "label": ["a", "b", "a", "b"]}).to_csv(csv_path, index=False)
 
-    custom_catalog = ComponentCatalog()
+    custom_catalog = load_builtin_packages(ComponentCatalog())
     custom_catalog.registry(Category.SOURCES).register("path_source")(_PathSource)
     custom_catalog.register_type_coercer(Path, Path)
 
@@ -677,7 +743,6 @@ def test_build_refuses_4d_hook_probing_on_nhwc_swin_backbone(tmp_path: Path) -> 
 
 def test_build_experiment_assembles_flat_composite_loss_with_task_loss_context(tmp_path: Path) -> None:
     import cv2
-    import numpy as np
     from segmentation_models_pytorch.losses import DiceLoss
 
     from mlfw.losses import CompositeLoss
@@ -751,7 +816,6 @@ def test_build_experiment_assembles_flat_composite_loss_with_task_loss_context(t
 
 
 def test_validate_head_loss_pairs_supports_custom_cosine_head_composite_path_and_wrapper_loss() -> None:
-    from mlfw.core import TargetInfo
     from mlfw.losses import CompositeLoss, CosineArcFaceLoss
     from mlfw.models import Head, LinearHead
     from mlfw.pipeline.build import _validate_head_loss_pairs

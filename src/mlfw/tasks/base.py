@@ -70,7 +70,12 @@ class Task(nn.Module, ABC):
         raise ConfigError(f"{self.context} requires an explicit loss.")
 
     def loss_context(self) -> dict[str, Any]:
-        """Extra keyword arguments injected into loss constructors for this task."""
+        """Supply values for arguments accepted by the configured loss constructors.
+
+        For a new required argument such as ``class_names``, return its value here
+        and call ``catalog.registry(Category.LOSSES).add_injected_params("class_names")``
+        so configuration validation can defer that argument until assembly.
+        """
         context: dict[str, Any] = {}
         if self.target_info.ignore_index is not None:
             context["ignore_index"] = self.target_info.ignore_index

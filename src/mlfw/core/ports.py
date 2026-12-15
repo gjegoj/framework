@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -15,7 +15,11 @@ if TYPE_CHECKING:
 
 
 class DataSource(ABC):
-    """Dataset source returning a table or pre-split tables keyed by subset name."""
+    """Provide one table to a splitter or pre-split tables with no splitter.
+
+    For table datasets, return a pandas DataFrame or a mapping of stage names
+    (``train``, ``val``, ``test``) to DataFrames. Filter unwanted rows here.
+    """
 
     @abstractmethod
     def load(self) -> Any:
@@ -44,12 +48,13 @@ class InputEncoder(ABC):
 
 
 class TargetEncoder(ABC):
-    """Encodes one task target across fit (train-only) -> load (pre-transform) -> encode (tensor)."""
+    """Fit on train, load a raw target per row, then encode the transformed value.
 
-    @property
-    def geometry(self) -> Geometry:
-        """How raw values participate in spatial transforms before encoding."""
-        return Geometry.NONE
+    The experiment builder passes the task key as ``name`` to the constructor.
+    Return that name in ``TargetInfo``. For masks, set ``geometry=Geometry.MASK``
+    there so image transforms and the task share the same spatial contract.
+    With multiple images, expose ``image_input`` to identify the matching image.
+    """
 
     @abstractmethod
     def fit(self, train_frame: Any) -> TargetInfo:
@@ -77,18 +82,19 @@ class ImageAligned(Protocol):
 
 
 class SplitStrategy(ABC):
-    """Splits row indices into named subsets such as train, val, and test."""
+    """Assign each row once to train, val or test before capping or sampling."""
 
     @abstractmethod
     def split(self, frame: Any) -> dict[str, list[int]]:
-        """Partition `frame` rows into subset name -> index list."""
+        """Return ordered zero-based row positions per stage, with a nonempty train split.
+
+        Treat the frame as read-only. Its zero-based index records original row positions.
+        Preserve those positions when sorting. Keep IDs used for splitting in columns.
+        """
 
 
-@runtime_checkable
-class SampleTransform(Protocol):
-    """Transforms a single decoded `Sample`."""
-
-    def __call__(self, sample: Sample) -> Sample: ...
+type SampleTransform = Callable[[Sample], Sample]
+type BatchTransform = Callable[[Batch], Batch]
 
 
 class ImageTransformPipeline(ABC):
@@ -106,13 +112,6 @@ class ImageTransformPipeline(ABC):
     @abstractmethod
     def __call__(self, sample: Sample) -> Sample:
         """Apply image and mask transforms to a single decoded `Sample`."""
-
-
-@runtime_checkable
-class BatchTransform(Protocol):
-    """Transforms a collated `Batch`."""
-
-    def __call__(self, batch: Batch) -> Batch: ...
 
 
 class BatchTransformPipeline(ABC):

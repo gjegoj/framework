@@ -16,7 +16,7 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Why:** Enable models that consume an image together with a spatially aligned mask as model inputs (e.g., inpainting, interactive/ROI-guided classification or segmentation, 4-channel RGBM backbones).
 - **What's needed:**
   - Lift the single-input restriction in `src/mlfw/pipeline/build.py` once multi-input models are supported.
-  - Route `Geometry.MASK` encoders declared in `data.inputs` (`MaskInputEncoder`) through `ImageTransformPipeline.resolve_targets(...)` and `AlbumentationsPipeline` (removing the fail-fast `ConfigError` guard in `_build_transforms`), so input masks stay spatially aligned with their paired image inputs.
+  - Route `Geometry.MASK` encoders in `data.inputs` through `ImageTransformPipeline.resolve_targets(...)` and `AlbumentationsPipeline` so masks stay aligned with their images. Data preparation currently accepts these masks only in `data.aux`.
 
 ### On-Device Batch Normalization (`uint8` H2D -> GPU Normalize)
 - **Why:** Reduce DataLoader shared-memory RAM and host-to-device PCIe bandwidth by 4x on discrete CUDA GPUs with large inputs (`512x512+`, video/3D, high `num_workers`), and optionally fold `uint8 -> float` normalization directly into exported ONNX/TorchScript models.
@@ -94,3 +94,13 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 ### Review Regression Tasks for Simplification (DONE)
 - **Why** — [RegressionTask and BinnedRegressionTask](src/mlfw/tasks/regression.py) handle scalar and multi-output targets differently across losses and metrics. Some of that complexity may be avoidable.
 - **What's needed** — Review shape handling, loss compatibility checks, and metric preparation. Identify simplifications that preserve prediction shapes, prevent unintended broadcasting, and keep both continuous and bin-level metrics correct.
+
+## 2026-12-15
+
+### Custom Loss Arguments
+- **Why** — A task author must declare a new argument in the loss registry for static validation and supply its value in `Task.loss_context()`. The registry declaration applies to every task, so a missing value may only surface during assembly.
+- **What's needed** — Revisit this contract when another task needs custom arguments. Keep `mlfw validate` usable without loading data or constructing tasks.
+
+### Dotted Targets in Isolated Catalogs
+- **Why** — With an empty catalog, validation requires arguments such as `torch.optim.SGD`'s `params` even though the pipeline supplies them.
+- **What's needed** — During the configuration review, align CLI and Python validation with assembly. Preserve direct validation with built-ins and keep short names local to the supplied catalog.

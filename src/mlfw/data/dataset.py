@@ -78,7 +78,7 @@ class TableDataset(Dataset[Sample]):
         self._inputs = dict(inputs)
         self._targets = dict(targets)
         self._aux = dict(aux or {})
-        self._transforms = tuple(transforms)
+        self.transforms = tuple(transforms)
         self._meta_columns = tuple(meta_columns)
 
     def __len__(self) -> int:
@@ -92,7 +92,7 @@ class TableDataset(Dataset[Sample]):
             meta={"index": index, **{col: row[col] for col in self._meta_columns}},
             aux={name: encoder.load(row) for name, encoder in self._aux.items()} if self._aux else {},
         )
-        for transform in self._transforms:
+        for transform in self.transforms:
             sample = transform(sample)
         return Sample(
             inputs={

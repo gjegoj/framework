@@ -12,6 +12,7 @@ from mlfw.core.errors import ConfigError
 from mlfw.core.taxonomy import Geometry, Layout, Modality
 
 if TYPE_CHECKING:
+    import torch
     from torch import Tensor
 
 
@@ -105,6 +106,12 @@ class TargetInfo:
             or self.value_range is not None
         ):
             raise ConfigError(f"TargetInfo '{self.name}': has_target=False excludes encoder metadata.")
+        if self.num_outputs is not None and (type(self.num_outputs) is not int or self.num_outputs < 1):
+            raise ConfigError(
+                f"TargetInfo '{self.name}': num_outputs must be a positive integer, got {self.num_outputs!r}."
+            )
+        if self.ignore_index is not None and type(self.ignore_index) is not int:
+            raise ConfigError(f"TargetInfo '{self.name}': ignore_index must be an integer, got {self.ignore_index!r}.")
         if self.classes is not None:
             if not self.classes or any(not isinstance(item, str) or not item.strip() for item in self.classes):
                 raise ConfigError(f"TargetInfo '{self.name}': classes must be non-empty strings.")
@@ -152,23 +159,28 @@ class TensorInfo:
 
 @dataclass(frozen=True, slots=True)
 class ModelOutput:
-    """Task predictions and activations captured during the same forward pass."""
+    """Task predictions and activations captured during the same forward pass.
+
+    For grouped images, ``outputs`` has one tensor of shape ``[B, N, D]`` per task,
+    with B dataset rows and N images per row. Activations in ``features`` and
+    ``head_features`` retain the flat image axis ``[B * N, ...]`` in row order.
+    """
 
     outputs: dict[str, Tensor]
     features: dict[str, Tensor] = field(default_factory=dict)
     head_features: dict[str, dict[str, Tensor]] = field(default_factory=dict)
 
 
-def _move_value(value: Any, *args: Any, **kwargs: Any) -> Any:
+def _move_value(value: Any, device: torch.device | str) -> Any:
     mover = getattr(value, "to", None)
     if callable(mover):
-        return mover(*args, **kwargs)
+        return mover(device=device)
     if isinstance(value, dict):
-        return {k: _move_value(v, *args, **kwargs) for k, v in value.items()}
+        return {k: _move_value(v, device) for k, v in value.items()}
     if isinstance(value, list):
-        return [_move_value(v, *args, **kwargs) for v in value]
+        return [_move_value(v, device) for v in value]
     if isinstance(value, tuple):
-        return tuple(_move_value(v, *args, **kwargs) for v in value)
+        return tuple(_move_value(v, device) for v in value)
     return value
 
 
@@ -198,12 +210,12 @@ class Batch:
     def __len__(self) -> int:
         return self.size
 
-    def to(self, *args: Any, **kwargs: Any) -> Batch:
-        """Return a new Batch with all tensor-like values in `inputs` and `targets` moved."""
+    def to(self, device: torch.device | str) -> Batch:
+        """Move inputs and targets to a device, preserving dtypes and leaving metadata on the host."""
         return Batch(
-            inputs={k: _move_value(v, *args, **kwargs) for k, v in self.inputs.items()},
+            inputs=_move_value(self.inputs, device),
             size=self.size,
-            targets={k: _move_value(v, *args, **kwargs) for k, v in self.targets.items()},
+            targets=_move_value(self.targets, device),
             meta=self.meta,
         )
 

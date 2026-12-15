@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 import torch
 from torch import nn
@@ -17,6 +19,7 @@ from mlfw.core import (
     Geometry,
     InputInfo,
     Modality,
+    Sample,
     TargetInfo,
 )
 from mlfw.losses import FocalLoss
@@ -46,8 +49,7 @@ def test_mixup_blends_images_and_multitask_targets_with_same_weight() -> None:
         },
         extra_targets={"score": TargetInfo("score", num_outputs=1)},
     )
-    mixup = MixUp(alpha=1.0).resolve_targets(info)
-    assert isinstance(mixup, BatchTransform)
+    mixup: BatchTransform = MixUp(alpha=1.0).resolve_targets(info)
     assert isinstance(mixup, BatchTransformPipeline)
 
     img = torch.stack([torch.zeros(3, 4, 4), torch.ones(3, 4, 4), torch.full((3, 4, 4), 2.0)])
@@ -60,6 +62,7 @@ def test_mixup_blends_images_and_multitask_targets_with_same_weight() -> None:
     )
 
     out = mixup(batch)
+    assert isinstance(out, Batch)
     assert len(out) == out.size == 3
     # Infer exact sampled lambda from sample 1 mixed with neighbor 0 (0.0 -> 1.0).
     lam = float(out.inputs["image"][1, 0, 0, 0])
@@ -147,6 +150,22 @@ def test_batch_mix_skips_singleton_batches_and_zero_probability() -> None:
     disabled = CutMix(alpha=1.0, p=0.0).resolve_targets(info)
     pair = Batch(inputs={"image": torch.zeros(2, 3, 4, 4)}, size=2, targets={"species": torch.tensor([0, 1])})
     assert disabled(pair) is pair
+
+
+def test_batch_one_of_identifies_a_child_returning_a_sample() -> None:
+    def decode(x: Sample) -> Sample:
+        return Sample(inputs=x.inputs)
+
+    children: list[Any] = [decode]
+    transform = BatchOneOf(children)
+    with pytest.raises(DataError, match=r"BatchOneOf.*decode.*Batch.*Sample"):
+        transform(Batch(inputs={}, size=1))
+
+
+def test_batch_one_of_rejects_non_callable_children() -> None:
+    children: list[Any] = [None]
+    with pytest.raises(ConfigError, match=r"BatchOneOf.*callable.*NoneType"):
+        BatchOneOf(children)
 
 
 def test_batch_one_of_instantiates_from_registry_and_respects_weights_and_probability() -> None:

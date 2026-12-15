@@ -26,7 +26,7 @@ class ContinuousEncoder(TargetEncoder):
     """Encodes single-column scalar or multi-column continuous targets as finite ``float32`` tensors.
 
     Args:
-        name (str): Task name injected by the registry.
+        name (str): Task key supplied by the experiment builder.
         column (str | Sequence[str]): Single target column (scalar output) or sequence of columns (1D vector output).
         value_range (Sequence[float] | None): Optional inclusive ``[low, high]`` bounds enforced on ``validate``
             and ``encode`` (after sample transforms).

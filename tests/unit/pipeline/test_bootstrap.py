@@ -7,9 +7,20 @@ from pathlib import Path
 import pytest
 import torch
 
-from mlfw.config import inspect_callable, load_config, validate_experiment_components
-from mlfw.core import Category, ComponentCatalog, RegistryError
+from mlfw.config import ComponentConfig, inspect_callable, instantiate, load_config, validate_experiment_components
+from mlfw.core import Category, ComponentCatalog, Registry, RegistryError
 from mlfw.pipeline.bootstrap import load_builtin_packages
+
+
+def test_standalone_registry_keeps_its_inputs_after_bootstrap() -> None:
+    registry = Registry[object]("custom")
+
+    @registry.register("tensor_type")
+    def tensor_type(value: torch.Tensor) -> type:
+        return type(value)
+
+    load_builtin_packages()
+    assert instantiate(ComponentConfig(target="tensor_type", value=[1.0]), registry) is list
 
 
 def test_load_builtin_packages_populates_fresh_isolated_catalog() -> None:

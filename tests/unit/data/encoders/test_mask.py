@@ -30,7 +30,6 @@ def test_mask_encoder_loads_uint8_and_encodes_negative_stride_view_to_long(
     encoder = MaskEncoder(name="seg", column="mask", classes=classes, root_dir=tmp_path)
     info = encoder.fit(pd.DataFrame({"mask": ["mask.png"]}))
 
-    assert encoder.geometry is Geometry.MASK
     assert info.geometry is Geometry.MASK
     assert info.num_classes == len(classes)
     assert info.classes == encoder.classes

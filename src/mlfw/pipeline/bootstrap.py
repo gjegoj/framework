@@ -26,7 +26,12 @@ def _coerce_float_tensor(value: Any) -> torch.Tensor:
 
 
 def load_builtin_packages(catalog: ComponentCatalog = CATALOG) -> ComponentCatalog:
-    """Import built-in capability packages and mirror their registrations into `catalog`."""
+    """Load built-ins and copy current process registrations into a supplied catalog.
+
+    Start local extensions with ``load_builtin_packages(ComponentCatalog())`, then
+    register local components and converters. The copy includes any plugins
+    already registered in the global catalog.
+    """
     CATALOG.register_type_coercer(torch.Tensor, _coerce_float_tensor)
     for module_name in _CAPABILITY_PACKAGES:
         importlib.import_module(module_name)

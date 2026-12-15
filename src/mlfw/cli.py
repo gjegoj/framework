@@ -23,7 +23,7 @@ from mlfw.config import (
     load_config,
     validate_experiment_components,
 )
-from mlfw.core import CATALOG, ComponentCatalog, FrameworkError, RegistryError
+from mlfw.core import ComponentCatalog, FrameworkError, RegistryError
 from mlfw.pipeline import YAML_THEME, Palette, global_rank, load_builtin_packages, run_experiment
 
 
@@ -54,10 +54,7 @@ def _show_config(experiment_config: ExperimentConfig, console: Console) -> None:
 
 
 def _resolve_catalog(catalog: ComponentCatalog | None) -> ComponentCatalog:
-    if catalog is not None:
-        return catalog
-    load_builtin_packages()
-    return CATALOG
+    return load_builtin_packages() if catalog is None else catalog
 
 
 def _require_category(catalog: ComponentCatalog, category: str) -> None:
@@ -83,7 +80,7 @@ def _render_component_list(catalog: ComponentCatalog, category: str | None, cons
     table.add_column("Description")
 
     for category_name in categories:
-        registry = catalog.registry(category_name)
+        registry = catalog.lookup(category_name)
         for name, target in registry.entries().items():
             table.add_row(category_name, name, inspect_callable(target).description or "-")
         for module_name in registry.fallback_modules:
@@ -94,7 +91,7 @@ def _render_component_list(catalog: ComponentCatalog, category: str | None, cons
 
 def _render_component_inspect(catalog: ComponentCatalog, category: str, name: str, console: Console) -> None:
     _require_category(catalog, category)
-    target = catalog.registry(category).get(name)
+    target = catalog.lookup(category).get(name)
     summary = inspect_callable(target)
 
     table = Table(title=f"{category}.{name}", border_style=Palette.MUTED)
@@ -171,7 +168,7 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
             experiment_config = load_config(config, overrides=overrides)
             if global_rank() == 0:
                 _show_config(experiment_config, console)
-            run_experiment(experiment_config, catalog=_resolve_catalog(catalog))
+            run_experiment(experiment_config, catalog=catalog)
 
     @cli.command()
     def export(

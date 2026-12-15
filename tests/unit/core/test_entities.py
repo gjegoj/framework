@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import torch
 
 from mlfw.core import (
     Batch,
@@ -80,6 +81,18 @@ def test_target_info_derives_num_classes_and_validates_invariants() -> None:
 
     with pytest.raises(ConfigError, match="open_set=True"):
         TargetInfo(name="identity", open_set=True)
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 1.5])
+def test_target_info_requires_positive_integer_output_count(value: Any) -> None:
+    with pytest.raises(ConfigError, match=r"age.*num_outputs"):
+        TargetInfo("age", num_outputs=value)
+
+
+@pytest.mark.parametrize("value", [True, 1.5])
+def test_target_info_requires_integer_ignore_index(value: Any) -> None:
+    with pytest.raises(ConfigError, match=r"breed.*ignore_index"):
+        TargetInfo("breed", ignore_index=value)
 
 
 def test_target_presence_is_independent_of_class_and_shape_metadata() -> None:
@@ -163,17 +176,18 @@ def test_split_strategy_abc_accepts_concrete_subclass() -> None:
     assert strategy.split([]) == {"train": [0], "val": [1]}
 
 
-def test_sample_transform_protocol_accepts_structural_implementation() -> None:
-    class CustomTransform:
-        def __call__(self, sample: Sample) -> Sample:
-            return sample
+def test_transform_callables_accept_positional_arguments_with_any_name() -> None:
+    def decode(x: Sample) -> Sample:
+        return Sample(inputs={"value": int(x.inputs["value"])})
 
-    class CustomBatchTransform:
-        def __call__(self, batch: Batch) -> Batch:
-            return batch
+    class Double:
+        def __call__(self, x: Batch) -> Batch:
+            return Batch(inputs={"value": x.inputs["value"] * 2}, size=x.size)
 
-    assert isinstance(CustomTransform(), SampleTransform)
-    assert isinstance(CustomBatchTransform(), BatchTransform)
+    sample_step: SampleTransform = decode
+    batch_step: BatchTransform = Double()
+    sample = sample_step(Sample(inputs={"value": "3"}))
+    assert batch_step(Batch(sample.inputs, size=1)).inputs == {"value": 6}
 
 
 @pytest.mark.parametrize(
@@ -218,6 +232,30 @@ def test_batch_is_frozen_and_tracks_size() -> None:
     assert moved.inputs["x"].tag == "a@cpu"
     assert moved.inputs["text"] == ["hi"]
     assert len(moved) == moved.size == 1
+
+
+def test_batch_to_moves_nested_tensors_and_preserves_metadata_and_dtypes() -> None:
+    batch = Batch(
+        inputs={"nested": [("image", {"pixels": torch.ones(2, 3)})]},
+        targets={"label": torch.tensor([1, 255])},
+        size=2,
+        meta={"id": torch.tensor([10, 11])},
+    )
+    moved = batch.to(torch.device("meta"))
+    assert moved.size == 2
+    assert moved.inputs["nested"][0][0] == "image"
+    pixels = moved.inputs["nested"][0][1]["pixels"]
+    assert pixels.device.type == "meta" and pixels.dtype == torch.float32
+    assert moved.targets["label"].device.type == "meta" and moved.targets["label"].dtype == torch.int64
+    assert moved.meta is batch.meta and moved.meta["id"].device.type == "cpu"
+    assert batch.targets["label"].tolist() == [1, 255]
+
+
+@pytest.mark.parametrize("args, kwargs", [((torch.float16,), {}), (("cpu",), {"dtype": torch.float16})])
+def test_batch_to_rejects_dtype_casts(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    batch = Batch(inputs={}, targets={"label": torch.tensor([1, 255])}, size=2)
+    with pytest.raises(TypeError):
+        batch.to(*args, **kwargs)
 
 
 def test_target_encoder_isp_keeps_optional_protocols_separate() -> None:

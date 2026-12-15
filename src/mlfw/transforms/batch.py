@@ -393,24 +393,22 @@ class BatchOneOf(BatchTransformPipeline):
     """Randomly selects and applies one child batch transform per batch.
 
     Args:
-        transforms (Sequence[BatchTransform | BatchTransformPipeline]): Non-empty candidate batch transforms.
+        transforms (Sequence[BatchTransform]): Non-empty candidate batch transforms.
         p (float): Overall probability of applying any candidate transform. Defaults to ``1.0``.
         weights (Sequence[float] | None): Optional positive sampling weights matching ``transforms``.
     """
 
     def __init__(
         self,
-        transforms: Sequence[BatchTransform | BatchTransformPipeline],
+        transforms: Sequence[BatchTransform],
         p: float = 1.0,
         weights: Sequence[float] | None = None,
     ) -> None:
         if not transforms:
             raise ConfigError("BatchOneOf requires at least one child batch transform.")
         for child in transforms:
-            if not isinstance(child, (BatchTransform, BatchTransformPipeline)):
-                raise ConfigError(
-                    f"BatchOneOf children must implement BatchTransform, got {type(child).__name__}.",
-                )
+            if not callable(child):
+                raise ConfigError(f"BatchOneOf children must be callable, got {type(child).__name__}.")
         self.transforms = tuple(transforms)
         self.p = _validate_probability(p, context="BatchOneOf")
 
@@ -442,4 +440,9 @@ class BatchOneOf(BatchTransformPipeline):
         if self.p < 1.0 and float(torch.rand(())) >= self.p:
             return batch
         index = int(torch.multinomial(self._probs, 1))
-        return self.transforms[index](batch)
+        child = self.transforms[index]
+        result = child(batch)
+        if not isinstance(result, Batch):
+            name = getattr(child, "__name__", type(child).__name__)
+            raise DataError(f"BatchOneOf child {index} ({name}) must return Batch, got {type(result).__name__}.")
+        return result

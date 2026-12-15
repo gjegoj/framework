@@ -30,6 +30,7 @@ from mlfw.core import (
 from mlfw.data import TrainSampler
 from mlfw.losses import InfoNCELoss, NTXentLoss, RankNetLoss, TripletMarginLoss
 from mlfw.models import ImageModel
+from mlfw.pipeline import load_builtin_packages
 from mlfw.pipeline.build import build_experiment
 from mlfw.tasks import ContrastiveTask, RankingTask, Task, TaskResult
 from unit.tasks.test_contrastive import PairMSE
@@ -174,7 +175,7 @@ def test_views_from_catalog_keep_pair_order_and_recheck_replacements(tmp_path: P
     class Appearance(ContrastiveTask):
         pass
 
-    catalog = ComponentCatalog()
+    catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.TASKS).register("appearance")(Appearance)
     raw = _config(tmp_path)
     raw["tasks"]["score"].update(_target_="appearance", loss={"_target_": f"{PairMSE.__module__}.PairMSE"})
@@ -217,7 +218,7 @@ def test_project_task_can_accept_views_without_an_encoder(tmp_path: Path, views:
         def predict(self, output: Tensor) -> Tensor:
             return output
 
-    catalog = ComponentCatalog()
+    catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.TASKS).register("energy")(EnergyTask)
     raw = _config(tmp_path)
     for transform in raw["transforms"].values():
@@ -248,7 +249,7 @@ def test_factory_cannot_change_the_name_from_config(tmp_path: Path) -> None:
     def appearance(target_info: TargetInfo, embedding_dim: int) -> ContrastiveTask:
         return ContrastiveTask(TargetInfo("wrong", has_target=False), embedding_dim)
 
-    catalog = ComponentCatalog()
+    catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.TASKS).register("appearance")(appearance)
     raw = _config(tmp_path)
     raw["tasks"]["score"]["_target_"] = "appearance"
@@ -261,7 +262,7 @@ def test_task_factory_cannot_discard_the_configured_weight(tmp_path: Path, weigh
     def appearance(target_info: TargetInfo, embedding_dim: int) -> ContrastiveTask:
         return ContrastiveTask(target_info, embedding_dim)
 
-    catalog = ComponentCatalog()
+    catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.TASKS).register("appearance")(appearance)
     raw = _config(tmp_path)
     raw["tasks"]["score"].update(_target_="appearance", weight=weight)
@@ -273,7 +274,7 @@ def test_task_factory_cannot_silently_discard_an_encoder(tmp_path: Path) -> None
     def appearance(target_info: TargetInfo, embedding_dim: int) -> ContrastiveTask:
         return ContrastiveTask(TargetInfo(target_info.name, has_target=False), embedding_dim)
 
-    catalog = ComponentCatalog()
+    catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.TASKS).register("appearance")(appearance)
     raw = _config(tmp_path)
     raw["tasks"]["score"].update(
@@ -293,7 +294,7 @@ def test_targetless_task_can_inject_its_own_loss_context(tmp_path: Path) -> None
         assert embedding_dim == 2
         return PairMSE()
 
-    catalog = ComponentCatalog()
+    catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.TASKS).register("appearance")(Appearance)
     catalog.registry(Category.LOSSES).register("pair_loss")(pair_loss)
     raw = _config(tmp_path)
@@ -307,7 +308,7 @@ def test_task_factories_use_the_same_input_order_and_loss_checks_as_classes(tmp_
     def appearance(target_info: TargetInfo, embedding_dim: int, weight: float) -> ContrastiveTask:
         return ContrastiveTask(target_info, embedding_dim, weight=weight)
 
-    catalog = ComponentCatalog()
+    catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.TASKS).register("custom")(appearance if layout == "views" else partial(RankingTask))
     raw = _config(tmp_path, layout)
     raw["tasks"]["score"].update(_target_="custom", weight=0.25)

@@ -36,7 +36,7 @@ class LabelEncoder(TargetEncoder):
     set, or raise ``DataError`` when ``ignore_index`` is ``None``.
 
     Args:
-        name (str): Task name injected by the registry.
+        name (str): Task key supplied by the experiment builder.
         column (str): Table column containing class labels.
         classes (ClassVocabulary): Ordered class names, contiguous ``0..N-1`` index mapping, or path to a ``.txt`` file
             with one class name per line.

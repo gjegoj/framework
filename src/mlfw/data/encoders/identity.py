@@ -32,7 +32,7 @@ class IdentityEncoder(TargetEncoder):
     workers spawn, without mutating ``TargetInfo``.
 
     Args:
-        name (str): Task name injected by the registry.
+        name (str): Task key supplied by the experiment builder.
         column (str): Table column containing identity labels.
     """
 

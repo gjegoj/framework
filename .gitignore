@@ -6,6 +6,7 @@ runs/
 .claude/settings.json
 AUDIT.md
 docs/superpowers
+/docs/reviews/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

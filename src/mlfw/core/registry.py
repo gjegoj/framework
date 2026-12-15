@@ -47,12 +47,16 @@ class Registry[T]:
 
     @property
     def injected_params(self) -> frozenset[str]:
-        """Constructor parameter names supplied by the framework at build time."""
+        """Names whose presence static validation can defer until assembly.
+
+        Registering a name does not supply a value. The builder must provide it
+        when constructing a component that requires it.
+        """
         return frozenset(self._injected_params)
 
     def type_coercers(self) -> dict[type, TypeCoercer]:
-        """Return parameter type coercers from the owning catalog, falling back to ``CATALOG``."""
-        return self._catalog.type_coercers() if self._catalog is not None else CATALOG.type_coercers()
+        """Return the owning catalog's converters. Standalone registries have none."""
+        return self._catalog.type_coercers() if self._catalog is not None else {}
 
     def add_fallback_modules(self, modules: str | Sequence[str]) -> None:
         """Append fallback module paths idempotently."""
@@ -65,7 +69,7 @@ class Registry[T]:
         self._fallback_filter = predicate
 
     def add_injected_params(self, params: str | Collection[str]) -> None:
-        """Record framework-injected constructor parameter names idempotently."""
+        """Allow static validation to defer the named arguments across this category."""
         self._injected_params.update(_normalize_strings(params))
 
     def register(self, name: str) -> Callable[[Callable[..., T]], Callable[..., T]]:
@@ -156,6 +160,15 @@ class ComponentCatalog:
                 self._registries[key].add_injected_params(injected_params)
         return self._registries[key]
 
+    def lookup(self, category: str) -> Registry[Any]:
+        """Look up a category without adding it to the catalog.
+
+        For an unknown category, dotted targets can still use the catalog's
+        converters through a temporary empty registry. Use `registry` to register components.
+        """
+        registry = self._registries.get(str(category))
+        return registry if registry is not None else Registry(category, catalog=self)
+
     def register_type_coercer(self, target_type: type, coercer: TypeCoercer) -> None:
         """Register a YAML-value converter for constructor parameters annotated with `target_type`."""
         self._type_coercers[target_type] = coercer
@@ -174,7 +187,12 @@ class ComponentCatalog:
         self._type_coercers.clear()
 
     def merge(self, other: ComponentCatalog) -> None:
-        """Copy registries, fallbacks, filters, injected params, and coercers from `other`."""
+        """Merge registrations, appending fallback modules and combining injected parameter names.
+
+        Conflicting explicit component names raise ``RegistryError``. An incoming
+        non-null filter replaces the category filter. Incoming converters take
+        precedence for matching types.
+        """
         for category in other.categories():
             source_registry = other.registry(category)
             target_registry = self.registry(

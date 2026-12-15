@@ -23,7 +23,7 @@ from mlfw.config.instantiate import ComponentConfig, validate_component
 from mlfw.config.loader import load_raw_config
 from mlfw.core.entities import normalize_input_names
 from mlfw.core.errors import ConfigError
-from mlfw.core.registry import CATALOG, ComponentCatalog, Registry
+from mlfw.core.registry import CATALOG, ComponentCatalog
 from mlfw.core.taxonomy import Category, Stage
 
 PRUNE_NULL_SECTIONS: tuple[str, ...] = (Category.CALLBACKS, Category.EXPORT, Category.TRACKING)
@@ -405,10 +405,8 @@ def validate_experiment_components(
     injected_by_category: Mapping[str, Collection[str]] | None = None,
 ) -> None:
     """Resolve and signature-check declared components against loaded registries or dotted paths."""
-    known = set(catalog.categories())
     overrides = injected_by_category or {}
     for section, category, component in _iter_component_slots(config):
-        registry: Registry[Any] | None = catalog.registry(category) if category in known else None
-        injected = set(registry.injected_params) if registry is not None else set()
-        injected.update(overrides.get(category, ()))
+        registry = catalog.lookup(category)
+        injected = registry.injected_params.union(overrides.get(category, ()))
         validate_component(component, registry, section=section, injected=injected)
