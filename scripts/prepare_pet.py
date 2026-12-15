@@ -208,7 +208,7 @@ def main() -> None:
         print(f"Skipped {sum(skipped.values())}: " + ", ".join(f"{count} {why}" for why, count in skipped.items()))
     floor = float(np.abs(np.asarray(ages) - np.median(ages)).mean())
     print(
-        f"random_age spans {min(ages)}–{max(ages)}; a constant at its middle is off by {floor:.2f} on "
+        f"random_age spans {min(ages)} to {max(ages)}; a constant at its middle is off by {floor:.2f} on "
         f"average. It is noise, so a regression on it cannot beat that mae, and beating it means a leak."
     )
     print(

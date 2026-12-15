@@ -11,7 +11,9 @@ from mlfw.config import (
     ComponentConfig,
     DataConfig,
     ExperimentConfig,
+    HeadConfig,
     LoaderConfig,
+    LossTermConfig,
     ModelConfig,
     SchedulerConfig,
     TaskConfig,
@@ -20,6 +22,13 @@ from mlfw.config import (
     validate_experiment_components,
 )
 from mlfw.core import Category, ComponentCatalog, ConfigError
+
+
+def test_extra_kwargs_exclude_fields_managed_by_the_schema() -> None:
+    head = HeadConfig(target="linear", in_features=32, bias=False)
+    term = LossTermConfig(target="cross_entropy", loss_weight=0.5, weight=[1.0, 2.0])
+    assert head.extra_kwargs() == {"bias": False}
+    assert term.extra_kwargs() == {"weight": [1.0, 2.0]}
 
 
 @dataclass
@@ -60,6 +69,7 @@ def _experiment_yaml(
     *,
     backbone: str = "{ _target_: timm, name: resnet18 }",
     optimizer: str = "{ _target_: sgd, lr: 0.001 }",
+    loss: str = f"{{ _target_: {__name__}._StubComponent, schedule: {{ type: cosine }} }}",
     transforms: str = "",
     scheduler: str = "",
 ) -> str:
@@ -75,7 +85,7 @@ tasks:
   y:
     _target_: classification
     target_encoder: {{ _target_: label, column: label }}
-    loss: {{ _target_: {__name__}._StubComponent, schedule: {{ type: cosine }} }}
+    loss: {loss}
 training:
   optimizer: {optimizer}{scheduler_line}
 """
@@ -121,6 +131,41 @@ callbacks:
     assert cfg.callbacks == {}
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        "run.seed=true",
+        "data.loader.batch_size=true",
+        "data.loader.num_workers='4'",
+        "data.loader.pin_memory=1",
+        "training.max_epochs=true",
+        "tasks.y.lr=true",
+        "tasks.y.lr=.inf",
+    ],
+)
+def test_yaml_rejects_implicit_conversions(write_yaml: Callable[[str, str], Path], override: str) -> None:
+    path = write_yaml("invalid.yaml", _experiment_yaml())
+    with pytest.raises(ConfigError) as error:
+        load_config(path, [override])
+    assert override.partition("=")[0] in str(error.value)
+
+
+@pytest.mark.parametrize("component", ["model", "loss"])
+def test_yaml_requires_underscored_selector(write_yaml: Callable[[str, str], Path], component: str) -> None:
+    yaml = _experiment_yaml().replace(f"{component}: {{ _target_:", f"{component}: {{ target:")
+    with pytest.raises(ConfigError, match="_target_"):
+        load_config(write_yaml("invalid.yaml", yaml))
+
+
+def test_target_is_a_valid_loss_term_name_and_python_configs_round_trip(write_yaml: Callable[[str, str], Path]) -> None:
+    yaml = _experiment_yaml(loss="{target: {_target_: mse}, aux: {_target_: l1}}")
+    config = load_config(write_yaml("loss.yaml", yaml))
+    loss = config.tasks["y"].loss
+    assert isinstance(loss, dict)
+    assert {name: term.target for name, term in loss.items()} == {"target": "mse", "aux": "l1"}
+    assert ExperimentConfig.model_validate(config.model_dump()) == config
+
+
 @pytest.mark.parametrize("interval", ["epoch", "step"])
 def test_scheduler_config_accepts_valid_intervals(interval: str) -> None:
     cfg = SchedulerConfig.model_validate(
@@ -128,7 +173,7 @@ def test_scheduler_config_accepts_valid_intervals(interval: str) -> None:
     )
     assert cfg.interval == interval
     assert cfg.monitor == "val/loss"
-    assert cfg.params() == {"T_max": 10}
+    assert cfg.extra_kwargs() == {"T_max": 10}
 
 
 @pytest.mark.parametrize("bad_interval", ["batch", "invalid", ""])
@@ -159,7 +204,7 @@ training:
 
     config = load_config(path)
     assert config.data.split is not None
-    assert config.data.split.params()["column"] == "breed"
+    assert config.data.split.extra_kwargs()["column"] == "breed"
     assert config.tasks["breed"].target_encoder == ComponentConfig(target="label", column="breed")
     validate_experiment_components(config, _validation_catalog())
 
@@ -241,7 +286,7 @@ def test_loader_and_training_configs_forward_extra_kwargs_and_refuse_reserved_ke
         {"batch_size": 16, "drop_last": True, "prefetch_factor": 2, "persistent_workers": True},
     )
     assert loader.drop_last is True
-    assert loader.params() == {"prefetch_factor": 2, "persistent_workers": True}
+    assert loader.extra_kwargs() == {"prefetch_factor": 2, "persistent_workers": True}
     assert loader.dataloader_kwargs() == {
         "batch_size": 16,
         "num_workers": 4,
@@ -261,7 +306,7 @@ def test_loader_and_training_configs_forward_extra_kwargs_and_refuse_reserved_ke
             "enable_progress_bar": True,
         },
     )
-    assert training.params() == {
+    assert training.extra_kwargs() == {
         "precision": "bf16-mixed",
         "accelerator": "gpu",
         "gradient_clip_val": 1.0,
@@ -327,18 +372,22 @@ def test_task_config_parses_single_and_flat_multi_loss_with_loss_weight() -> Non
     )
     assert isinstance(multi.loss, dict)
     assert multi.loss["ce"].loss_weight == 0.4
-    assert multi.loss["ce"].params() == {"weight": [0.2, 1.0]}
+    assert multi.loss["ce"].extra_kwargs() == {"weight": [0.2, 1.0]}
     assert multi.loss["dice"].loss_weight == 1.0
 
     with pytest.raises(ValidationError, match="empty"):
         TaskConfig.model_validate({"_target_": "segmentation", "loss": {}})
-    with pytest.raises(ValidationError):
+
+
+@pytest.mark.parametrize("weight", [0.0, True, "0.4"])
+def test_task_config_rejects_invalid_loss_term_weight(weight: object) -> None:
+    with pytest.raises(ValidationError, match="loss_weight"):
         TaskConfig.model_validate(
-            {"_target_": "segmentation", "loss": {"ce": {"_target_": "CrossEntropyLoss", "loss_weight": 0.0}}},
+            {"_target_": "segmentation", "loss": {"ce": {"_target_": "CrossEntropyLoss", "loss_weight": weight}}},
         )
 
 
-def test_task_config_parses_metric_view_and_excludes_it_from_params() -> None:
+def test_task_config_parses_metric_view_and_excludes_it_from_extra_kwargs() -> None:
     task = TaskConfig.model_validate(
         {
             "_target_": "binned_regression",
@@ -350,9 +399,9 @@ def test_task_config_parses_metric_view_and_excludes_it_from_params() -> None:
         },
     )
     assert task.metrics["mae"].view is None
-    assert task.metrics["mae"].params() == {}
+    assert task.metrics["mae"].extra_kwargs() == {}
     assert task.metrics["acc"].view == "bins"
-    assert task.metrics["acc"].params() == {"average": "micro"}
+    assert task.metrics["acc"].extra_kwargs() == {"average": "micro"}
 
     with pytest.raises(ValidationError, match="view"):
         TaskConfig.model_validate(
@@ -370,7 +419,7 @@ def test_model_inputs_require_distinct_ordered_nonblank_keys(inputs: object) -> 
 def test_model_inputs_preserve_yaml_order_and_do_not_reach_constructor(inputs: str | list[str] | None) -> None:
     model = ModelConfig.model_validate({"_target_": "timm", "inputs": inputs, "model_name": "resnet18"})
     assert model.model_dump(mode="json")["inputs"] == inputs
-    assert model.params() == {"model_name": "resnet18"}
+    assert model.extra_kwargs() == {"model_name": "resnet18"}
 
 
 @pytest.mark.parametrize("key, value", [("input_name", "left"), ("input_names", ["left", "right"])])
@@ -382,4 +431,4 @@ def test_model_rejects_removed_input_keys_with_migration_hint(key: str, value: s
     with pytest.raises(ValidationError, match=rf"model\.{key}\b.*model\.inputs"):
         setattr(model, key, value)
     assert model.inputs == "photo"
-    assert model.params() == {"model_name": "resnet18"}
+    assert model.extra_kwargs() == {"model_name": "resnet18"}

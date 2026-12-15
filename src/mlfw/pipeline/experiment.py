@@ -13,7 +13,7 @@ from torch import Tensor
 
 from mlfw.config import ExperimentConfig, format_config_yaml
 from mlfw.core import ComponentCatalog, ConfigError, RunResult, Stage
-from mlfw.pipeline.build import build_experiment
+from mlfw.pipeline.build import _assemble_experiment, validate_experiment
 from mlfw.pipeline.logging import configure_logging, global_rank, log_file_only, reset_logging
 
 log = logging.getLogger(__name__)
@@ -28,16 +28,11 @@ def _extract_scalar_metrics(raw_metrics: Mapping[str, Any]) -> dict[str, float]:
 
 def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> RunResult:
     """Run fit and optional test with a complete custom catalog or the process defaults."""
+    catalog = validate_experiment(config, catalog=catalog)
     configure_logging(config.run.log_level, config.run.output_dir / "run.log")
     try:
-        if global_rank() == 0:
-            rendered_config = format_config_yaml(config)
-            config.run.output_dir.mkdir(parents=True, exist_ok=True)
-            (config.run.output_dir / "config.yaml").write_text(rendered_config, encoding="utf-8")
-            log_file_only(__name__, f"Resolved config:\n{rendered_config.rstrip()}")
-
         lightning.seed_everything(config.run.seed, workers=True)
-        built = build_experiment(config, catalog=catalog)
+        built = _assemble_experiment(config, catalog)
         try:
             trainer = lightning.Trainer(
                 default_root_dir=config.run.output_dir,
@@ -47,6 +42,12 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
             )
         except (TypeError, ValueError) as exc:
             raise ConfigError(f"Invalid Trainer option in training config: {exc}") from exc
+
+        if global_rank() == 0:
+            rendered_config = format_config_yaml(config)
+            config.run.output_dir.mkdir(parents=True, exist_ok=True)
+            (config.run.output_dir / "config.yaml").write_text(rendered_config, encoding="utf-8")
+            log_file_only(__name__, f"Resolved config:\n{rendered_config.rstrip()}")
 
         trainer.fit(built.training_module, datamodule=built.data)
         metrics = _extract_scalar_metrics(trainer.callback_metrics)

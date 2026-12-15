@@ -6,33 +6,14 @@ import importlib
 import inspect
 from collections.abc import Callable, Collection, Mapping
 from types import UnionType
-from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import ValidationError
 
 from mlfw.config.introspect import read_parameters, unwrap_callable
+from mlfw.config.schema import ComponentConfig
 from mlfw.core.errors import ConfigError, RegistryError
 from mlfw.core.registry import CATALOG, Registry, TypeCoercer
-
-
-class ComponentConfig(BaseModel):
-    """Uniform component declaration using `_target_` (registry name or dotted Python path)."""
-
-    model_config = ConfigDict(extra="allow", populate_by_name=True)
-
-    target: str = Field(alias="_target_", min_length=1)
-
-    @field_validator("target")
-    @classmethod
-    def _validate_target(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Component '_target_' cannot be empty or whitespace.")
-        return cleaned
-
-    def params(self) -> dict[str, Any]:
-        """Keyword parameters declared alongside `_target_`."""
-        return dict(self.model_extra or {})
 
 
 def resolve_callable(config: ComponentConfig, registry: Registry[Any] | None = None) -> Callable[..., Any]:
@@ -53,20 +34,32 @@ def validate_component(
     *,
     section: str = "",
     injected: Collection[str] = (),
+    framework_kwargs: Collection[str] = (),
 ) -> None:
-    """Resolve `config` and verify its declared and framework-injected parameters."""
+    """Check a component signature without constructing it.
+
+    Assembly always passes `framework_kwargs`. Names in `injected` may come from
+    optional context, so their absence from the declaration is allowed.
+    """
     prefix = f"[{section}] " if section else ""
+    user_kwargs = config.extra_kwargs()
     try:
         factory = resolve_callable(config, registry)
-        _validate_kwargs(read_parameters(factory), config.target, config.params(), injected=injected)
+        _validate_kwargs(
+            read_parameters(factory),
+            config.target,
+            user_kwargs,
+            framework_kwargs=framework_kwargs,
+            deferred_params=injected,
+        )
     except (ConfigError, RegistryError) as exc:
         message = str(exc)
         if prefix and not message.startswith(prefix):
             raise ConfigError(f"{prefix}{message}") from exc
         raise ConfigError(message) from exc
 
-    for value in config.params().values():
-        _validate_nested(value, registry, section=section)
+    for key, value in user_kwargs.items():
+        _validate_nested(value, registry, section=f"{section}.{key}" if section else key)
 
 
 def instantiate(
@@ -107,8 +100,10 @@ def instantiate(
         else {}
     )
     injected_kwargs = {**accepted_context, **kwargs}
-    user_kwargs = {key: _resolve_nested(value, registry, active_coercers) for key, value in config.params().items()}
-    _validate_kwargs(parameters, config.target, user_kwargs, injected=injected_kwargs)
+    user_kwargs = {
+        key: _resolve_nested(value, registry, active_coercers) for key, value in config.extra_kwargs().items()
+    }
+    _validate_kwargs(parameters, config.target, user_kwargs, framework_kwargs=injected_kwargs)
 
     if collisions := sorted(set(user_kwargs) & set(injected_kwargs)):
         raise ConfigError(
@@ -141,7 +136,8 @@ def _validate_kwargs(
     label: str,
     user_kwargs: Mapping[str, Any],
     *,
-    injected: Collection[str] = (),
+    framework_kwargs: Collection[str],
+    deferred_params: Collection[str] = (),
 ) -> None:
     if parameters is None:
         return
@@ -163,26 +159,20 @@ def _validate_kwargs(
         if parameter.kind in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
     }
     accepts_extra = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
-    if (unknown := sorted(set(user_kwargs) - keyword_names)) and not accepts_extra:
-        accepted = ", ".join(sorted(keyword_names)) or "<none>"
-        raise ConfigError(f"Component '{label}' does not accept {unknown}; accepted parameters: [{accepted}].")
+    if not accepts_extra:
+        if unsupported := sorted(set(framework_kwargs) - keyword_names):
+            raise ConfigError(f"Component '{label}' must accept {unsupported} supplied by the framework.")
+        if unknown := sorted(set(user_kwargs) - keyword_names):
+            accepted = ", ".join(sorted(keyword_names)) or "<none>"
+            raise ConfigError(f"Component '{label}' does not accept {unknown}; accepted parameters: [{accepted}].")
 
     missing = sorted(
         name
-        for name in keyword_names
-        if name not in user_kwargs and name not in injected and parameters[name].default is inspect.Parameter.empty
+        for name in keyword_names.difference(user_kwargs, framework_kwargs, deferred_params)
+        if parameters[name].default is inspect.Parameter.empty
     )
     if missing:
         raise ConfigError(f"Component '{label}' missing required parameter(s): {missing}.")
-
-
-def _direct_hint_types(hint: Any) -> tuple[Any, ...]:
-    origin = get_origin(hint)
-    if origin is Annotated:
-        return _direct_hint_types(get_args(hint)[0])
-    if origin in {Union, UnionType}:
-        return get_args(hint)
-    return (hint,) if origin is None else ()
 
 
 def _coerce_args(
@@ -206,14 +196,17 @@ def _coerce_args(
     for name, value in kwargs.items():
         if value is None or (hint := hints.get(name)) is None:
             continue
-        hint_types = _direct_hint_types(hint)
-        for target_type, coercer in coercers.items():
-            if target_type in hint_types and not isinstance(value, target_type):
-                try:
-                    coerced[name] = coercer(value)
-                except Exception as exc:
-                    raise ConfigError(f"Failed to coerce parameter '{name}' of '{label}': {exc}") from exc
-                break
+        if get_origin(hint) in (Union, UnionType):
+            choices = [item for item in get_args(hint) if item is not type(None)]
+            if len(choices) != 1:
+                continue
+            hint = choices[0]
+        if not isinstance(hint, type) or hint not in coercers or isinstance(value, hint):
+            continue
+        try:
+            coerced[name] = coercers[hint](value)
+        except Exception as exc:
+            raise ConfigError(f"Failed to coerce parameter '{name}' of '{label}': {exc}") from exc
     return coerced
 
 
@@ -244,8 +237,8 @@ def _validate_nested(value: Any, registry: Registry[Any] | None, *, section: str
             prefix = f"[{section}] " if section else ""
             validate_component(_parse_nested_component(value, prefix=prefix), registry, section=section)
         else:
-            for item in value.values():
-                _validate_nested(item, registry, section=section)
+            for key, item in value.items():
+                _validate_nested(item, registry, section=f"{section}.{key}")
     elif isinstance(value, list):
-        for item in value:
-            _validate_nested(item, registry, section=section)
+        for index, item in enumerate(value):
+            _validate_nested(item, registry, section=f"{section}[{index}]")

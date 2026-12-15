@@ -113,6 +113,140 @@ def test_load_raw_config_detects_cyclic_extends(
         load_raw_config(a)
 
 
+@pytest.mark.parametrize("argument", ["callbacks.checkpoint", "callbacks.checkpoint=", " =1", "run.name= ", "x=[1,"])
+def test_invalid_override_identifies_argument(write_yaml: Callable[[str, str], Path], argument: str) -> None:
+    config = write_yaml("base.yaml", "callbacks: {checkpoint: {monitor: val/loss}}")
+    with pytest.raises(ConfigError) as error:
+        load_raw_config(config, [argument])
+    assert argument in str(error.value)
+
+
+@pytest.mark.parametrize("content", ["{}", "vars: null", "vars: {lr: 0.001}"])
+def test_cli_cannot_create_variables(write_yaml: Callable[[str, str], Path], content: str) -> None:
+    config = write_yaml("base.yaml", content)
+    with pytest.raises(ConfigError, match=r"vars\.lrr"):
+        load_raw_config(config, ["vars.lrr=0.1"])
+
+
+def test_cli_can_only_edit_existing_nested_variables(write_yaml: Callable[[str, str], Path]) -> None:
+    config = write_yaml("base.yaml", "vars: {train: {lr: 0.001}}\nrate: ${vars.train.lr}")
+    assert load_raw_config(config, ["vars.train.lr=0.1"]) == {"rate": 0.1}
+    for argument in ("vars.train.lrr=0.1", "vars.train.lr.value=0.1"):
+        with pytest.raises(ConfigError) as error:
+            load_raw_config(config, [argument])
+        assert argument in str(error.value)
+
+
+@pytest.mark.parametrize("argument", ["vars.lr.nested=1", "vars[lr].nested=1", "vars.lr[nested]=1"])
+def test_required_variable_can_be_filled_but_has_no_declared_children(
+    write_yaml: Callable[[str, str], Path], argument: str
+) -> None:
+    config = write_yaml("base.yaml", "vars:\n  lr: ???\nrate: ${vars.lr}")
+    with pytest.raises(ConfigError) as error:
+        load_raw_config(config, [argument])
+    assert argument in str(error.value)
+    assert load_raw_config(config, ["vars.lr=0.1"]) == {"rate": 0.1}
+
+
+def test_overriding_a_reference_keeps_required_variables_mandatory(write_yaml: Callable[[str, str], Path]) -> None:
+    config = write_yaml("base.yaml", "vars:\n  opt: ???\noptimizer: ${vars.opt}")
+    replacement = "optimizer={_target_: SGD, lr: 0.1}"
+    with pytest.raises(ConfigError, match=r"vars\.opt"):
+        load_raw_config(config, [replacement])
+    loaded = load_raw_config(config, [replacement, "vars.opt={_target_: AdamW, weight_decay: 0.01}"])
+    assert loaded["optimizer"] == {"_target_": "SGD", "lr": 0.1}
+
+
+def test_cli_can_set_inherited_and_newly_declared_variables(write_yaml: Callable[[str, str], Path]) -> None:
+    write_yaml("base.yaml", "vars:\n  lr: ???\nrate: ${vars.lr}")
+    config = write_yaml("child.yaml", "extends: base.yaml\nvars: {size: [64, 64]}\nsize: ${vars.size}")
+    overrides = ["vars.lr=0.1", "vars.size=[96,128]", "data.max_samples=64", "run.name=''"]
+    assert load_raw_config(config, overrides) == {
+        "rate": 0.1,
+        "size": [96, 128],
+        "data": {"max_samples": 64},
+        "run": {"name": ""},
+    }
+    with pytest.raises(ConfigError, match="whole list"):
+        load_raw_config(config, ["vars.size[0]=96"])
+
+
+def test_component_swaps_replace_only_the_changed_mapping(write_yaml: Callable[[str, str], Path]) -> None:
+    write_yaml(
+        "base.yaml",
+        """
+vars: {lr: 0.001}
+training:
+  optimizer: {_target_: AdamW, lr: 0.001, weight_decay: 0.01}
+  scheduler: {_target_: StepLR, step_size: 2, gamma: 0.1}
+""",
+    )
+    child = write_yaml(
+        "child.yaml",
+        """
+extends: base.yaml
+training:
+  optimizer: {_target_: SGD, lr: "${vars.lr}"}
+  scheduler: {_target_: StepLR, step_size: 3}
+""",
+    )
+    training = load_raw_config(child, ["vars.lr=0.1"])["training"]
+    assert training["optimizer"] == {"_target_": "SGD", "lr": 0.1}
+    assert training["scheduler"] == {"_target_": "StepLR", "step_size": 3, "gamma": 0.1}
+
+    overrides = ["training.optimizer._target_=AdamW", "training.scheduler.gamma=0.5"]
+    training = load_raw_config(child, overrides)["training"]
+    assert training["optimizer"] == {"_target_": "AdamW"}
+    assert training["scheduler"] == {"_target_": "StepLR", "step_size": 3, "gamma": 0.5}
+
+
+def test_patching_a_reference_preserves_the_original_component(write_yaml: Callable[[str, str], Path]) -> None:
+    config = write_yaml("base.yaml", "val: {_target_: resize, size: 32}\ntest: ${val}")
+    loaded = load_raw_config(config, ["test.seed=1"])
+    assert loaded["test"] == {"_target_": "resize", "size": 32, "seed": 1}
+    assert loaded["val"] == {"_target_": "resize", "size": 32}
+    assert load_raw_config(config, ["test._target_=identity"])["test"] == {"_target_": "identity"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cli_component_switch_keeps_explicit_arguments_in_any_order(
+    write_yaml: Callable[[str, str], Path], reverse: bool
+) -> None:
+    config = write_yaml("base.yaml", "optimizer: {_target_: AdamW, lr: 0.001, weight_decay: 0.01}")
+    args = ["optimizer.lr=0.1", "optimizer._target_=SGD"]
+    if reverse:
+        args.reverse()
+    assert load_raw_config(config, args)["optimizer"] == {"_target_": "SGD", "lr": 0.1}
+    assert load_raw_config(config, [*args, "optimizer.lr=0.2"])["optimizer"] == {"_target_": "SGD", "lr": 0.2}
+    assert load_raw_config(config, ["optimizer._target_=' AdamW '"])["optimizer"]["lr"] == 0.001
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("source", ["{steps: [resize128], seed: 42}", "${train}"])
+def test_local_override_uses_updated_reference_in_any_order(
+    write_yaml: Callable[[str, str], Path], reverse: bool, source: str
+) -> None:
+    config = write_yaml("base.yaml", "train: {steps: [resize128], seed: 42}\nval: " + source + "\ntest: ${val}")
+    args = ["val.steps=[resize64]", "test.seed=1"]
+    if reverse:
+        args.reverse()
+    loaded = load_raw_config(config, args)
+    assert loaded["train"] == {"steps": ["resize128"], "seed": 42}
+    assert loaded["val"] == {"steps": ["resize64"], "seed": 42}
+    assert loaded["test"] == {"steps": ["resize64"], "seed": 1}
+
+
+def test_interpolated_selectors_are_rejected_before_composing_layers(write_yaml: Callable[[str, str], Path]) -> None:
+    write_yaml("base.yaml", 'vars: {name: AdamW}\noptimizer: {_target_: "${vars.name}"}')
+    child = write_yaml("child.yaml", "extends: base.yaml\noptimizer: {_target_: SGD}")
+    with pytest.raises(ConfigError, match=r"optimizer\._target_"):
+        load_raw_config(child)
+
+    config = write_yaml("valid.yaml", "vars: {name: Resize}\ntrain: {steps: []}")
+    with pytest.raises(ConfigError, match=r"train\.steps\[0\]\._target_"):
+        load_raw_config(config, ['train.steps=[{_target_: "${vars.name}"}]'])
+
+
 @pytest.mark.parametrize(
     ("content", "expected_msg"),
     [

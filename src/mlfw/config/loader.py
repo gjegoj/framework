@@ -8,10 +8,15 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from omegaconf import DictConfig, OmegaConf
-from omegaconf.errors import OmegaConfBaseException
+from omegaconf import MISSING, DictConfig, ListConfig, OmegaConf
+from omegaconf.errors import InterpolationToMissingValueError, OmegaConfBaseException
+from pydantic import ValidationError
 
+from mlfw.config.schema import ExperimentConfig
 from mlfw.core.errors import ConfigError
+from mlfw.core.taxonomy import Category
+
+PRUNE_NULL_SECTIONS: tuple[str, ...] = (Category.CALLBACKS, Category.EXPORT, Category.TRACKING)
 
 
 def _ensure_resolvers() -> None:
@@ -27,11 +32,71 @@ def _normalize_extends(raw_extends: Any, current_path: Path) -> list[Path]:
         return []
     if isinstance(raw_extends, str):
         items = [raw_extends]
-    elif isinstance(raw_extends, list) and all(isinstance(item, str) for item in raw_extends):
+    elif isinstance(raw_extends, ListConfig) and all(isinstance(item, str) for item in raw_extends):
         items = list(raw_extends)
     else:
         raise ConfigError(f"'extends' in '{current_path}' must be a path string or list of path strings.")
     return [(current_path.parent / item).resolve() for item in items]
+
+
+def _validate_selectors(node: Any, path: str = "") -> None:
+    """Component identity must be known before layers merge and variables resolve."""
+    if isinstance(node, DictConfig):
+        for key, value in node.items_ex(resolve=False):
+            child = f"{path}.{key!s}" if path else str(key)
+            if key == "_target_":
+                if OmegaConf.is_interpolation(node, key) or OmegaConf.is_missing(node, key):
+                    raise ConfigError(f"{child} requires a literal component name or dotted Python path.")
+                if isinstance(value, str):
+                    node[key] = value.strip()
+            else:
+                _validate_selectors(value, child)
+    elif isinstance(node, ListConfig):
+        for index in range(len(node)):
+            if not OmegaConf.is_interpolation(node, index) and not OmegaConf.is_missing(node, index):
+                _validate_selectors(node[index], f"{path}[{index}]")
+
+
+def _merge(base: DictConfig, patch: DictConfig) -> None:
+    """Replace changed components and apply local edits to references after their sources."""
+    references: list[tuple[DictConfig, str, str, DictConfig]] = []
+
+    def prepare(current: DictConfig, changes: DictConfig) -> None:
+        for key, update in changes.items_ex(resolve=False):
+            if not isinstance(update, DictConfig):
+                continue
+            if isinstance(key, str) and OmegaConf.is_interpolation(current, key):
+                # Keep dependents from reading a stale value in chains such as test -> val -> train.
+                _, reference = current.items_ex(resolve=False, keys=[key])[0]
+                references.append((current, key, reference, update))
+                current[key] = MISSING
+                del changes[key]
+                continue
+            original = current.get(key)
+            if isinstance(original, DictConfig):
+                if "_target_" in original and "_target_" in update and original._target_ != update._target_:
+                    current[key] = None
+                else:
+                    prepare(original, update)
+
+    prepare(base, patch)
+    base.merge_with(patch)
+    while references:
+        pending = []
+        for parent, key, reference, update in references:
+            parent[key] = reference
+            try:
+                source = parent[key]
+            except InterpolationToMissingValueError:
+                parent[key] = MISSING
+                pending.append((parent, key, reference, update))
+                if len(pending) == len(references):
+                    raise
+                continue
+            # Assigning the resolved mapping makes a local copy for this reference.
+            parent[key] = source
+            _merge(parent, DictConfig({key: update}))
+        references = pending
 
 
 def _load_merged_tree(path: Path, stack: tuple[Path, ...]) -> DictConfig:
@@ -50,23 +115,49 @@ def _load_merged_tree(path: Path, stack: tuple[Path, ...]) -> DictConfig:
     if not isinstance(loaded, DictConfig):
         raise ConfigError(f"Root of config '{resolved}' must be a YAML mapping.")
 
-    next_stack = (*stack, resolved)
-    container = OmegaConf.to_container(loaded, resolve=False)
-    if not isinstance(container, dict):
-        raise ConfigError(f"Root of config '{resolved}' must be a YAML mapping.")
-
-    raw_extends = container.pop("extends", None)
-    parent_paths = _normalize_extends(raw_extends, resolved)
-    current_cfg = OmegaConf.create(container)
-
+    _validate_selectors(loaded)
+    parent_paths = _normalize_extends(loaded.pop("extends", None), resolved)
     if not parent_paths:
-        return current_cfg
+        return loaded
 
-    merged_parents = [_load_merged_tree(parent, next_stack) for parent in parent_paths]
-    merged = OmegaConf.merge(*merged_parents, current_cfg)
-    if not isinstance(merged, DictConfig):
-        raise ConfigError(f"Merged config for '{resolved}' must be a mapping.")
+    next_stack = (*stack, resolved)
+    merged = _load_merged_tree(parent_paths[0], next_stack)
+    for parent in parent_paths[1:]:
+        _merge(merged, _load_merged_tree(parent, next_stack))
+    _merge(merged, loaded)
     return merged
+
+
+def _apply_overrides(config: DictConfig, overrides: Sequence[str]) -> None:
+    """All CLI arguments form one layer, so a selector never discards sibling arguments."""
+    patch = DictConfig({})
+    for argument in overrides:
+        key, _, value = argument.partition("=")
+        if not key.strip() or not value.strip():
+            raise ConfigError(f"Invalid CLI override '{argument}'. Expected key=value. Use null for removal.")
+        try:
+            if key.startswith(("vars.", "vars[")) or key == "vars":
+                _validate_variable_override(config, key)
+            patch.merge_with_dotlist([argument])
+        except (OmegaConfBaseException, yaml.YAMLError, TypeError, ValueError) as exc:
+            raise ConfigError(f"Invalid CLI override '{argument}'. {exc}") from exc
+
+    _validate_selectors(patch)
+    try:
+        _merge(config, patch)
+    except (OmegaConfBaseException, TypeError) as exc:
+        hint = " Override the whole list instead." if any("[" in arg.partition("=")[0] for arg in overrides) else ""
+        raise ConfigError(f"Invalid CLI overrides {list(overrides)}.{hint} {exc}") from exc
+
+
+def _validate_variable_override(config: DictConfig, key: str) -> None:
+    variables = config.get("vars")
+    if not isinstance(variables, DictConfig):
+        raise ConfigError("Declare variables in 'vars' first.")
+    OmegaConf.set_struct(variables, True)
+    # A recursive merge can silently turn a scalar or ??? into a mapping. Check the
+    # explicit key against the original declarations using OmegaConf's own path syntax.
+    OmegaConf.update(DictConfig({"vars": variables}), key, None, merge=False)
 
 
 def _prune_null_sections(data: dict[str, Any], sections: Sequence[str]) -> None:
@@ -82,19 +173,15 @@ def load_raw_config(
     *,
     prune_null_sections: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Load YAML with `extends:`, `vars:`, `${...}` interpolation, and CLI dotlist overrides."""
+    """Resolve inheritance, CLI overrides and interpolations. Return the mapping without `vars`."""
     _ensure_resolvers()
-    merged = _load_merged_tree(Path(path), stack=())
+    try:
+        merged = _load_merged_tree(Path(path), stack=())
+    except (OmegaConfBaseException, TypeError) as exc:
+        raise ConfigError(f"Failed to compose '{path}': {exc}") from exc
 
     if overrides:
-        try:
-            override_cfg = OmegaConf.from_dotlist(list(overrides))
-            combined = OmegaConf.merge(merged, override_cfg)
-        except OmegaConfBaseException as exc:
-            raise ConfigError(f"Invalid CLI override {list(overrides)}: {exc}") from exc
-        if not isinstance(combined, DictConfig):
-            raise ConfigError("Merged configuration must remain a mapping.")
-        merged = combined
+        _apply_overrides(merged, overrides)
 
     try:
         resolved = OmegaConf.to_container(merged, resolve=True, throw_on_missing=True)
@@ -107,3 +194,27 @@ def load_raw_config(
     result: dict[str, Any] = {str(key): value for key, value in resolved.items() if key != "vars"}
     _prune_null_sections(result, prune_null_sections)
     return result
+
+
+def format_config_yaml(config: ExperimentConfig) -> str:
+    """Render a validated `ExperimentConfig` as compact YAML (`default_flow_style=None`)."""
+    rendered = yaml.safe_dump(
+        config.model_dump(mode="json", by_alias=True),
+        default_flow_style=None,
+        sort_keys=False,
+        allow_unicode=True,
+    )
+    return str(rendered)
+
+
+def load_config(path: str | Path, overrides: Sequence[str] | None = None) -> ExperimentConfig:
+    """Load, resolve, and validate a YAML experiment config into `ExperimentConfig`."""
+    raw: dict[str, Any] = load_raw_config(
+        path,
+        overrides=overrides,
+        prune_null_sections=PRUNE_NULL_SECTIONS,
+    )
+    try:
+        return ExperimentConfig.model_validate(raw, by_alias=True, by_name=False)
+    except ValidationError as exc:
+        raise ConfigError(f"Configuration validation failed for '{path}':\n{exc}") from exc

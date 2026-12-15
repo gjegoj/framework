@@ -1,0 +1,92 @@
+"""Validate component declarations against their category and constructor signature."""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Iterator, Mapping
+
+from mlfw.config.instantiate import validate_component
+from mlfw.config.schema import ComponentConfig, ExperimentConfig, TaskConfig, TransformsConfig
+from mlfw.core.errors import ConfigError
+from mlfw.core.registry import CATALOG, ComponentCatalog
+from mlfw.core.taxonomy import Category, Stage
+
+
+def _iter_task_components(name: str, task: TaskConfig) -> Iterator[tuple[str, Category, ComponentConfig]]:
+    path = f"tasks.{name}"
+    yield path, Category.TASKS, task
+    if task.target_encoder is not None:
+        yield f"{path}.target_encoder", Category.TARGETS, task.target_encoder
+    if task.head is not None:
+        yield f"{path}.head", Category.HEADS, task.head
+    if isinstance(task.loss, ComponentConfig):
+        yield f"{path}.loss", Category.LOSSES, task.loss
+    elif isinstance(task.loss, dict):
+        for term_name, term in task.loss.items():
+            yield f"{path}.loss.{term_name}", Category.LOSSES, term
+    for metric_name, metric in task.metrics.items():
+        yield f"{path}.metrics.{metric_name}", Category.METRICS, metric
+
+
+def _iter_transforms(transforms: TransformsConfig) -> Iterator[tuple[str, Category, ComponentConfig]]:
+    for stage in Stage:
+        declared = getattr(transforms, stage)
+        if isinstance(declared, ComponentConfig):
+            yield f"transforms.{stage}", Category.TRANSFORMS, declared
+        elif declared is not None:
+            for index, transform in enumerate(declared):
+                yield f"transforms.{stage}[{index}]", Category.TRANSFORMS, transform
+
+
+def _iter_components(config: ExperimentConfig) -> Iterator[tuple[str, Category, ComponentConfig]]:
+    yield "data.source", Category.SOURCES, config.data.source
+    if config.data.split is not None:
+        yield "data.split", Category.SPLITS, config.data.split
+    if config.data.loader.sampler is not None:
+        yield "data.loader.sampler", Category.SAMPLERS, config.data.loader.sampler
+    for name, encoder in config.data.inputs.items():
+        yield f"data.inputs.{name}", Category.INPUTS, encoder
+    for name, encoder in config.data.aux.items():
+        yield f"data.aux.{name}", Category.INPUTS, encoder
+
+    yield from _iter_transforms(config.transforms)
+    yield "model", Category.MODELS, config.model
+    if config.model.projection is not None:
+        yield "model.projection", Category.PROJECTIONS, config.model.projection
+    for name, task in config.tasks.items():
+        yield from _iter_task_components(name, task)
+
+    yield "training.optimizer", Category.OPTIMIZERS, config.training.optimizer
+    if config.training.scheduler is not None:
+        yield "training.scheduler", Category.SCHEDULERS, config.training.scheduler
+    for category, mapping in (
+        (Category.CALLBACKS, config.callbacks),
+        (Category.TRACKING, config.tracking),
+        (Category.EXPORT, config.export),
+    ):
+        for name, component in mapping.items():
+            yield f"{category}.{name}", category, component
+
+
+def validate_experiment_components(
+    config: ExperimentConfig,
+    catalog: ComponentCatalog = CATALOG,
+    *,
+    injected_by_category: Mapping[str, Collection[str]] | None = None,
+) -> None:
+    """Check component signatures using catalog hints and any keywords the caller always passes.
+
+    Use `mlfw.pipeline.validate_experiment` for the same checks as the CLI.
+    """
+    injected_by_category = injected_by_category or {}
+    for section, category, component in _iter_components(config):
+        registry = catalog.lookup(category)
+        framework_kwargs = injected_by_category.get(category, ())
+        for key in component.extra_kwargs():
+            if key in framework_kwargs:
+                raise ConfigError(f"{section}.{key} is supplied by the framework. Remove it from the configuration.")
+        deferred_params = registry.injected_params
+        if isinstance(component, TaskConfig):
+            deferred_params = deferred_params.union({"weight"})
+        validate_component(
+            component, registry, section=section, framework_kwargs=framework_kwargs, injected=deferred_params
+        )

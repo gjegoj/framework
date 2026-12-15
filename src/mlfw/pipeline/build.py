@@ -2,24 +2,28 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping, Sized
 from dataclasses import dataclass
 from typing import Any, cast
 
+import lightning
 import torch
 from lightning.pytorch.callbacks import Callback
 from torch import nn
 from torch.optim import Optimizer
 from torch.optim.optimizer import ParamsT
+from torch.utils.data import DataLoader
 
 from mlfw.config import (
     ComponentConfig,
     ExperimentConfig,
+    LossTermConfig,
+    MetricConfig,
     TaskConfig,
     instantiate,
     validate_experiment_components,
 )
-from mlfw.config.schema import LossTermConfig, MetricConfig
 from mlfw.core import (
     Category,
     ComponentCatalog,
@@ -33,12 +37,26 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.data import PreparedData, prepare_table_data
+from mlfw.data.encoders.base import TARGET_PARAMS
 from mlfw.losses import CompositeLoss, iter_loss_terms
 from mlfw.models import FeatureKey, Head, ImageModel, Model
+from mlfw.models.registry import HEAD_PARAMS, PROJECTION_PARAMS
 from mlfw.pipeline.bootstrap import load_builtin_packages
 from mlfw.tasks import Task
+from mlfw.tasks.registry import TASK_PARAMS
 from mlfw.training import TrainingData, TrainingModule
+from mlfw.training.registry import OPTIMIZER_PARAMS, SCHEDULER_PARAMS
 from mlfw.transforms.albumentations import resolve_image_views, validate_named_images
+
+# Assembly supplies these arguments even for dotted targets with no registry entries.
+FRAMEWORK_KWARGS: Mapping[str, tuple[str, ...]] = {
+    Category.TARGETS: TARGET_PARAMS,
+    Category.TASKS: TASK_PARAMS,
+    Category.HEADS: HEAD_PARAMS,
+    Category.PROJECTIONS: PROJECTION_PARAMS,
+    Category.OPTIMIZERS: OPTIMIZER_PARAMS,
+    Category.SCHEDULERS: SCHEDULER_PARAMS,
+}
 
 
 @dataclass(slots=True)
@@ -51,9 +69,10 @@ class BuiltExperiment:
 
 
 def _reject_unsupported(config: ExperimentConfig) -> None:
-    if any(task.lr is not None for task in config.tasks.values()):
-        raise ConfigError("per-task learning rates are not supported; configure one training.optimizer.")
-    precision = config.training.params().get("precision")
+    for name, task in config.tasks.items():
+        if task.lr is not None:
+            raise ConfigError(f"tasks.{name}.lr: per-task learning rates are not supported. Use training.optimizer.")
+    precision = config.training.extra_kwargs().get("precision")
     if not isinstance(precision, bool) and precision in {"16-true", "bf16-true", "64-true", "64", 64}:
         raise ConfigError(
             f"training.precision={precision!r} is not supported; "
@@ -63,6 +82,28 @@ def _reject_unsupported(config: ExperimentConfig) -> None:
         raise ConfigError("Experiment tracking is not supported in this pipeline yet.")
     if config.export:
         raise ConfigError("Model export is not supported in this pipeline yet.")
+
+
+def validate_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> ComponentCatalog:
+    """Check declarations and constructor signatures and return the catalog used for assembly.
+
+    Validation does not read data or construct a model.
+    """
+    _reject_unsupported(config)
+    if catalog is None:
+        catalog = load_builtin_packages()
+    validate_experiment_components(config, catalog, injected_by_category=FRAMEWORK_KWARGS)
+    for section, constructor, options in (
+        ("data.loader", DataLoader, config.data.loader.dataloader_kwargs()),
+        ("training", lightning.Trainer, config.training.trainer_kwargs()),
+    ):
+        signature = inspect.signature(constructor)
+        for key, value in options.items():
+            try:
+                signature.bind_partial(**{key: value})
+            except TypeError as exc:
+                raise ConfigError(f"{section}.{key} is not a valid {constructor.__name__} option.") from exc
+    return catalog
 
 
 def _build_transforms(config: ExperimentConfig, catalog: ComponentCatalog) -> dict[str, list[SampleTransform]]:
@@ -143,32 +184,33 @@ def _validate_in_batch_negatives(config: ExperimentConfig, prepared: PreparedDat
             )
 
 
+def _task_context(config: ComponentConfig, context: Mapping[str, Any], path: str) -> dict[str, Any]:
+    """Allow explicit loss and metric arguments when they match the task's values."""
+    params = config.extra_kwargs()
+    for key, value in params.items():
+        if key in context and value != context[key]:
+            raise ConfigError(f"{path}.{key}={value!r} disagrees with task context ({context[key]!r}).")
+    return {key: value for key, value in context.items() if key not in params}
+
+
 def _instantiate_loss(
     loss_config: ComponentConfig,
     catalog: ComponentCatalog,
     *,
-    task_name: str,
+    path: str,
     loss_context: Mapping[str, Any],
 ) -> nn.Module:
-    context = dict(loss_context)
-    params = loss_config.params()
-    for key, expected in list(context.items()):
-        if key in params:
-            if params[key] != expected:
-                raise ConfigError(
-                    f"Task '{task_name}' loss {key}={params[key]!r} disagrees with task context ({expected!r}).",
-                )
-            context.pop(key)
+    context = _task_context(loss_config, loss_context, path)
     try:
         built = instantiate(loss_config, catalog.lookup(Category.LOSSES), context=context)
     except ConfigError as exc:
-        raise ConfigError(f"tasks.{task_name}.loss: {exc}") from exc
+        raise ConfigError(f"{path}: {exc}") from exc
     except FrameworkError:
         raise
     except ValueError as exc:
-        raise ConfigError(f"tasks.{task_name}.loss ({loss_config.target}): {exc}") from exc
+        raise ConfigError(f"{path} ({loss_config.target}): {exc}") from exc
     if not isinstance(built, nn.Module):
-        raise ConfigError(f"Task '{task_name}' loss must build a torch.nn.Module.")
+        raise ConfigError(f"{path} must build a torch.nn.Module.")
     return built
 
 
@@ -179,10 +221,11 @@ def _build_task_loss(
     task_name: str,
     loss_context: Mapping[str, Any],
 ) -> nn.Module:
+    path = f"tasks.{task_name}.loss"
     if isinstance(declared, ComponentConfig):
-        return _instantiate_loss(declared, catalog, task_name=task_name, loss_context=loss_context)
+        return _instantiate_loss(declared, catalog, path=path, loss_context=loss_context)
     children = {
-        term_name: _instantiate_loss(term_config, catalog, task_name=task_name, loss_context=loss_context)
+        term_name: _instantiate_loss(term_config, catalog, path=f"{path}.{term_name}", loss_context=loss_context)
         for term_name, term_config in declared.items()
     }
     weights = {term_name: term_config.loss_weight for term_name, term_config in declared.items()}
@@ -202,7 +245,8 @@ def _build_task_metrics(
         view = metric_config.view
         if view not in contexts:
             contexts[view] = task.metric_context(view=view)
-        built.setdefault(view, {})[metric_name] = instantiate(metric_config, metric_registry, context=contexts[view])
+        context = _task_context(metric_config, contexts[view], f"tasks.{task.name}.metrics.{metric_name}")
+        built.setdefault(view, {})[metric_name] = instantiate(metric_config, metric_registry, context=context)
     return built
 
 
@@ -368,7 +412,7 @@ def _build_model(
         pooled = model.feature_info.get(FeatureKey.POOLED)
         if pooled is None or pooled.layout != Layout.GLOBAL:
             raise ConfigError("model.projection requires a global 'pooled' feature.")
-        out_features = declared.params().get("out_features")
+        out_features = declared.extra_kwargs().get("out_features")
         if type(out_features) is not int or out_features < 1:
             raise ConfigError("model.projection.out_features must be a positive integer.")
         projection = instantiate(declared, catalog.lookup(Category.PROJECTIONS), in_features=pooled.channels)
@@ -425,11 +469,12 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | No
 
     An explicit catalog must already contain all registrations the experiment needs.
     """
-    _reject_unsupported(config)
-    if catalog is None:
-        catalog = load_builtin_packages()
-    validate_experiment_components(config, catalog)
+    catalog = validate_experiment(config, catalog=catalog)
+    return _assemble_experiment(config, catalog)
 
+
+def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> BuiltExperiment:
+    """Build the components after declaration checks and any run-specific seeding."""
     prepared, views = _build_data(config, catalog)
     tasks, predictions, metrics = _build_tasks(config, catalog, prepared, views)
     data = TrainingData(

@@ -9,6 +9,9 @@ from torch.optim.lr_scheduler import LRScheduler
 
 from mlfw.core import CATALOG, Category, Registry
 
+OPTIMIZER_PARAMS = ("params",)
+SCHEDULER_PARAMS = ("optimizer",)
+
 
 def _is_optimizer(obj: Any) -> bool:
     return isinstance(obj, type) and issubclass(obj, Optimizer) and obj is not Optimizer
@@ -22,11 +25,11 @@ optimizer_registry: Registry[Optimizer] = CATALOG.registry(
     Category.OPTIMIZERS,
     fallback_modules=("torch.optim",),
     fallback_filter=_is_optimizer,
-    injected_params=("params",),
+    injected_params=OPTIMIZER_PARAMS,
 )
 scheduler_registry: Registry[LRScheduler] = CATALOG.registry(
     Category.SCHEDULERS,
     fallback_modules=("torch.optim.lr_scheduler",),
     fallback_filter=_is_scheduler,
-    injected_params=("optimizer",),
+    injected_params=SCHEDULER_PARAMS,
 )

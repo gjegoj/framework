@@ -5,7 +5,7 @@ import torch
 from segmentation_models_pytorch.losses import DiceLoss
 from torch import nn
 
-from mlfw.core import ConfigError
+from mlfw.core import ConfigError, ModelError
 from mlfw.losses import CompositeLoss
 
 
@@ -32,6 +32,16 @@ def test_composite_loss_computes_weighted_sum_and_unweighted_components() -> Non
 
     total.backward()
     assert logits.grad is not None
+
+
+def test_composite_loss_reports_the_term_returning_a_python_float() -> None:
+    class FloatLoss(nn.Module):
+        def forward(self, outputs: torch.Tensor, targets: torch.Tensor) -> float:
+            return (outputs - targets).abs().mean().item()
+
+    composite = CompositeLoss({"mse": nn.MSELoss(), "mae": FloatLoss()})
+    with pytest.raises(ModelError, match=r"term 'mae'.*scalar \(0D\) tensor, got float"):
+        composite(torch.tensor([2.0]), torch.tensor([1.0]))
 
 
 @pytest.mark.parametrize(

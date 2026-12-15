@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal, Self
 
-import yaml
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -14,19 +13,31 @@ from pydantic import (
     StrictBool,
     StrictFloat,
     StrictInt,
-    ValidationError,
     field_validator,
     model_validator,
 )
 
-from mlfw.config.instantiate import ComponentConfig, validate_component
-from mlfw.config.loader import load_raw_config
 from mlfw.core.entities import normalize_input_names
-from mlfw.core.errors import ConfigError
-from mlfw.core.registry import CATALOG, ComponentCatalog
-from mlfw.core.taxonomy import Category, Stage
 
-PRUNE_NULL_SECTIONS: tuple[str, ...] = (Category.CALLBACKS, Category.EXPORT, Category.TRACKING)
+
+class ComponentConfig(BaseModel):
+    """Uniform component declaration using `_target_` (registry name or dotted Python path)."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    target: str = Field(alias="_target_", min_length=1)
+
+    @field_validator("target")
+    @classmethod
+    def _validate_target(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Component '_target_' cannot be empty or whitespace.")
+        return cleaned
+
+    def extra_kwargs(self) -> dict[str, Any]:
+        """Constructor keywords left after the schema consumes its declared fields."""
+        return dict(self.model_extra or {})
 
 
 class RunConfig(BaseModel):
@@ -35,7 +46,7 @@ class RunConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(default="experiment", description="Human-readable experiment run name.")
-    seed: int = Field(default=42, description="Random seed for Python, NumPy, and PyTorch.")
+    seed: StrictInt = Field(default=42, description="Random seed for Python, NumPy, and PyTorch.")
     output_dir: Path = Field(default=Path("outputs/experiment"), description="Directory for checkpoints and logs.")
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
         default="INFO",
@@ -52,13 +63,13 @@ class ForwardSection(BaseModel):
 
     @model_validator(mode="after")
     def _reject_reserved_extra_keys(self) -> Self:
-        extras = self.params()
+        extras = self.extra_kwargs()
         for key, reason in self.reserved_keys.items():
             if key in extras:
                 raise ValueError(f"Key '{key}' is managed by the framework ({reason}).")
         return self
 
-    def params(self) -> dict[str, Any]:
+    def extra_kwargs(self) -> dict[str, Any]:
         """Extra keyword arguments forwarded directly to the underlying library constructor."""
         return dict(self.model_extra or {})
 
@@ -73,9 +84,9 @@ class LoaderConfig(ForwardSection):
         "batch_sampler": "use data.loader.sampler with batch_size instead",
     }
 
-    batch_size: int = Field(default=32, ge=1, description="Number of samples per mini-batch.")
-    num_workers: int = Field(default=4, ge=0, description="Subprocess worker count for data loading.")
-    pin_memory: bool = Field(default=True, description="Copy tensors into pinned host memory before GPU transfer.")
+    batch_size: StrictInt = Field(default=32, ge=1, description="Number of samples per mini-batch.")
+    num_workers: StrictInt = Field(default=4, ge=0, description="Subprocess worker count for data loading.")
+    pin_memory: StrictBool = Field(default=True, description="Pin host memory before GPU transfer.")
     drop_last: StrictBool = Field(default=False, description="Drop the last incomplete batch during training only.")
     sampler: ComponentConfig | None = Field(default=None, description="Optional custom sampler component.")
 
@@ -86,7 +97,7 @@ class LoaderConfig(ForwardSection):
             "num_workers": self.num_workers,
             "pin_memory": self.pin_memory,
             "drop_last": self.drop_last,
-            **self.params(),
+            **self.extra_kwargs(),
         }
 
 
@@ -193,7 +204,7 @@ class HeadConfig(ComponentConfig):
 class LossTermConfig(ComponentConfig):
     """Named loss term inside a multi-loss task declaration."""
 
-    loss_weight: float = Field(
+    loss_weight: StrictFloat = Field(
         default=1.0,
         gt=0.0,
         allow_inf_nan=False,
@@ -230,7 +241,12 @@ class TaskConfig(ComponentConfig):
     weight: StrictFloat = Field(
         default=1.0, ge=0.0, allow_inf_nan=False, description="Scalar loss weight in multi-task summation."
     )
-    lr: float | None = Field(default=None, gt=0.0, description="Optional per-task learning rate override.")
+    lr: StrictFloat | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Per-task learning rates are unsupported. Set training.optimizer.lr instead.",
+    )
     head: HeadConfig | None = Field(default=None, description="Optional task head override.")
     loss: ComponentConfig | dict[str, LossTermConfig] | None = Field(
         default=None,
@@ -243,18 +259,9 @@ class TaskConfig(ComponentConfig):
 
     @field_validator("loss", mode="before")
     @classmethod
-    def _parse_loss(cls, value: Any) -> Any:
-        if value is None or isinstance(value, ComponentConfig):
-            return value
-        if isinstance(value, Mapping):
-            if "_target_" in value or "target" in value:
-                return ComponentConfig.model_validate(value)
-            if not value:
-                raise ValueError("Task 'loss' mapping cannot be empty.")
-            return {
-                name: term if isinstance(term, LossTermConfig) else LossTermConfig.model_validate(term)
-                for name, term in value.items()
-            }
+    def _validate_loss(cls, value: Any) -> Any:
+        if isinstance(value, Mapping) and not value:
+            raise ValueError("Task 'loss' mapping cannot be empty.")
         return value
 
 
@@ -282,11 +289,11 @@ class TrainingConfig(ForwardSection):
 
     optimizer: ComponentConfig = Field(description="Optimizer component (`_target_` and optimizer kwargs).")
     scheduler: SchedulerConfig | None = Field(default=None, description="Optional LR scheduler component.")
-    max_epochs: int = Field(default=10, ge=1, description="Maximum training epochs.")
+    max_epochs: StrictInt = Field(default=10, ge=1, description="Maximum training epochs.")
 
     def trainer_kwargs(self) -> dict[str, Any]:
         """All Trainer keyword arguments excluding optimizer, scheduler, and framework-owned keys."""
-        kwargs: dict[str, Any] = {"max_epochs": self.max_epochs, **self.params()}
+        kwargs: dict[str, Any] = {"max_epochs": self.max_epochs, **self.extra_kwargs()}
         kwargs.setdefault("enable_progress_bar", False)
         kwargs.setdefault("enable_model_summary", False)
         return kwargs
@@ -309,104 +316,3 @@ class ExperimentConfig(BaseModel):
     callbacks: dict[str, ComponentConfig] = Field(default_factory=dict, description="Optional trainer callbacks.")
     tracking: dict[str, ComponentConfig] = Field(default_factory=dict, description="Experiment tracking backends.")
     export: dict[str, ComponentConfig] = Field(default_factory=dict, description="Model export targets.")
-
-
-def format_config_yaml(config: ExperimentConfig) -> str:
-    """Render a validated `ExperimentConfig` as compact YAML (`default_flow_style=None`)."""
-    rendered = yaml.safe_dump(
-        config.model_dump(mode="json", by_alias=True),
-        default_flow_style=None,
-        sort_keys=False,
-        allow_unicode=True,
-    )
-    return str(rendered)
-
-
-def load_config(path: str | Path, overrides: Sequence[str] | None = None) -> ExperimentConfig:
-    """Load, resolve, and validate a YAML experiment config into `ExperimentConfig`."""
-    raw: dict[str, Any] = load_raw_config(
-        path,
-        overrides=overrides,
-        prune_null_sections=PRUNE_NULL_SECTIONS,
-    )
-    try:
-        return ExperimentConfig.model_validate(raw)
-    except ValidationError as exc:
-        raise ConfigError(f"Configuration validation failed for '{path}':\n{exc}") from exc
-
-
-def _iter_transform_slots(transforms: TransformsConfig) -> list[tuple[str, Category, ComponentConfig]]:
-    slots: list[tuple[str, Category, ComponentConfig]] = []
-    for stage in Stage:
-        declared = getattr(transforms, stage)
-        if declared is None:
-            continue
-        if isinstance(declared, ComponentConfig):
-            slots.append((f"transforms.{stage}", Category.TRANSFORMS, declared))
-        else:
-            slots.extend(
-                (f"transforms.{stage}[{index}]", Category.TRANSFORMS, component)
-                for index, component in enumerate(declared)
-            )
-    return slots
-
-
-def _iter_component_slots(config: ExperimentConfig) -> list[tuple[str, Category, ComponentConfig]]:
-    slots: list[tuple[str, Category, ComponentConfig]] = [
-        ("data.source", Category.SOURCES, config.data.source),
-        ("model", Category.MODELS, config.model),
-        ("training.optimizer", Category.OPTIMIZERS, config.training.optimizer),
-    ]
-    if config.model.projection is not None:
-        slots.append(("model.projection", Category.PROJECTIONS, config.model.projection))
-    if config.data.split is not None:
-        slots.append(("data.split", Category.SPLITS, config.data.split))
-    if config.data.loader.sampler is not None:
-        slots.append(("data.loader.sampler", Category.SAMPLERS, config.data.loader.sampler))
-    if config.training.scheduler is not None:
-        slots.append(("training.scheduler", Category.SCHEDULERS, config.training.scheduler))
-
-    slots.extend((f"data.inputs.{name}", Category.INPUTS, component) for name, component in config.data.inputs.items())
-    slots.extend((f"data.aux.{name}", Category.INPUTS, component) for name, component in config.data.aux.items())
-    slots.extend(_iter_transform_slots(config.transforms))
-
-    for task_name, task_config in config.tasks.items():
-        slots.append((f"tasks.{task_name}", Category.TASKS, task_config))
-        if task_config.target_encoder is not None:
-            slots.append((f"tasks.{task_name}.target_encoder", Category.TARGETS, task_config.target_encoder))
-        if task_config.head is not None:
-            slots.append((f"tasks.{task_name}.head", Category.HEADS, task_config.head))
-        if isinstance(task_config.loss, ComponentConfig):
-            slots.append((f"tasks.{task_name}.loss", Category.LOSSES, task_config.loss))
-        elif isinstance(task_config.loss, dict):
-            slots.extend(
-                (f"tasks.{task_name}.loss.{term_name}", Category.LOSSES, term_config)
-                for term_name, term_config in task_config.loss.items()
-            )
-        slots.extend(
-            (f"tasks.{task_name}.metrics.{metric_name}", Category.METRICS, metric_config)
-            for metric_name, metric_config in task_config.metrics.items()
-        )
-
-    for section_category, mapping in (
-        (Category.CALLBACKS, config.callbacks),
-        (Category.TRACKING, config.tracking),
-        (Category.EXPORT, config.export),
-    ):
-        slots.extend((f"{section_category}.{name}", section_category, component) for name, component in mapping.items())
-
-    return slots
-
-
-def validate_experiment_components(
-    config: ExperimentConfig,
-    catalog: ComponentCatalog = CATALOG,
-    *,
-    injected_by_category: Mapping[str, Collection[str]] | None = None,
-) -> None:
-    """Resolve and signature-check declared components against loaded registries or dotted paths."""
-    overrides = injected_by_category or {}
-    for section, category, component in _iter_component_slots(config):
-        registry = catalog.lookup(category)
-        injected = registry.injected_params.union(overrides.get(category, ()))
-        validate_component(component, registry, section=section, injected=injected)

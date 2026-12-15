@@ -40,10 +40,9 @@ import argparse
 from pathlib import Path
 
 import torch
-from torch import Tensor, nn
-
 from src.models.heads import Mlp
 from src.training.checkpoints import model_weights
+from torch import Tensor, nn
 
 
 def projections(head: dict[str, Tensor]) -> list[str]:

@@ -9,7 +9,6 @@ from mlfw.core import CATALOG, Category, Registry
 if TYPE_CHECKING:
     from mlfw.tasks.base import Task
 
-task_registry: Registry[Task] = CATALOG.registry(
-    Category.TASKS,
-    injected_params=("target_info", "weight"),
-)
+TASK_PARAMS = ("target_info",)
+
+task_registry: Registry[Task] = CATALOG.registry(Category.TASKS, injected_params=(*TASK_PARAMS, "weight"))

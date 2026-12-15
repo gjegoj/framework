@@ -16,15 +16,17 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
 
-from mlfw.config import (
-    ExperimentConfig,
-    format_config_yaml,
-    inspect_callable,
-    load_config,
-    validate_experiment_components,
+from mlfw.config import ExperimentConfig, TaskConfig, format_config_yaml, inspect_callable, load_config
+from mlfw.core import Category, ComponentCatalog, FrameworkError, RegistryError
+from mlfw.pipeline import (
+    FRAMEWORK_KWARGS,
+    YAML_THEME,
+    Palette,
+    global_rank,
+    load_builtin_packages,
+    run_experiment,
+    validate_experiment,
 )
-from mlfw.core import ComponentCatalog, FrameworkError, RegistryError
-from mlfw.pipeline import YAML_THEME, Palette, global_rank, load_builtin_packages, run_experiment
 
 
 @contextmanager
@@ -91,16 +93,25 @@ def _render_component_list(catalog: ComponentCatalog, category: str | None, cons
 
 def _render_component_inspect(catalog: ComponentCatalog, category: str, name: str, console: Console) -> None:
     _require_category(catalog, category)
-    target = catalog.lookup(category).get(name)
-    summary = inspect_callable(target)
+    registry = catalog.lookup(category)
+    summary = inspect_callable(registry.get(name))
 
     table = Table(title=f"{category}.{name}", border_style=Palette.MUTED)
     table.add_column("Parameter", style=Palette.ACCENT)
     table.add_column("Type", style=Palette.WARNING)
-    table.add_column("Default", style=Palette.SUCCESS)
+    table.add_column("Default / source", style=Palette.SUCCESS)
 
     for parameter in summary.parameters:
-        table.add_row(parameter.name, parameter.type_repr, parameter.default_repr)
+        default = parameter.default_repr
+        if category == Category.HEADS and parameter.name == "in_features":
+            default = "<inferred>"
+        elif category == Category.TASKS and parameter.name == "weight":
+            default = repr(TaskConfig.model_fields["weight"].default)
+        elif parameter.name in FRAMEWORK_KWARGS.get(category, ()):
+            default = "<framework>"
+        elif category in (Category.LOSSES, Category.METRICS) and parameter.name in registry.injected_params:
+            default = "<from task>" if parameter.required else f"<from task> or {default}"
+        table.add_row(parameter.name, escape(parameter.type_repr), escape(default))
 
     if summary.description:
         console.print(summary.description, markup=False)
@@ -116,13 +127,13 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
         config: Annotated[Path, typer.Argument(help="Path to experiment YAML configuration.")],
         overrides: Annotated[list[str] | None, typer.Argument(help="Dotlist overrides.")] = None,
     ) -> None:
-        """Resolve and validate an experiment configuration without running training."""
+        """Check declarations and constructor signatures without reading data or building a model."""
         console = get_console()
         with _exit_on_error(console):
             experiment_config = load_config(config, overrides=overrides)
-            validate_experiment_components(experiment_config, _resolve_catalog(catalog))
+            validate_experiment(experiment_config, catalog=catalog)
 
-        console.print(f"[{Palette.SUCCESS}]Configuration is valid.[/{Palette.SUCCESS}]")
+        console.print(f"[{Palette.SUCCESS}]Configuration and constructor signatures are valid.[/{Palette.SUCCESS}]")
         _show_config(experiment_config, console)
 
     @cli.command(name="list")
@@ -148,7 +159,7 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
     def schema(
         output: Annotated[Path | None, typer.Option("--output", "-o", help="Write schema JSON to file.")] = None,
     ) -> None:
-        """Generate ExperimentConfig JSON Schema for IDE autocompletion."""
+        """Generate JSON Schema for the resolved experiment after inheritance and interpolation."""
         payload = json.dumps(ExperimentConfig.model_json_schema(), indent=2, ensure_ascii=False)
         if output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)

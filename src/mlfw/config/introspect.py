@@ -58,7 +58,10 @@ def inspect_callable(target: Callable[..., Any]) -> CallableSummary:
         if param.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.VAR_KEYWORD}:
             continue
         ann = param.annotation
-        type_repr = "Any" if ann is inspect.Parameter.empty else getattr(ann, "__name__", str(ann))
+        if ann is inspect.Parameter.empty:
+            type_repr = "Any"
+        else:
+            type_repr = ann if isinstance(ann, str) else inspect.formatannotation(ann)
         required = param.default is inspect.Parameter.empty
         default_repr = "<required>" if required else repr(param.default)
         summaries.append(

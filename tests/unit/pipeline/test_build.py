@@ -11,8 +11,15 @@ import torch
 from PIL import Image
 from torch import Tensor, nn
 
-from mlfw.config import ComponentConfig, ExperimentConfig, ModelConfig, validate_experiment_components
-from mlfw.config.schema import HeadConfig, TaskConfig
+from mlfw.config import (
+    ComponentConfig,
+    ExperimentConfig,
+    HeadConfig,
+    MetricConfig,
+    ModelConfig,
+    TaskConfig,
+    validate_experiment_components,
+)
 from mlfw.core import (
     Category,
     ComponentCatalog,
@@ -31,7 +38,7 @@ from mlfw.core import (
 )
 from mlfw.data import LabelEncoder, TableDataset
 from mlfw.models import LinearHead, Model
-from mlfw.pipeline import bootstrap, load_builtin_packages
+from mlfw.pipeline import bootstrap, load_builtin_packages, validate_experiment
 from mlfw.pipeline.build import build_experiment
 from mlfw.tasks import ClassificationTask
 from mlfw.transforms import AlbumentationsPipeline
@@ -172,6 +179,125 @@ def test_build_does_not_populate_an_explicit_empty_catalog(tmp_path: Path) -> No
     assert catalog.type_coercers() == {}
 
 
+def _unweighted_task(target_info: TargetInfo) -> ClassificationTask:
+    return ClassificationTask(target_info)
+
+
+def _weighted_task(target_info: TargetInfo, *, weight: float) -> ClassificationTask:
+    return ClassificationTask(target_info, weight=weight)
+
+
+@pytest.mark.parametrize(
+    ("factory", "weight"),
+    [
+        ("mlfw.tasks.ClassificationTask", 0.75),
+        (f"{__name__}._unweighted_task", 1.0),
+        (f"{__name__}._weighted_task", 0.75),
+    ],
+)
+def test_dotted_components_use_pipeline_arguments_even_with_an_empty_catalog(
+    tmp_path: Path, factory: str, weight: float
+) -> None:
+    catalog = ComponentCatalog()
+    config = make_config(tmp_path)
+    config.data.source.target = "mlfw.data.TableSource"
+    config.data.split = ComponentConfig(target="mlfw.data.RandomSplit", val_size=0.25)
+    config.model.projection = ComponentConfig(target="mlfw.models.LinearHead", out_features=4)
+    task = config.tasks["label"]
+    task.target = factory
+    task.weight = weight
+    assert task.target_encoder is not None
+    task.target_encoder.target = "mlfw.data.LabelEncoder"
+    task.head = HeadConfig(target="mlfw.models.LinearHead", in_features=4)
+    task.metrics = {}
+    config.training.optimizer.target = "torch.optim.SGD"
+    assert config.training.scheduler is not None
+    config.training.scheduler.target = "torch.optim.lr_scheduler.StepLR"
+
+    built = build_experiment(config, catalog=catalog)
+    module = built.training_module
+    assert module.tasks["label"].weight == weight
+    assert module.model(built.data.example_inputs()).outputs["label"].shape == (1, 2)
+    optimization = module.configure_optimizers()
+    assert isinstance(optimization["optimizer"], torch.optim.SGD)
+    assert isinstance(optimization["lr_scheduler"]["scheduler"], torch.optim.lr_scheduler.StepLR)
+    assert catalog.categories() == []
+    assert catalog.type_coercers() == {}
+
+
+def test_validation_rejects_factories_that_cannot_receive_framework_arguments(tmp_path: Path) -> None:
+    catalog = load_builtin_packages(ComponentCatalog())
+
+    @catalog.registry(Category.HEADS).register("fixed")
+    def fixed(in_features: int) -> LinearHead:
+        return LinearHead(in_features, 2)
+
+    @catalog.registry(Category.TARGETS).register("unnamed")
+    def unnamed(column: str, classes: list[str]) -> LabelEncoder:
+        return LabelEncoder(name="label", column=column, classes=classes)
+
+    @catalog.registry(Category.OPTIMIZERS).register("custom")
+    def custom(parameters: list[nn.Parameter], lr: float) -> torch.optim.SGD:
+        return torch.optim.SGD(parameters, lr=lr)
+
+    config = make_config(tmp_path)
+    config.tasks["label"].head = HeadConfig(target="fixed")
+    with pytest.raises(ConfigError, match=r"tasks\.label\.head.*fixed.*out_features.*framework"):
+        validate_experiment(config, catalog=catalog)
+
+    config = make_config(tmp_path)
+    encoder = config.tasks["label"].target_encoder
+    assert encoder is not None
+    encoder.target = "unnamed"
+    with pytest.raises(ConfigError, match=r"tasks\.label\.target_encoder.*unnamed.*name.*framework"):
+        validate_experiment(config, catalog=catalog)
+
+    config = make_config(tmp_path)
+    config.training.optimizer.target = "custom"
+    with pytest.raises(ConfigError, match=r"training\.optimizer.*custom.*params.*framework"):
+        validate_experiment(config, catalog=catalog)
+
+
+def test_head_can_forward_framework_arguments(tmp_path: Path) -> None:
+    catalog = load_builtin_packages(ComponentCatalog())
+
+    @catalog.registry(Category.HEADS).register("forwarding")
+    def forwarding(**kwargs: int) -> LinearHead:
+        return LinearHead(kwargs["in_features"], kwargs["out_features"])
+
+    config = make_config(tmp_path)
+    config.tasks["label"].head = HeadConfig(target="forwarding", in_features=1)
+    built = build_experiment(config, catalog=catalog)
+    assert built.training_module.model(built.data.example_inputs()).outputs["label"].shape == (1, 2)
+
+
+@pytest.mark.parametrize("section", ["model.projection", "tasks.label.head"])
+def test_reserved_dimensions_are_rejected_before_data_loading(tmp_path: Path, section: str) -> None:
+    config = make_config(tmp_path)
+    config.data.source = ComponentConfig(target="table", path="missing.csv")
+    if section == "model.projection":
+        config.model.projection = ComponentConfig(target="linear", in_features=1, out_features=4)
+        key = "in_features"
+    else:
+        config.tasks["label"].head = HeadConfig(target="linear", out_features=2)
+        key = "out_features"
+    with pytest.raises(ConfigError) as error:
+        build_experiment(config)
+    assert f"{section}.{key}" in str(error.value)
+
+
+def test_metric_accepts_matching_class_count_and_reports_conflict_at_its_path(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    metrics = config.tasks["label"].metrics
+    metrics["accuracy"] = MetricConfig(target="MulticlassAccuracy", num_classes=2)
+    built = build_experiment(config)
+    metric = built.training_module.metrics[Stage.TRAIN]["label"][None]["accuracy"]
+    assert metric.num_classes == 2
+    metrics["accuracy"] = MetricConfig(target="MulticlassAccuracy", num_classes=3)
+    with pytest.raises(ConfigError, match=r"tasks\.label\.metrics\.accuracy\.num_classes.*3.*2"):
+        build_experiment(config)
+
+
 def test_dotted_targets_do_not_add_categories_to_a_local_catalog(tmp_path: Path) -> None:
     catalog = ComponentCatalog()
     catalog.registry(Category.TARGETS, injected_params="name").register("label")(LabelEncoder)
@@ -187,6 +313,19 @@ def test_dotted_targets_do_not_add_categories_to_a_local_catalog(tmp_path: Path)
     build_experiment(config, catalog=catalog)
 
     assert catalog.categories() == categories
+
+
+def test_adamw_keeps_float_learning_rate_for_foreach_step(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.training.optimizer = ComponentConfig(target="AdamW", lr=0.1, foreach=True, weight_decay=0.0)
+    config.training.scheduler = None
+    optimizer = build_experiment(config).training_module.configure_optimizers()
+    assert isinstance(optimizer, torch.optim.AdamW)
+    parameter = optimizer.param_groups[0]["params"][0]
+    before = parameter.detach().clone()
+    parameter.grad = torch.ones_like(parameter)
+    optimizer.step()
+    torch.testing.assert_close(parameter, before - 0.1)
 
 
 def test_build_preserves_local_tensor_conversion(tmp_path: Path) -> None:

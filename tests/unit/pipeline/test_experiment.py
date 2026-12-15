@@ -5,9 +5,10 @@ import math
 from pathlib import Path
 
 import pytest
+import torch
 
 from mlfw.config import ComponentConfig, load_config
-from mlfw.core import ConfigError
+from mlfw.core import ConfigError, DataError
 from mlfw.pipeline import run_experiment
 from unit.pipeline.test_build import make_config
 
@@ -42,6 +43,47 @@ def test_run_with_test_split_uses_fitted_weights_when_checkpoint_saves_nothing(t
     assert math.isfinite(result.metrics["test/loss"])
 
 
+def test_invalid_declaration_preserves_random_state_and_creates_no_run_directory(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.training.optimizer = ComponentConfig(target="SGD", params=[], lr=0.1)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(121)
+        before = torch.get_rng_state()
+        with pytest.raises(ConfigError, match=r"training\.optimizer\.params"):
+            run_experiment(config)
+        assert torch.equal(torch.get_rng_state(), before)
+    assert not config.run.output_dir.exists()
+
+
+def test_failed_retry_preserves_config_and_checkpoint(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.callbacks["checkpoint"] = ComponentConfig(
+        target="ModelCheckpoint", dirpath=config.run.output_dir / "checkpoints", filename="best"
+    )
+    result = run_experiment(config)
+    assert result.best_checkpoint is not None
+    checkpoint = result.best_checkpoint.read_bytes()
+    saved_config = result.run_dir / "config.yaml"
+    original = saved_config.read_bytes()
+    run_log = result.run_dir / "run.log"
+    original_log = run_log.read_bytes()
+    assert load_config(saved_config).training.optimizer.extra_kwargs()["lr"] == 0.05
+
+    config.training.optimizer = ComponentConfig(target="SGD", lr=0.1)
+    config.tasks["label"].lr = 0.1
+    with pytest.raises(ConfigError, match="per-task learning rates"):
+        run_experiment(config)
+    assert saved_config.read_bytes() == original
+    assert run_log.read_bytes() == original_log
+
+    config.tasks["label"].lr = None
+    config.data.source = ComponentConfig(target="table", path=tmp_path / "missing.csv")
+    with pytest.raises(DataError, match="does not exist"):
+        run_experiment(config)
+    assert saved_config.read_bytes() == original
+    assert result.best_checkpoint.read_bytes() == checkpoint
+
+
 def test_run_experiment_resets_logging_handlers_after_completion(tmp_path: Path) -> None:
     before = list(logging.getLogger().handlers)
 
@@ -74,3 +116,4 @@ def test_run_experiment_wraps_invalid_trainer_value_as_config_error(tmp_path: Pa
 
     with pytest.raises(ConfigError, match="Invalid Trainer option"):
         run_experiment(config)
+    assert not (config.run.output_dir / "config.yaml").exists()

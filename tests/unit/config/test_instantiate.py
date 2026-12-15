@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Annotated
 
 import pytest
 from pydantic import ValidationError
@@ -110,6 +111,18 @@ def test_instantiate_applies_injected_type_coercers() -> None:
         coercers={Path: Path},
     )
     assert built == _NeedsPath(location=Path("data/birds.csv"))
+
+
+def test_coercion_requires_one_unambiguous_non_null_type() -> None:
+    @dataclass
+    class Paths:
+        source: str | Path
+        destination: Annotated[Path | None, "optional"]
+
+    registry = Registry[Paths]("paths")
+    registry.register("copy")(Paths)
+    config = ComponentConfig(target="copy", source="raw", destination="processed")
+    assert instantiate(config, registry, coercers={Path: Path}) == Paths("raw", Path("processed"))
 
 
 def test_instantiate_context_passes_only_accepted_parameters(optimizer_registry: Registry[object]) -> None:

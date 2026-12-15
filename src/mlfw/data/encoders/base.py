@@ -142,5 +142,7 @@ def to_contiguous_tensor(value: Any, *, dtype: torch.dtype | None = None) -> tor
     return tensor.to(dtype=dtype) if dtype is not None else tensor
 
 
+TARGET_PARAMS = ("name",)
+
 input_registry: Registry[InputEncoder] = CATALOG.registry(Category.INPUTS)
-target_registry: Registry[TargetEncoder] = CATALOG.registry(Category.TARGETS, injected_params=("name",))
+target_registry: Registry[TargetEncoder] = CATALOG.registry(Category.TARGETS, injected_params=TARGET_PARAMS)

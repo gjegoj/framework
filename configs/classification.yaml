@@ -8,7 +8,11 @@
 # Quick run on local Oxford-IIIT Pet subset:
 #   uv run mlfw train configs/classification.yaml \
 #     data.source.path=data/pet/data.csv data.inputs.image.root_dir=null \
-#     vars.target_column=species data.max_samples=64 vars.epochs=2 'vars.image_size=[64,64]'
+#     vars.target_column=species 'tasks.label.target_encoder.classes=[cat,dog]' \
+#     data.max_samples=64 vars.epochs=2 'vars.image_size=[64,64]'
+#
+# Changing _target_ replaces the component and all its arguments. For example:
+#   uv run mlfw train configs/classification.yaml 'training.optimizer={_target_: SGD, lr: 0.1}'
 
 vars:
   exp_name: image-classification
@@ -22,7 +26,7 @@ vars:
   lr: 0.0003
   seed: 42
 
-run: { name: "${vars.exp_name}", seed: "${vars.seed}", output_dir: "outputs/${vars.exp_name}" }
+run: { name: "${vars.exp_name}", seed: "${vars.seed}", output_dir: "outputs/${run.name}" }
 
 data:
   source: { _target_: table, path: data/mock/data.csv }
@@ -55,6 +59,8 @@ tasks:
   label:
     _target_: classification
     target_encoder: { _target_: label, column: "${vars.target_column}", classes: [red, green, blue] }
+    # A project factory can accept (in_features, out_features) and return a Head.
+    # head: { _target_: project_heads.bias_free }
     metrics:
       accuracy: { _target_: MulticlassAccuracy }
       f1: { _target_: MulticlassF1Score, average: macro }

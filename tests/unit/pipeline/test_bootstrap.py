@@ -123,3 +123,12 @@ def test_shipped_configs_load_and_validate_against_builtin_catalog() -> None:
     load_builtin_packages(catalog)
     for config_path in config_files:
         validate_experiment_components(load_config(config_path), catalog)
+
+
+def test_classification_recipe_follows_run_name_and_replaces_optimizer() -> None:
+    path = Path(__file__).resolve().parents[3] / "configs" / "classification.yaml"
+    overrides = ["run.name=birds", "training.optimizer={_target_: SGD, lr: 0.1}"]
+    config = load_config(path, overrides)
+    assert config.run.output_dir == Path("outputs/birds")
+    assert config.callbacks["checkpoint"].extra_kwargs()["dirpath"] == "outputs/birds/checkpoints"
+    assert config.training.optimizer == ComponentConfig(target="SGD", lr=0.1)

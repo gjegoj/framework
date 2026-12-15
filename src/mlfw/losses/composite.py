@@ -51,14 +51,14 @@ class CompositeLoss(nn.Module):
         total: Tensor | None = None
         components: dict[str, Tensor] = {}
         for name, module in self.losses.items():
-            term_loss: Tensor = module(outputs, targets)
-            if term_loss.ndim != 0:
+            value = module(outputs, targets)
+            if not isinstance(value, Tensor) or value.ndim != 0:
+                actual = f"shape {tuple(value.shape)}" if isinstance(value, Tensor) else type(value).__name__
                 raise ModelError(
-                    f"CompositeLoss: term '{name}' must return a scalar (0D) tensor, "
-                    f"got shape {tuple(term_loss.shape)}.",
+                    f"CompositeLoss: term '{name}' must return a scalar (0D) tensor, got {actual}.",
                 )
-            components[f"loss_{name}"] = term_loss.detach()
-            weighted = term_loss * self.weights[name]
+            components[f"loss_{name}"] = value.detach()
+            weighted = value * self.weights[name]
             total = weighted if total is None else total + weighted
         assert total is not None
         return total, components

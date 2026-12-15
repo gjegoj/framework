@@ -12,6 +12,7 @@ from mlfw.cli import app, create_app
 from mlfw.core import ComponentCatalog
 
 runner = CliRunner()
+CLASSIFICATION = Path(__file__).resolve().parents[2] / "configs" / "classification.yaml"
 
 
 class _SampleAdamW:
@@ -81,6 +82,36 @@ def test_cli_validate_rejects_invalid_schema(
     assert "Config error:" in res.stdout
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        "tasks.label.lr=0.1",
+        "training.precision=16-true",
+        "training.max_epoch=7",
+        "data.loader.num_worker=2",
+        "training.optimizer.params=[]",
+        "training.scheduler.optimizer=AdamW",
+        "tasks.label.target_encoder.name=other",
+        "tasks.label.target_info=other",
+    ],
+)
+def test_validate_reports_invalid_option_before_loading_data(override: str) -> None:
+    result = runner.invoke(app, ["validate", str(CLASSIFICATION), "data.source.path=missing.csv", override])
+    assert result.exit_code == 1
+    assert override.partition("=")[0] in result.stdout
+
+
+def test_validate_accepts_native_options_without_reading_data() -> None:
+    overrides = [
+        "data.source.path=missing.csv",
+        "training.limit_train_batches=1",
+        "data.loader.persistent_workers=true",
+    ]
+    result = runner.invoke(app, ["validate", str(CLASSIFICATION), *overrides])
+    assert result.exit_code == 0
+    assert "signatures" in result.stdout
+
+
 def test_cli_validate_rejects_invalid_component_parameters(
     isolated_cli: typer.Typer,
     write_yaml: Callable[[str, str], Path],
@@ -111,7 +142,7 @@ training:
     )
     res = runner.invoke(isolated_cli, ["validate", str(bad_component_path)])
     assert res.exit_code == 1
-    assert "[transforms.train]" in res.stdout
+    assert "[transforms.train.steps[0]]" in res.stdout
     assert "Resize" in res.stdout
     assert "height" in res.stdout
 
@@ -148,6 +179,33 @@ def test_cli_inspect_native_albumentations_transform() -> None:
     assert "brightness_range" in res.stdout
 
 
+@pytest.mark.parametrize(
+    ("category", "component", "parameter", "source"),
+    [
+        ("targets", "label", "name", "<framework>"),
+        ("optimizers", "SGD", "params", "<framework>"),
+        ("metrics", "MulticlassAccuracy", "num_classes", "<from task>"),
+        ("heads", "linear", "in_features", "<inferred>"),
+        ("tasks", "classification", "weight", "1.0"),
+    ],
+)
+def test_inspect_distinguishes_framework_arguments_from_user_options(
+    category: str, component: str, parameter: str, source: str
+) -> None:
+    result = runner.invoke(app, ["inspect", category, component], env={"COLUMNS": "140"})
+    assert result.exit_code == 0
+    row = next(line for line in result.stdout.splitlines() if parameter in line)
+    assert source in row
+
+
+def test_inspect_preserves_metric_choices_and_optional_types() -> None:
+    result = runner.invoke(app, ["inspect", "metrics", "MulticlassAccuracy"], env={"COLUMNS": "160"})
+    assert result.exit_code == 0
+    assert "'weighted'" in result.stdout
+    assert "'samplewise'" in result.stdout
+    assert "Optional[int]" in result.stdout
+
+
 def test_cli_schema_writes_json_file(isolated_cli: typer.Typer, tmp_path: Path) -> None:
     out_file = tmp_path / "schema.json"
     res = runner.invoke(isolated_cli, ["schema", "--output", str(out_file)])
@@ -155,6 +213,9 @@ def test_cli_schema_writes_json_file(isolated_cli: typer.Typer, tmp_path: Path) 
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert "tasks" in written["properties"]
     assert "training" in written["properties"]
+    description = written["$defs"]["TaskConfig"]["properties"]["lr"]["description"]
+    assert "unsupported" in description.lower()
+    assert "training.optimizer.lr" in description
 
 
 def test_cli_unimplemented_export_exits_with_code_2(isolated_cli: typer.Typer, tmp_path: Path) -> None:
