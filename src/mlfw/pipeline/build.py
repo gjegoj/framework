@@ -224,9 +224,9 @@ def _instantiate_loss(
     catalog: ComponentCatalog,
     *,
     path: str,
-    loss_context: Mapping[str, Any],
+    loss_kwargs: Mapping[str, Any],
 ) -> nn.Module:
-    context = _task_context(loss_config, loss_context, path)
+    context = _task_context(loss_config, loss_kwargs, path)
     try:
         built = instantiate(loss_config, catalog.lookup(Category.LOSSES), context=context)
     except ConfigError as exc:
@@ -245,13 +245,13 @@ def _build_task_loss(
     catalog: ComponentCatalog,
     *,
     task_name: str,
-    loss_context: Mapping[str, Any],
+    loss_kwargs: Mapping[str, Any],
 ) -> nn.Module:
     path = f"tasks.{task_name}.loss"
     if isinstance(declared, ComponentConfig):
-        return _instantiate_loss(declared, catalog, path=path, loss_context=loss_context)
+        return _instantiate_loss(declared, catalog, path=path, loss_kwargs=loss_kwargs)
     children = {
-        term_name: _instantiate_loss(term_config, catalog, path=f"{path}.{term_name}", loss_context=loss_context)
+        term_name: _instantiate_loss(term_config, catalog, path=f"{path}.{term_name}", loss_kwargs=loss_kwargs)
         for term_name, term_config in declared.items()
     }
     weights = {term_name: term_config.loss_weight for term_name, term_config in declared.items()}
@@ -265,13 +265,13 @@ def _build_task_metrics(
     catalog: ComponentCatalog,
 ) -> dict[str | None, dict[str, Any]]:
     metric_registry = catalog.lookup(Category.METRICS)
-    contexts: dict[str | None, dict[str, Any]] = {}
+    kwargs_by_view: dict[str | None, dict[str, Any]] = {}
     built: dict[str | None, dict[str, Any]] = {}
     for metric_name, metric_config in declared.items():
         view = metric_config.view
-        if view not in contexts:
-            contexts[view] = task.metric_context(view=view)
-        context = _task_context(metric_config, contexts[view], f"tasks.{task.name}.metrics.{metric_name}")
+        if view not in kwargs_by_view:
+            kwargs_by_view[view] = task.metric_kwargs(view=view)
+        context = _task_context(metric_config, kwargs_by_view[view], f"tasks.{task.name}.metrics.{metric_name}")
         built.setdefault(view, {})[metric_name] = instantiate(metric_config, metric_registry, context=context)
     return built
 
@@ -300,7 +300,7 @@ def _build_tasks(
     views: int,
 ) -> tuple[dict[str, Task], dict[str, TensorInfo], dict[str, dict[str | None, dict[str, Any]]]]:
     tasks: dict[str, Task] = {}
-    predictions: dict[str, TensorInfo] = {}
+    task_outputs: dict[str, TensorInfo] = {}
     metrics: dict[str, dict[str | None, dict[str, Any]]] = {}
     names = config.model.grouped_inputs
     group_size = len(names) if names is not None else views
@@ -318,12 +318,12 @@ def _build_tasks(
             if config.model.projection and head and head.source not in (None, FeatureKey.EMBEDDING):
                 raise ConfigError(f"Task '{task_name}' must read 'embedding' when using model.projection.")
             if task_config.loss is None:
-                raise ConfigError(f"{task.context} requires an explicit loss.")
+                raise ConfigError(f"Task '{task_name}' requires an explicit loss.")
 
-        predictions[task_name] = task.prediction_info
+        task_outputs[task_name] = task.output_info
         loss = None
         if task_config.loss is not None:
-            loss = _build_task_loss(task_config.loss, catalog, task_name=task_name, loss_context=task.loss_context())
+            loss = _build_task_loss(task_config.loss, catalog, task_name=task_name, loss_kwargs=task.loss_kwargs())
         task.set_loss(loss)
         if getattr(task.loss, "uses_in_batch_negatives", False):
             _validate_in_batch_negatives(config, prepared)
@@ -331,7 +331,7 @@ def _build_tasks(
         if task_config.metrics:
             metrics[task_name] = _build_task_metrics(task_config.metrics, task=task, catalog=catalog)
 
-    return tasks, predictions, metrics
+    return tasks, task_outputs, metrics
 
 
 def _probe_feature_info(
@@ -362,26 +362,26 @@ def _attach_heads(
     config: ExperimentConfig,
     catalog: ComponentCatalog,
     data: TrainingData,
-    predictions: Mapping[str, TensorInfo],
+    task_outputs: Mapping[str, TensorInfo],
 ) -> None:
     known: dict[str, TensorInfo | None] = dict(model.available_features)
     head_plans = []
     sources_to_probe: dict[str, str] = {}
-    for task_name, prediction in predictions.items():
+    for task_name, output_info in task_outputs.items():
         head_config = config.tasks[task_name].head
-        default_source = FeatureKey.DECODER if prediction.layout == Layout.SPATIAL else FeatureKey.EMBEDDING
+        default_source = FeatureKey.DECODER if output_info.layout == Layout.SPATIAL else FeatureKey.EMBEDDING
         source = (head_config.source if head_config else None) or default_source
         if source not in known:
             raise ConfigError(f"Task '{task_name}' reads unknown feature '{source}'. Available: {sorted(known)}.")
         provided = head_config.in_features if head_config else None
         if known[source] is None and provided is None:
             sources_to_probe.setdefault(source, task_name)
-        head_plans.append((task_name, prediction, head_config, source, provided))
+        head_plans.append((task_name, output_info, head_config, source, provided))
 
     if sources_to_probe:
         known.update(_probe_feature_info(model, data.example_inputs, sources_to_probe))
 
-    for task_name, prediction, head_config, source, provided in head_plans:
+    for task_name, output_info, head_config, source, provided in head_plans:
         feature = known[source]
         if feature is not None and provided is not None and provided != feature.channels:
             raise ConfigError(
@@ -392,18 +392,18 @@ def _attach_heads(
         if in_features is None:
             raise ConfigError(f"Task '{task_name}' requires explicit in_features for '{source}'.")
         if head_config is None:
-            head = model.default_head(source, prediction, in_features)
+            head = model.default_head(source, output_info, in_features)
         else:
             head = instantiate(
                 head_config,
                 catalog.lookup(Category.HEADS),
                 in_features=in_features,
-                out_features=prediction.channels,
+                out_features=output_info.channels,
             )
         if not isinstance(head, Head):
             raise ConfigError(f"Task '{task_name}' must build an mlfw.models.Head.")
         try:
-            head.validate_layout(feature, prediction)
+            head.validate_layout(feature, output_info)
         except ConfigError as exc:
             raise ConfigError(f"Task '{task_name}', feature '{source}': {exc}") from exc
         model.add_head(
@@ -419,7 +419,7 @@ def _build_model(
     config: ExperimentConfig,
     catalog: ComponentCatalog,
     data: TrainingData,
-    predictions: Mapping[str, TensorInfo],
+    task_outputs: Mapping[str, TensorInfo],
     views: int,
 ) -> Model:
     model: Model = instantiate(config.model, catalog.lookup(Category.MODELS))
@@ -443,7 +443,7 @@ def _build_model(
             raise ConfigError("model.projection.out_features must be a positive integer.")
         projection = instantiate(declared, catalog.lookup(Category.PROJECTIONS), in_features=pooled.channels)
     model.configure_features(config.model.features, projection)
-    _attach_heads(model, config, catalog, data, predictions)
+    _attach_heads(model, config, catalog, data, task_outputs)
     return model
 
 
@@ -502,14 +502,14 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | No
 def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> BuiltExperiment:
     """Build the components after declaration checks and any run-specific seeding."""
     prepared, views = _build_data(config, catalog)
-    tasks, predictions, metrics = _build_tasks(config, catalog, prepared, views)
+    tasks, task_outputs, metrics = _build_tasks(config, catalog, prepared, views)
     data = TrainingData(
         prepared.datasets,
         info=prepared.info,
         train_sampler=prepared.train_sampler,
         **config.data.loader.dataloader_kwargs(),
     )
-    model = _build_model(config, catalog, data, predictions, views)
+    model = _build_model(config, catalog, data, task_outputs, views)
     _validate_head_loss_pairs(model, tasks)
     optimizer_factory, scheduler_factory = _build_optimization(config, catalog)
 

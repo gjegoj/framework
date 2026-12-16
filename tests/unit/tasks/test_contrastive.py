@@ -8,7 +8,18 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from mlfw.core import Batch, ConfigError, Geometry, Layout, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
+from mlfw.core import (
+    Batch,
+    ConfigError,
+    DataError,
+    Geometry,
+    Layout,
+    ModelError,
+    ModelOutput,
+    Stage,
+    TargetInfo,
+    TensorInfo,
+)
 from mlfw.losses import (
     CompositeLoss,
     ContrastiveLoss,
@@ -66,12 +77,12 @@ def test_contrastive_rejects_even_an_encoder_without_class_or_shape_metadata() -
         ContrastiveTask(TargetInfo("appearance"), embedding_dim=2)
 
 
-def test_contrastive_task_is_registered_and_reports_global_prediction_info() -> None:
+def test_contrastive_task_is_registered_and_reports_global_output_info() -> None:
     assert task_registry.get("contrastive") is ContrastiveTask
     task = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=128)
     task.set_loss(NTXentLoss(temperature=0.1))
 
-    assert task.prediction_info == TensorInfo(Layout.GLOBAL, 128)
+    assert task.output_info == TensorInfo(Layout.GLOBAL, 128)
     assert task.metric_inputs(ModelOutput(outputs={}), _empty_target_batch(2), Stage.VAL) is None
     with pytest.raises(ConfigError, match="no named metric views"):
         task.metric_inputs(ModelOutput(outputs={}), _empty_target_batch(2), Stage.VAL, view="bins")
@@ -128,8 +139,8 @@ def test_contrastive_task_two_view_matches_direct_loss_and_supports_switching() 
     nt_routed.resolve_inputs(group_size=2, named=False)
     nt_routed.set_loss(NTXentLoss(temperature=1.0))
 
-    res_direct = nt_task.compute(output, batch, Stage.TRAIN)
-    res_routed = nt_routed.compute(output, batch, Stage.TRAIN)
+    res_direct = nt_task.compute_loss(output, batch, Stage.TRAIN)
+    res_routed = nt_routed.compute_loss(output, batch, Stage.TRAIN)
     torch.testing.assert_close(res_direct.loss, res_routed.loss, rtol=0.0, atol=0.0)
     torch.testing.assert_close(
         res_direct.loss,
@@ -140,7 +151,7 @@ def test_contrastive_task_two_view_matches_direct_loss_and_supports_switching() 
 
     # Switch cleanly to InfoNCELoss on the same task instance.
     nt_task.set_loss(InfoNCELoss(temperature=1.0))
-    res_info = nt_task.compute(output, batch, Stage.TRAIN)
+    res_info = nt_task.compute_loss(output, batch, Stage.TRAIN)
     torch.testing.assert_close(
         res_info.loss,
         InfoNCELoss(temperature=1.0)(torch.eye(2), torch.eye(2)),
@@ -172,14 +183,14 @@ def test_contrastive_task_triplet_matches_exact_values_distance_parity_and_gradi
     task = ContrastiveTask(TargetInfo("similarity", has_target=False), embedding_dim=2)
     task.set_loss(TripletMarginLoss(margin=1.0))
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
-        result = task.compute(output, batch, Stage.TRAIN)
+        result = task.compute_loss(output, batch, Stage.TRAIN)
 
     assert result.loss.ndim == 0 and result.loss.dtype is torch.float32
     assert result.loss.item() == pytest.approx(1.0, rel=1e-5)
 
     # An explicit Euclidean distance with eps=0 gives the same mean.
     task.set_loss(TripletMarginLoss(distance_function=nn.PairwiseDistance(p=2, eps=0.0), margin=1.0))
-    parity_result = task.compute(output, batch, Stage.VAL)
+    parity_result = task.compute_loss(output, batch, Stage.VAL)
     assert parity_result.loss.item() == pytest.approx(1.0, rel=1e-5)
 
     # Non-collinear active triplet sends finite nonzero gradients to anchor, positive, and negative.
@@ -189,7 +200,7 @@ def test_contrastive_task_triplet_matches_exact_values_distance_parity_and_gradi
         requires_grad=True,
     )
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
-        grad_result = task.compute(
+        grad_result = task.compute_loss(
             ModelOutput(outputs={"similarity": nondegenerate.unsqueeze(0)}),
             _empty_target_batch(1),
             Stage.TRAIN,
@@ -205,7 +216,7 @@ def test_contrastive_task_triplet_allows_single_row_and_1d_embeddings() -> None:
     task = ContrastiveTask(TargetInfo("similarity", has_target=False), embedding_dim=1)
     task.set_loss(TripletMarginLoss(margin=1.0))
     flat = torch.tensor([[0.0], [2.0], [1.0]])
-    result = task.compute(
+    result = task.compute_loss(
         ModelOutput(outputs={"similarity": flat.view(-1, 3, task.embedding_dim)}), _empty_target_batch(1), Stage.VAL
     )
     assert result.loss.ndim == 0
@@ -217,7 +228,7 @@ def test_contrastive_task_deferred_loss_and_failed_replacement_semantics() -> No
     with pytest.raises(ConfigError, match=r"appearance.*explicit loss"):
         task.set_loss()
     with pytest.raises(ConfigError, match=r"appearance.*set_loss"):
-        task.compute(ModelOutput(outputs={"appearance": torch.randn(4, 4)}), _empty_target_batch(2), Stage.TRAIN)
+        task.compute_loss(ModelOutput(outputs={"appearance": torch.randn(4, 4)}), _empty_target_batch(2), Stage.TRAIN)
 
     original = NTXentLoss(temperature=0.1)
     task.set_loss(original)
@@ -233,17 +244,17 @@ def test_before_routing_loss_does_not_fix_group_size_and_actual_count_is_checked
     task.set_loss(TripletMarginLoss())
     pair = ModelOutput(outputs={"pair": torch.ones(2, 2, 2)})
     with pytest.raises(ModelError, match="three"):
-        task.compute(pair, _empty_target_batch(2), Stage.TRAIN)
+        task.compute_loss(pair, _empty_target_batch(2), Stage.TRAIN)
     task.set_loss(InfoNCELoss(1.0))
     with pytest.raises(ModelError, match="two"):
-        task.compute(ModelOutput(outputs={"pair": torch.ones(2, 3, 2)}), _empty_target_batch(2), Stage.TRAIN)
+        task.compute_loss(ModelOutput(outputs={"pair": torch.ones(2, 3, 2)}), _empty_target_batch(2), Stage.TRAIN)
 
 
 def test_project_loss_allows_one_scalar_pair_with_exact_gradients() -> None:
     task = ContrastiveTask(TargetInfo("pair", has_target=False), embedding_dim=1)
     task.set_loss(PairMSE())
     values = torch.tensor([[[2.0], [1.0]]], requires_grad=True)
-    loss = task.compute(ModelOutput(outputs={"pair": values}), _empty_target_batch(1), Stage.TRAIN).loss
+    loss = task.compute_loss(ModelOutput(outputs={"pair": values}), _empty_target_batch(1), Stage.TRAIN).loss
     assert loss.item() == 1.0
     loss.backward()
     torch.testing.assert_close(values.grad, torch.tensor([[[2.0], [-2.0]]]))
@@ -267,7 +278,7 @@ def test_custom_distance_remains_trainable_under_original_module_path() -> None:
     native = nn.TripletMarginWithDistanceLoss(distance_function=Distance())
     loss.load_state_dict(native.state_dict(), strict=True)
     native.load_state_dict(loss.state_dict(), strict=True)
-    task.compute(
+    task.compute_loss(
         ModelOutput(outputs={"trip": torch.tensor([[[0.0], [2.0], [1.0]]])}), _empty_target_batch(1), Stage.TRAIN
     ).loss.backward()
     torch.testing.assert_close(distance.scale.grad, torch.tensor(1.0))
@@ -276,12 +287,14 @@ def test_custom_distance_remains_trainable_under_original_module_path() -> None:
 def test_contrastive_task_supports_custom_embedding_loss_and_enforces_scalar_output() -> None:
     task = ContrastiveTask(TargetInfo("custom", has_target=False), embedding_dim=3)
     task.set_loss(PairMSE())
-    result = task.compute(ModelOutput(outputs={"custom": torch.randn(2, 2, 3)}), _empty_target_batch(2), Stage.TRAIN)
+    result = task.compute_loss(
+        ModelOutput(outputs={"custom": torch.randn(2, 2, 3)}), _empty_target_batch(2), Stage.TRAIN
+    )
     assert result.loss.ndim == 0
 
     task.set_loss(_VectorEmbeddingLoss())
     with pytest.raises(ModelError, match="scalar"):
-        task.compute(ModelOutput(outputs={"custom": torch.randn(2, 2, 3)}), _empty_target_batch(2), Stage.TRAIN)
+        task.compute_loss(ModelOutput(outputs={"custom": torch.randn(2, 2, 3)}), _empty_target_batch(2), Stage.TRAIN)
 
 
 @pytest.mark.parametrize("embedding_dim", [0, -1, True])
@@ -321,7 +334,9 @@ def test_custom_triplet_receives_ordered_fp32_embeddings_under_autocast() -> Non
     task.set_loss(TripletDifference())
     vectors = torch.tensor([[1.0], [60000.0], [3.0]], dtype=torch.float16, requires_grad=True)
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
-        result = task.compute(ModelOutput(outputs={"trip": vectors.unsqueeze(0)}), _empty_target_batch(1), Stage.TRAIN)
+        result = task.compute_loss(
+            ModelOutput(outputs={"trip": vectors.unsqueeze(0)}), _empty_target_batch(1), Stage.TRAIN
+        )
     assert result.loss.dtype == torch.float32
     assert result.loss.item() == 119998.0
     result.loss.backward()
@@ -351,17 +366,28 @@ def test_contrastive_task_rejects_incompatible_or_invalid_losses(bad_loss: nn.Mo
         ContrastiveTask(TargetInfo("bad", has_target=False), embedding_dim=4).set_loss(bad_loss)
 
 
+def test_contrastive_rejects_only_its_own_target() -> None:
+    task = ContrastiveTask(TargetInfo("pair", has_target=False), embedding_dim=1)
+    task.set_loss(PairMSE())
+    output = ModelOutput({"pair": torch.tensor([[[1.0], [3.0]]])})
+    batch = Batch({}, size=1, targets={"extra": torch.tensor([0])})
+    assert task.compute_loss(output, batch, Stage.TRAIN).loss.item() == 4.0
+    batch.targets["pair"] = torch.tensor([1])
+    with pytest.raises(DataError, match=r"pair.*unexpected"):
+        task.compute_loss(output, batch, Stage.TRAIN)
+
+
 def test_contrastive_task_rejects_invalid_head_output_shapes_with_model_error() -> None:
     task = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=4)
     task.set_loss(NTXentLoss(temperature=0.1))
     batch = _empty_target_batch(2)
 
     with pytest.raises(ModelError, match="missing model output"):
-        task.compute(ModelOutput(outputs={}), batch, Stage.TRAIN)
+        task.compute_loss(ModelOutput(outputs={}), batch, Stage.TRAIN)
     with pytest.raises(ModelError, match="shape"):
-        task.compute(ModelOutput(outputs={"appearance": torch.randn(2, 4)}), batch, Stage.TRAIN)
+        task.compute_loss(ModelOutput(outputs={"appearance": torch.randn(2, 4)}), batch, Stage.TRAIN)
     with pytest.raises(ModelError, match="floating-point"):
-        task.compute(ModelOutput(outputs={"appearance": torch.ones(4, 4, dtype=torch.int64)}), batch, Stage.TRAIN)
+        task.compute_loss(ModelOutput(outputs={"appearance": torch.ones(4, 4, dtype=torch.int64)}), batch, Stage.TRAIN)
 
 
 @pytest.mark.parametrize(
@@ -422,4 +448,4 @@ def test_project_loss_returning_python_number_reports_task_and_type() -> None:
     task = ContrastiveTask(TargetInfo("appearance", has_target=False), embedding_dim=2)
     task.set_loss(DetachedLoss())
     with pytest.raises(ModelError, match=r"appearance.*DetachedLoss.*scalar.*float"):
-        task.compute(ModelOutput(outputs={"appearance": torch.ones(2, 2, 2)}), _empty_target_batch(2), Stage.TRAIN)
+        task.compute_loss(ModelOutput(outputs={"appearance": torch.ones(2, 2, 2)}), _empty_target_batch(2), Stage.TRAIN)

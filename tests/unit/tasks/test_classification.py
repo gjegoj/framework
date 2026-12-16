@@ -6,7 +6,7 @@ from typing import Literal
 import pytest
 import torch
 from torch import nn
-from torchmetrics.classification import BinaryAccuracy, MultilabelAccuracy
+from torchmetrics.classification import BinaryAccuracy, BinaryAUROC, MulticlassAUROC, MultilabelAccuracy
 
 from mlfw.core import (
     CATALOG,
@@ -22,7 +22,62 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.losses import CompositeLoss, FocalLoss
-from mlfw.tasks import BinaryClassificationTask, ClassificationTask, MultilabelTask
+from mlfw.tasks import (
+    BinaryClassificationTask,
+    BinarySegmentationTask,
+    BinnedRegressionTask,
+    ClassificationTask,
+    MultilabelTask,
+    SegmentationTask,
+    Task,
+)
+
+
+@pytest.mark.parametrize(
+    ("task", "view"),
+    [
+        (ClassificationTask(TargetInfo("label", classes=("a", "b"))), None),
+        (SegmentationTask(TargetInfo("label", classes=("a", "b"), geometry=Geometry.MASK)), None),
+        (BinnedRegressionTask(TargetInfo("label", num_outputs=1, value_range=(0, 1)), num_bins=2), "bins"),
+    ],
+)
+def test_multiclass_metrics_receive_probabilities_independent_of_batch_size(task: Task, view: str | None) -> None:
+    # Only the first two rows would be mistaken for probabilities by TorchMetrics.
+    logits = torch.tensor([[0.8, 0.7], [0.1, 0.5], [2, 1.5], [1.5, 2]], dtype=torch.float16)
+    labels = torch.tensor([0, 1, 0, 1])
+    if isinstance(task, SegmentationTask):
+        logits, labels = logits[:, :, None, None], labels[:, None, None]
+    for batch_size in (4, 2):
+        auc = MulticlassAUROC(num_classes=2)
+        for output, target in zip(logits.split(batch_size), labels.split(batch_size), strict=True):
+            batch = Batch(inputs={}, size=batch_size, targets={"label": target.float() if view == "bins" else target})
+            pair = task.metric_inputs(ModelOutput({"label": output}), batch, Stage.VAL, view=view)
+            assert pair is not None
+            torch.testing.assert_close(pair[0], output.float().softmax(dim=1))
+            torch.testing.assert_close(pair[1], target)
+            auc.update(*pair)
+        assert auc.compute().item() == 1.0
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "task",
+    [
+        BinaryClassificationTask(TargetInfo("label", classes=("a", "b"))),
+        MultilabelTask(TargetInfo("label", classes=("a", "b"), num_outputs=2)),
+        BinarySegmentationTask(TargetInfo("label", classes=("a", "b"), geometry=Geometry.MASK)),
+    ],
+)
+def test_sigmoid_preserves_the_order_of_confident_predictions(task: Task, dtype: torch.dtype) -> None:
+    logits = torch.tensor([9.0, 8.5, 10.0, 8.75], dtype=dtype)
+    if isinstance(task, BinarySegmentationTask):
+        logits = logits.reshape(1, 1, 2, 2)
+    else:
+        logits = logits.reshape(-1, task.output_info.channels)
+    with torch.autocast("cpu", dtype=dtype):
+        probabilities = task.predict(logits)
+    assert BinaryAUROC()(probabilities.flatten(), torch.tensor([1, 0, 1, 0])).item() == 1.0
+    torch.testing.assert_close(probabilities, logits.float().sigmoid())
 
 
 def test_classification_task_derives_head_width_and_uses_cross_entropy_with_ignore_index() -> None:
@@ -32,13 +87,13 @@ def test_classification_task_derives_head_width_and_uses_cross_entropy_with_igno
     outputs = {"breed": torch.tensor([[2.0, 0.0, -1.0], [0.0, 3.0, 1.0], [5.0, 0.0, 0.0]], requires_grad=True)}
     targets = torch.tensor([0, 1, -100])
 
-    result = task.compute(
+    result = task.compute_loss(
         ModelOutput(outputs=outputs), Batch(inputs={}, size=3, targets={"breed": targets}), Stage.TRAIN
     )
 
-    assert task.prediction_info == TensorInfo(layout=Layout.GLOBAL, channels=3)
-    assert task.metric_context() == {"num_classes": 3, "ignore_index": -100}
-    assert task.loss_context() == {"ignore_index": -100, "num_classes": 3, "mode": "multiclass"}
+    assert task.output_info == TensorInfo(layout=Layout.GLOBAL, channels=3)
+    assert task.metric_kwargs() == {"num_classes": 3, "ignore_index": -100}
+    assert task.loss_kwargs() == {"ignore_index": -100, "num_classes": 3, "mode": "multiclass"}
     assert torch.allclose(result.loss, nn.CrossEntropyLoss(ignore_index=-100)(outputs["breed"], targets))
     assert result.loss.requires_grad
     assert CATALOG.registry("tasks").get("classification") is ClassificationTask
@@ -49,7 +104,27 @@ def test_classification_requires_the_declared_channel_count() -> None:
     task.set_loss()
     batch = Batch(inputs={}, size=2, targets={"species": torch.tensor([0, 1])})
     with pytest.raises(ModelError, match=r"species.*\(B, 2\).*\(2, 3\)"):
-        task.compute(ModelOutput(outputs={"species": torch.zeros(2, 3)}), batch, Stage.TRAIN)
+        task.compute_loss(ModelOutput(outputs={"species": torch.zeros(2, 3)}), batch, Stage.TRAIN)
+
+
+@pytest.mark.parametrize("output", [torch.zeros(2, 2), torch.ones(3, 2, dtype=torch.long)])
+def test_classification_checks_batch_size_and_floating_output(output: torch.Tensor) -> None:
+    task = ClassificationTask(TargetInfo("species", classes=("cat", "dog")))
+    task.set_loss()
+    batch = Batch({}, size=3, targets={"species": torch.zeros(len(output), dtype=torch.long)})
+    for evaluate in (task.compute_loss, task.metric_inputs):
+        with pytest.raises(ModelError, match=r"species.*(batch size 3|floating-point)"):
+            evaluate(ModelOutput({"species": output}), batch, Stage.VAL)
+
+
+@pytest.mark.parametrize("labels", [torch.tensor([0]), torch.tensor(1), torch.tensor([0.0, 1.0]), torch.ones(2, 3)])
+def test_classification_rejects_malformed_indices_and_soft_labels(labels: torch.Tensor) -> None:
+    task = ClassificationTask(TargetInfo("species", classes=("cat", "dog")))
+    task.set_loss()
+    batch = Batch({}, size=2, targets={"species": labels})
+    for evaluate in (task.compute_loss, task.metric_inputs):
+        with pytest.raises(DataError, match=r"species.*target"):
+            evaluate(ModelOutput({"species": torch.zeros(2, 2)}), batch, Stage.VAL)
 
 
 def test_missing_supervision_fails_for_loss_but_skips_metric_updates() -> None:
@@ -59,9 +134,9 @@ def test_missing_supervision_fails_for_loss_but_skips_metric_updates() -> None:
     output = ModelOutput(outputs={"species": torch.zeros(1, 2)})
     missing = ModelOutput(outputs={})
     with pytest.raises(ModelError, match=r"species.*missing model output"):
-        task.compute(missing, batch, Stage.TRAIN)
+        task.compute_loss(missing, batch, Stage.TRAIN)
     with pytest.raises(DataError, match=r"species.*missing target"):
-        task.compute(output, batch, Stage.TRAIN)
+        task.compute_loss(output, batch, Stage.TRAIN)
     assert task.metric_inputs(output, batch, Stage.VAL) is None
     assert task.metric_inputs(missing, batch, Stage.VAL) is None
 
@@ -71,7 +146,7 @@ def test_classification_task_handles_all_ignored_batch_without_nan() -> None:
     task = ClassificationTask(info)
     task.set_loss()
     logits = torch.tensor([[1.0, -1.0], [0.5, 0.2]], requires_grad=True)
-    result = task.compute(
+    result = task.compute_loss(
         ModelOutput(outputs={"breed": logits}),
         Batch(inputs={}, size=2, targets={"breed": torch.tensor([255, 255])}),
         Stage.TRAIN,
@@ -131,7 +206,7 @@ def test_classification_task_metric_inputs_handles_soft_targets_and_predict() ->
         Stage.TRAIN,
     )
     assert pair is not None
-    assert torch.equal(pair[0], logits[:2])
+    torch.testing.assert_close(pair[0], logits[:2].softmax(dim=1), rtol=0, atol=0)
     assert pair[1].tolist() == [2, 0]
 
     # All-zeroed soft batch skips metric update cleanly.
@@ -152,12 +227,12 @@ def test_classification_task_logs_composite_loss_components() -> None:
         ),
     )
     logits = torch.tensor([[1.5, -0.5], [-0.2, 0.8]], requires_grad=True)
-    result = task.compute(
+    result = task.compute_loss(
         ModelOutput(outputs={"breed": logits}),
         Batch(inputs={}, size=2, targets={"breed": torch.tensor([0, 1])}),
         Stage.TRAIN,
     )
-    assert set(result.metrics) == {"loss_ce", "loss_focal"}
+    assert set(result.logs) == {"loss_ce", "loss_focal"}
     assert result.loss.requires_grad
 
 
@@ -169,7 +244,7 @@ def test_classification_task_soft_targets_work_with_custom_ignore_index_and_excl
     # Row 2 was zeroed by MixUp/CutMix because it touched ignore_index=255.
     soft = torch.tensor([[0.8, 0.2, 0.0], [0.1, 0.9, 0.0], [0.0, 0.0, 0.0]])
 
-    result = task.compute(
+    result = task.compute_loss(
         ModelOutput(outputs={"breed": logits}), Batch(inputs={}, size=3, targets={"breed": soft}), Stage.TRAIN
     )
     expected = nn.CrossEntropyLoss()(logits[:2], soft[:2])
@@ -216,10 +291,28 @@ def test_soft_targets_preserve_small_gradients_under_autocast(
     logits = torch.zeros_like(expected, dtype=dtype, requires_grad=True)
     batch = Batch(inputs={}, size=1, targets={"label": target})
     with torch.autocast("cpu", dtype=dtype):
-        result = task.compute(ModelOutput(outputs={"label": logits}), batch, Stage.TRAIN)
+        result = task.compute_loss(ModelOutput(outputs={"label": logits}), batch, Stage.TRAIN)
     result.loss.backward()
 
     torch.testing.assert_close(logits.grad, expected.to(dtype), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_binary_metrics_threshold_probabilities_without_truncation(shape: tuple[int, ...]) -> None:
+    task = BinaryClassificationTask(TargetInfo("defect", classes=("ok", "bad")))
+    batch = Batch({}, size=3, targets={"defect": torch.tensor([0.8, 0.2, 0.5]).reshape(shape)})
+    pair = task.metric_inputs(ModelOutput({"defect": torch.zeros(3, 1)}), batch, Stage.VAL)
+    assert pair is not None
+    torch.testing.assert_close(pair[1], torch.tensor([1, 0, 1]))
+
+
+def test_binary_classification_rejects_two_columns_of_hard_labels() -> None:
+    task = BinaryClassificationTask(TargetInfo("defect", classes=("ok", "bad")))
+    task.set_loss()
+    batch = Batch({}, size=2, targets={"defect": torch.eye(2, dtype=torch.long)})
+    for evaluate in (task.compute_loss, task.metric_inputs):
+        with pytest.raises(DataError, match=r"defect.*target"):
+            evaluate(ModelOutput({"defect": torch.zeros(2, 1)}), batch, Stage.VAL)
 
 
 def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
@@ -228,22 +321,22 @@ def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
     task.set_loss()
 
     assert CATALOG.registry("tasks").get("binary_classification") is BinaryClassificationTask
-    assert task.prediction_info == TensorInfo(layout=Layout.GLOBAL, channels=1)
-    assert task.loss_context() == {"ignore_index": 255, "num_classes": 2, "mode": "binary"}
-    assert task.metric_context() == {"ignore_index": 255}
+    assert task.output_info == TensorInfo(layout=Layout.GLOBAL, channels=1)
+    assert task.loss_kwargs() == {"ignore_index": 255, "num_classes": 2, "mode": "binary"}
+    assert task.metric_kwargs() == {"ignore_index": 255}
 
     logits = torch.tensor([[2.0], [-2.0], [5.0]], requires_grad=True)
     targets = torch.tensor([1, 0, 255])
     batch = Batch(inputs={}, size=3, targets={"defect": targets}).to("cpu")
-    result = task.compute(ModelOutput(outputs={"defect": logits}), batch, Stage.TRAIN)
+    result = task.compute_loss(ModelOutput(outputs={"defect": logits}), batch, Stage.TRAIN)
     expected = nn.BCEWithLogitsLoss()(logits[:2], torch.tensor([[1.0], [0.0]]))
     assert torch.isclose(result.loss, expected)
     result.loss.backward()
     assert logits.grad is not None
     assert logits.grad[2].item() == 0.0
 
-    # Real BinaryAccuracy metric receives metric_context + metric_inputs cleanly.
-    metric = BinaryAccuracy(**task.metric_context())
+    # Real BinaryAccuracy metric receives metric_kwargs + metric_inputs cleanly.
+    metric = BinaryAccuracy(**task.metric_kwargs())
     pair = task.metric_inputs(
         ModelOutput(outputs={"defect": logits}), Batch(inputs={}, size=3, targets={"defect": targets}), Stage.VAL
     )
@@ -269,7 +362,7 @@ def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
         Stage.VAL,
     )
     assert small_pair is not None
-    acc_small = BinaryAccuracy(**task.metric_context())
+    acc_small = BinaryAccuracy(**task.metric_kwargs())
     acc_small.update(*small_pair)
     assert acc_small.compute().item() == 1.0
 
@@ -282,11 +375,25 @@ def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
     with pytest.raises(ConfigError, match="exactly 2 classes"):
         BinaryClassificationTask(TargetInfo(name="defect", classes=("a", "b", "c")))
     with pytest.raises(ModelError, match=r"\(B, 1\)"):
-        task.compute(
+        task.compute_loss(
             ModelOutput(outputs={"defect": torch.zeros(2, 2)}),
             Batch(inputs={}, size=2, targets={"defect": torch.tensor([0, 1])}),
             Stage.TRAIN,
         )
+
+
+def test_multilabel_rejects_ignore_index_that_bce_would_train_on() -> None:
+    with pytest.raises(ConfigError, match=r"tags.*ignore_index"):
+        MultilabelTask(TargetInfo("tags", classes=("sun", "rain"), num_outputs=2, ignore_index=-100))
+
+
+def test_multilabel_reports_wrong_target_width_as_a_data_error() -> None:
+    task = MultilabelTask(TargetInfo("tags", classes=("sun", "rain", "fog"), num_outputs=3))
+    task.set_loss()
+    batch = Batch({}, size=2, targets={"tags": torch.zeros(2, 2)})
+    for evaluate in (task.compute_loss, task.metric_inputs):
+        with pytest.raises(DataError, match=r"tags.*target.*\(2, 3\).*\(2, 2\)"):
+            evaluate(ModelOutput({"tags": torch.zeros(2, 3)}), batch, Stage.VAL)
 
 
 def test_multilabel_task_contracts_soft_targets_and_torchmetrics() -> None:
@@ -295,20 +402,20 @@ def test_multilabel_task_contracts_soft_targets_and_torchmetrics() -> None:
     task.set_loss()
 
     assert CATALOG.registry("tasks").get("multilabel") is MultilabelTask
-    assert task.prediction_info == TensorInfo(layout=Layout.GLOBAL, channels=3)
-    assert task.loss_context() == {"num_classes": 3, "mode": "multilabel"}
-    assert task.metric_context() == {"num_labels": 3}
+    assert task.output_info == TensorInfo(layout=Layout.GLOBAL, channels=3)
+    assert task.loss_kwargs() == {"num_classes": 3, "mode": "multilabel"}
+    assert task.metric_kwargs() == {"num_labels": 3}
 
     logits = torch.tensor([[2.0, -2.0, 2.0], [-2.0, 2.0, -2.0]], requires_grad=True)
     targets = torch.tensor([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
-    result = task.compute(
+    result = task.compute_loss(
         ModelOutput(outputs={"tags": logits}), Batch(inputs={}, size=2, targets={"tags": targets}), Stage.TRAIN
     )
     assert torch.isclose(result.loss, nn.BCEWithLogitsLoss()(logits, targets))
 
     # MixUp soft targets are thresholded at 0.5 for MultilabelAccuracy.
     soft = torch.tensor([[0.8, 0.2, 0.6], [0.1, 0.9, 0.3]])
-    metric = MultilabelAccuracy(**task.metric_context())
+    metric = MultilabelAccuracy(**task.metric_kwargs())
     pair = task.metric_inputs(
         ModelOutput(outputs={"tags": logits}), Batch(inputs={}, size=2, targets={"tags": soft}), Stage.TRAIN
     )
@@ -324,14 +431,14 @@ def test_multilabel_task_contracts_soft_targets_and_torchmetrics() -> None:
         Stage.VAL,
     )
     assert small_ml_pair is not None
-    small_ml_metric = MultilabelAccuracy(**task.metric_context())
+    small_ml_metric = MultilabelAccuracy(**task.metric_kwargs())
     small_ml_metric.update(*small_ml_pair)
     assert small_ml_metric.compute().item() == 1.0
 
     with pytest.raises(ConfigError, match="at least 1 label"):
         MultilabelTask(TargetInfo(name="tags", num_outputs=3))
     with pytest.raises(ModelError, match=r"\(B, 3\)"):
-        task.compute(
+        task.compute_loss(
             ModelOutput(outputs={"tags": torch.zeros(2, 2)}),
             Batch(inputs={}, size=2, targets={"tags": targets}),
             Stage.TRAIN,

@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 import lightning
+import torch
 from torch import Tensor, nn
 from torch.optim import Optimizer
 from torch.optim.optimizer import ParamsT
@@ -122,17 +123,18 @@ class TrainingModule(lightning.LightningModule):
         total: Tensor | None = None
         for name, module in self.tasks.items():
             task = cast(Task, module)
-            result = task.compute(model_output, batch, stage)
+            result = task.compute_loss(model_output, batch, stage)
             weighted = result.loss * task.weight
             total = weighted if total is None else total + weighted
 
             self.log(f"{stage}/{name}/loss", result.loss, **log_kwargs)
-            for metric_name, metric_value in result.metrics.items():
-                self.log(f"{stage}/{name}/{metric_name}", metric_value, **log_kwargs)
-            for view, collection in self.metrics[stage].get(name, {}).items():
-                pair = task.metric_inputs(model_output, batch, stage, view=view)
-                if pair is not None:
-                    collection.update(*pair)
+            for log_name, value in result.logs.items():
+                self.log(f"{stage}/{name}/{log_name}", value, **log_kwargs)
+            with torch.no_grad():
+                for view, collection in self.metrics[stage].get(name, {}).items():
+                    pair = task.metric_inputs(model_output, batch, stage, view=view)
+                    if pair is not None:
+                        collection.update(*pair)
 
         if total is None:
             raise ConfigError("TrainingModule requires at least one task.")

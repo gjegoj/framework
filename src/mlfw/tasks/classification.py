@@ -4,9 +4,21 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
 from torch import Tensor, nn
 
-from mlfw.core import Batch, ConfigError, Geometry, Layout, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
+from mlfw.core import (
+    Batch,
+    ConfigError,
+    DataError,
+    Geometry,
+    Layout,
+    ModelError,
+    ModelOutput,
+    Stage,
+    TargetInfo,
+    TensorInfo,
+)
 from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, validate_supervised_loss
 from mlfw.tasks.base import Task, TaskResult
 from mlfw.tasks.registry import task_registry
@@ -24,16 +36,16 @@ class ClassificationTask(Task):
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
         if target_info.geometry is not Geometry.NONE:
-            raise ConfigError(f"{self.context} requires a global target.")
+            raise ConfigError(f"{self._context} requires a global target.")
         if target_info.open_set:
-            raise ConfigError(f"{self.context} does not support open-set identity targets.")
+            raise ConfigError(f"{self._context} does not support open-set identity targets.")
         if target_info.num_classes is None or target_info.num_classes < 2:
-            raise ConfigError(f"{self.context} requires a target_encoder with at least 2 classes.")
+            raise ConfigError(f"{self._context} requires a target_encoder with at least 2 classes.")
         if target_info.num_outputs is not None:
-            raise ConfigError(f"{self.context} requires one class index per sample.")
+            raise ConfigError(f"{self._context} requires one class index per sample.")
 
     @property
-    def prediction_info(self) -> TensorInfo:
+    def output_info(self) -> TensorInfo:
         assert self.target_info.num_classes is not None
         return TensorInfo(Layout.GLOBAL, self.target_info.num_classes)
 
@@ -41,58 +53,60 @@ class ClassificationTask(Task):
         ignore_index = self.target_info.ignore_index
         return CrossEntropyLoss() if ignore_index is None else CrossEntropyLoss(ignore_index=ignore_index)
 
-    def loss_context(self) -> dict[str, Any]:
+    def loss_kwargs(self) -> dict[str, Any]:
         """Inject ``mode='multiclass'`` alongside standard target facts."""
-        return {**super().loss_context(), "mode": "multiclass"}
+        return {**super().loss_kwargs(), "mode": "multiclass"}
 
-    def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
+    def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted classification loss."""
         logits, target = self._prepare_batch(model_output, batch)
-        return self._evaluate_loss(logits, target)
+        return self.apply_loss(logits, target)
 
     def predict(self, output: Tensor) -> Tensor:
         """Convert raw class logits to class probabilities via softmax."""
-        return output.softmax(dim=1)
+        return output.softmax(dim=1, dtype=torch.float32)
 
-    def metric_context(self, *, view: str | None = None) -> dict[str, Any]:
+    def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide ``num_classes`` and optional ``ignore_index`` to TorchMetrics."""
-        self.validate_metric_view(view)
-        context: dict[str, Any] = {"num_classes": self.target_info.num_classes}
+        kwargs: dict[str, Any] = {"num_classes": self.target_info.num_classes}
         if self.target_info.ignore_index is not None:
-            context["ignore_index"] = self.target_info.ignore_index
-        return context
+            kwargs["ignore_index"] = self.target_info.ignore_index
+        return kwargs
 
-    def metric_inputs(
-        self,
-        model_output: ModelOutput,
-        batch: Batch,
-        stage: Stage,
-        *,
-        view: str | None = None,
+    def _metric_inputs(
+        self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
     ) -> tuple[Tensor, Tensor] | None:
         """Convert soft MixUp/CutMix/Mosaic targets to hard class indices and skip zeroed ignore rows."""
-        self.validate_metric_view(view)
-        if self.name not in model_output.outputs or self.name not in batch.targets:
-            return None
         logits, target = self._prepare_batch(model_output, batch)
         if target.is_floating_point():
             valid = target.sum(dim=1) > 0.0
             if not valid.any():
                 return None
-            return logits[valid], target[valid].argmax(dim=1)
-        return logits, target
+            logits, target = logits[valid], target[valid].argmax(dim=1)
+        return self.predict(logits), target
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
-        logits = self._require_output(model_output)
+        logits = self._require_output(model_output, batch)
         num_classes = self.target_info.num_classes
         if logits.ndim != 2 or logits.shape[1] != num_classes:
-            raise ModelError(f"{self.context} requires logits (B, {num_classes}), got {tuple(logits.shape)}.")
-        return logits, self._require_target(batch)
+            raise ModelError(f"{self._context} requires logits (B, {num_classes}), got {tuple(logits.shape)}.")
+        target = self._require_target(batch)
+        if target.is_floating_point() and target.shape == logits.shape:
+            return logits, target
+        if target.ndim != 1 or target.is_floating_point() or target.is_complex() or target.dtype == torch.bool:
+            raise DataError(
+                f"{self._context} requires integer targets (B,) or soft targets (B, {num_classes}), "
+                f"got {tuple(target.shape)} with dtype {target.dtype}."
+            )
+        return logits, target.long()
 
 
 @task_registry.register("binary_classification")
 class BinaryClassificationTask(Task):
     """Binary classification using a single logit and binary cross-entropy.
+
+    Floating targets are probabilities. Use an integer ``ignore_index`` or an all-zero
+    two-column MixUp row to mark a missing label.
 
     Args:
         target_info (TargetInfo): Target metadata from ``LabelEncoder`` with exactly 2 classes.
@@ -102,72 +116,75 @@ class BinaryClassificationTask(Task):
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
         if target_info.geometry is not Geometry.NONE:
-            raise ConfigError(f"{self.context} requires a global target.")
+            raise ConfigError(f"{self._context} requires a global target.")
         if target_info.open_set:
-            raise ConfigError(f"{self.context} does not support open-set identity targets.")
+            raise ConfigError(f"{self._context} does not support open-set identity targets.")
         if target_info.num_classes != 2:
             raise ConfigError(
-                f"{self.context} requires a target_encoder with exactly 2 classes, got {target_info.num_classes}.",
+                f"{self._context} requires a target_encoder with exactly 2 classes, got {target_info.num_classes}.",
             )
         if target_info.num_outputs is not None:
-            raise ConfigError(f"{self.context} requires one class index per sample.")
+            raise ConfigError(f"{self._context} requires one class index per sample.")
 
     @property
-    def prediction_info(self) -> TensorInfo:
+    def output_info(self) -> TensorInfo:
         return TensorInfo(Layout.GLOBAL, 1)
 
     def default_loss(self) -> nn.Module:
         return BinaryCrossEntropyLoss(ignore_index=self.target_info.ignore_index)
 
-    def loss_context(self) -> dict[str, Any]:
+    def loss_kwargs(self) -> dict[str, Any]:
         """Inject ``mode='binary'`` alongside standard target facts."""
-        return {**super().loss_context(), "mode": "binary"}
+        return {**super().loss_kwargs(), "mode": "binary"}
 
-    def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
+    def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted binary classification loss over ``(B, 1)`` logits."""
         logits, target = self._prepare_batch(model_output, batch)
-        return self._evaluate_loss(logits, target)
+        return self.apply_loss(logits, target)
 
     def predict(self, output: Tensor) -> Tensor:
-        """Convert single-logit outputs to positive-class probabilities via sigmoid."""
-        return output.sigmoid()
+        """Return positive-class probabilities in FP32."""
+        return output.float().sigmoid()
 
-    def metric_context(self, *, view: str | None = None) -> dict[str, Any]:
+    def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide optional ``ignore_index`` without ``num_classes`` for binary TorchMetrics."""
-        self.validate_metric_view(view)
         return {} if self.target_info.ignore_index is None else {"ignore_index": self.target_info.ignore_index}
 
-    def metric_inputs(
-        self,
-        model_output: ModelOutput,
-        batch: Batch,
-        stage: Stage,
-        *,
-        view: str | None = None,
+    def _metric_inputs(
+        self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
     ) -> tuple[Tensor, Tensor] | None:
-        """Return positive-class probabilities and integer labels, including two-column MixUp targets."""
-        self.validate_metric_view(view)
-        if self.name not in model_output.outputs or self.name not in batch.targets:
-            return None
+        """Threshold soft labels at 0.5. Integer labels retain ignore_index, zeroed MixUp rows are skipped."""
         logits, target = self._prepare_batch(model_output, batch)
         probabilities = self.predict(logits).squeeze(1)
-        if target.is_floating_point() and target.ndim == 2 and target.shape[1] == 2:
+        if target.ndim == 2 and target.shape[1] == 2:
             valid = target.sum(dim=1) > 0.0
             if not valid.any():
                 return None
-            return probabilities[valid], (target[valid, 1] >= 0.5).long()
-        if target.ndim == 2 and target.shape[1] == 1:
+            probabilities, target = probabilities[valid], target[valid, 1]
+        elif target.ndim == 2:
             target = target.squeeze(1)
+        if target.is_floating_point():
+            target = target >= 0.5
         return probabilities, target.long()
 
     def _validate_loss(self, loss: nn.Module) -> None:
-        validate_supervised_loss(loss, context=self.context, binary=True)
+        validate_supervised_loss(loss, context=self._context, binary=True)
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
-        logits = self._require_output(model_output)
+        logits = self._require_output(model_output, batch)
         if logits.ndim != 2 or logits.shape[1] != 1:
-            raise ModelError(f"{self.context} requires logits (B, 1), got {tuple(logits.shape)}.")
-        return logits, self._require_target(batch)
+            raise ModelError(f"{self._context} requires logits (B, 1), got {tuple(logits.shape)}.")
+        target = self._require_target(batch)
+        if (
+            target.ndim == 1
+            or target.shape == logits.shape
+            or (target.is_floating_point() and target.shape == (len(batch), 2))
+        ):
+            return logits, target
+        raise DataError(
+            f"{self._context} requires targets (B,), (B, 1) or soft targets (B, 2), "
+            f"got {tuple(target.shape)} with dtype {target.dtype}."
+        )
 
 
 @task_registry.register("multilabel")
@@ -182,67 +199,56 @@ class MultilabelTask(Task):
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
         if target_info.geometry is not Geometry.NONE:
-            raise ConfigError(f"{self.context} requires a global target.")
+            raise ConfigError(f"{self._context} requires a global target.")
         if target_info.open_set:
-            raise ConfigError(f"{self.context} does not support open-set identity targets.")
+            raise ConfigError(f"{self._context} does not support open-set identity targets.")
         if target_info.num_classes is None or target_info.num_classes < 1:
-            raise ConfigError(f"{self.context} requires a target_encoder with at least 1 label class.")
+            raise ConfigError(f"{self._context} requires a target_encoder with at least 1 label class.")
         if target_info.num_outputs != target_info.num_classes:
-            raise ConfigError(f"{self.context} requires one output per class.")
+            raise ConfigError(f"{self._context} requires one output per class.")
+        if target_info.ignore_index is not None:
+            raise ConfigError(f"{self._context} does not support ignore_index.")
 
     @property
-    def prediction_info(self) -> TensorInfo:
+    def output_info(self) -> TensorInfo:
         assert self.target_info.num_classes is not None
         return TensorInfo(Layout.GLOBAL, self.target_info.num_classes)
 
     def default_loss(self) -> nn.Module:
         return nn.BCEWithLogitsLoss()
 
-    def loss_context(self) -> dict[str, Any]:
+    def loss_kwargs(self) -> dict[str, Any]:
         """Inject ``mode='multilabel'`` alongside standard target facts."""
-        return {**super().loss_context(), "mode": "multilabel"}
+        return {**super().loss_kwargs(), "mode": "multilabel"}
 
-    def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
+    def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted multilabel loss after checking ``(B, C)`` shape agreement."""
         logits, target = self._prepare_batch(model_output, batch)
         if not target.is_floating_point():
             target = target.float()
-        return self._evaluate_loss(logits, target)
+        return self.apply_loss(logits, target)
 
     def predict(self, output: Tensor) -> Tensor:
-        """Convert per-label logits to independent label probabilities via sigmoid."""
-        return output.sigmoid()
+        """Return independent label probabilities in FP32."""
+        return output.float().sigmoid()
 
-    def metric_context(self, *, view: str | None = None) -> dict[str, Any]:
-        """Provide ``num_labels`` and optional ``ignore_index`` to TorchMetrics."""
-        self.validate_metric_view(view)
-        context: dict[str, Any] = {"num_labels": self.target_info.num_classes}
-        if self.target_info.ignore_index is not None:
-            context["ignore_index"] = self.target_info.ignore_index
-        return context
+    def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
+        """Provide the number of independent labels to TorchMetrics."""
+        return {"num_labels": self.target_info.num_classes}
 
-    def metric_inputs(
-        self,
-        model_output: ModelOutput,
-        batch: Batch,
-        stage: Stage,
-        *,
-        view: str | None = None,
+    def _metric_inputs(
+        self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
     ) -> tuple[Tensor, Tensor] | None:
         """Threshold float multi-hot or soft MixUp targets to integer ``{0, 1}`` for TorchMetrics."""
-        self.validate_metric_view(view)
-        if self.name not in model_output.outputs or self.name not in batch.targets:
-            return None
         logits, target = self._prepare_batch(model_output, batch)
         return self.predict(logits), (target >= 0.5).long()
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
-        logits = self._require_output(model_output)
-        target = self._require_target(batch)
+        logits = self._require_output(model_output, batch)
         num_labels = self.target_info.num_classes
-        if logits.ndim != 2 or logits.shape != target.shape or logits.shape[1] != num_labels:
-            raise ModelError(
-                f"{self.context} requires logits and targets of shape (B, {num_labels}), "
-                f"got {tuple(logits.shape)} and {tuple(target.shape)}."
-            )
+        if logits.ndim != 2 or logits.shape[1] != num_labels:
+            raise ModelError(f"{self._context} requires logits (B, {num_labels}), got {tuple(logits.shape)}.")
+        target = self._require_target(batch)
+        if target.shape != logits.shape:
+            raise DataError(f"{self._context} expects target shape {tuple(logits.shape)}, got {tuple(target.shape)}.")
         return logits, target

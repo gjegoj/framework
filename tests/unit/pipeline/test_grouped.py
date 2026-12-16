@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Self
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -190,9 +191,9 @@ def test_ordered_groups_restore_rows_and_keep_the_final_validation_batch(tmp_pat
     else:
         assert isinstance(task, RankingTask)
         torch.testing.assert_close(batch.targets["score"], torch.tensor([1, 0, 1, 0]))
-        assert task.compute(prediction, batch, Stage.VAL).loss.item() == 1.0
+        assert task.compute_loss(prediction, batch, Stage.VAL).loss.item() == 1.0
         task.set_loss(RankNetLoss())
-    assert task.compute(model(batches[1].inputs), batches[1], Stage.VAL).loss.isfinite()
+    assert task.compute_loss(model(batches[1].inputs), batches[1], Stage.VAL).loss.isfinite()
 
 
 @pytest.mark.parametrize(
@@ -215,7 +216,7 @@ def test_pairwise_gradients_favor_the_csv_winner(tmp_path: Path, loss: dict[str,
     model = built.training_module.model
     nn.init.ones_(model.get_parameter("heads.score.fc.weight"))
     images = {name: torch.zeros_like(image, requires_grad=True) for name, image in batch.inputs.items()}
-    task.compute(model(images), batch, Stage.TRAIN).loss.backward()
+    task.compute_loss(model(images), batch, Stage.TRAIN).loss.backward()
 
     # The first validation row favors a (first input), the next favors b (second).
     for name, expected in (("a", [-gradient, gradient]), ("b", [gradient, -gradient])):
@@ -241,7 +242,7 @@ def test_views_from_catalog_keep_pair_order_and_recheck_replacements(tmp_path: P
     )
     task = built.training_module.tasks["score"]
     assert isinstance(task, Appearance)
-    assert task.compute(output, batch, Stage.VAL).loss.item() == 0.0
+    assert task.compute_loss(output, batch, Stage.VAL).loss.item() == 0.0
     task.set_loss(NTXentLoss(1.0))
     original = InfoNCELoss(1.0, learnable_temperature=True)
     task.set_loss(original)
@@ -250,27 +251,28 @@ def test_views_from_catalog_keep_pair_order_and_recheck_replacements(tmp_path: P
     assert task.loss is original
     assert "tasks.score.loss.log_scale" in built.training_module.state_dict()
     with pytest.raises(ModelError):
-        task.compute(ModelOutput(outputs={"score": torch.ones(4, 3, 2)}), batch, Stage.VAL)
+        task.compute_loss(ModelOutput(outputs={"score": torch.ones(4, 3, 2)}), batch, Stage.VAL)
+
+
+class EnergyTask(Task):
+    def resolve_inputs(self, *, group_size: int, named: bool) -> None:
+        assert not named
+        self.views = group_size
+
+    @property
+    def output_info(self) -> TensorInfo:
+        return TensorInfo(Layout.GLOBAL, 1)
+
+    def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
+        scores = model_output.outputs[self.name]
+        return self.apply_loss(scores, torch.zeros_like(scores))
+
+    def predict(self, output: Tensor) -> Tensor:
+        return output
 
 
 @pytest.mark.parametrize("views", [1, 2])
 def test_project_task_can_accept_views_without_an_encoder(tmp_path: Path, views: int) -> None:
-    class EnergyTask(Task):
-        def resolve_inputs(self, *, group_size: int, named: bool) -> None:
-            assert not named
-            self.views = group_size
-
-        @property
-        def prediction_info(self) -> TensorInfo:
-            return TensorInfo(Layout.GLOBAL, 1)
-
-        def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
-            scores = model_output.outputs[self.name]
-            return self._evaluate_loss(scores, torch.zeros_like(scores))
-
-        def predict(self, output: Tensor) -> Tensor:
-            return output
-
     catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.TASKS).register("energy")(EnergyTask)
     raw = _config(tmp_path)
@@ -295,7 +297,46 @@ def test_project_task_can_accept_views_without_an_encoder(tmp_path: Path, views:
     assert task.target_info == TargetInfo("score", has_target=False)
     assert built.data.dataset_info.targets == {}
     batch = next(iter(built.data.val_dataloader()))
-    assert task.compute(model(batch.inputs), batch, Stage.VAL).loss.item() == 431.5
+    assert task.compute_loss(model(batch.inputs), batch, Stage.VAL).loss.item() == 431.5
+
+
+@pytest.mark.parametrize("derive_target", [False, True])
+def test_metrics_without_an_encoder_require_a_task_supplied_reference(tmp_path: Path, derive_target: bool) -> None:
+    class ZeroReferenceTask(EnergyTask):
+        def _metric_inputs(
+            self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
+        ) -> tuple[Tensor, Tensor]:
+            scores = self._require_output(model_output, batch)
+            return scores, torch.zeros_like(scores)
+
+    catalog = load_builtin_packages(ComponentCatalog())
+    catalog.registry(Category.TASKS).register("energy")(ZeroReferenceTask if derive_target else EnergyTask)
+    raw = _config(tmp_path)
+    for transform in raw["transforms"].values():
+        transform["views"] = 1
+    raw["tasks"]["score"] = {
+        "_target_": "energy",
+        "head": {"_target_": "linear", "bias": False},
+        "loss": {"_target_": "torch.nn.MSELoss"},
+        "metrics": {"mae": {"_target_": "MeanAbsoluteError"}},
+    }
+    config = ExperimentConfig.model_validate(raw)
+    if not derive_target:
+        with pytest.raises(ConfigError, match=r"score.*target_encoder.*_metric_inputs"):
+            build_experiment(config, catalog=catalog)
+        return
+
+    built = build_experiment(config, catalog=catalog)
+    module = built.training_module
+    nn.init.ones_(module.model.get_parameter("heads.score.fc.weight"))
+    batch = next(iter(built.data.val_dataloader()))
+    assert not batch.targets
+    with patch.object(module, "log") as log:
+        module.validation_step(batch, 0)
+        module.on_validation_epoch_end()
+    logged = {call.args[0]: call.args[1].item() for call in log.call_args_list}
+    assert logged["val/score/loss"] == 431.5
+    assert logged["val/score/mae"] == 20.5
 
 
 def test_factory_cannot_change_the_name_from_config(tmp_path: Path) -> None:
@@ -337,9 +378,9 @@ def test_task_factory_cannot_silently_discard_an_encoder(tmp_path: Path) -> None
         build_experiment(ExperimentConfig.model_validate(raw), catalog=catalog)
 
 
-def test_targetless_task_can_inject_its_own_loss_context(tmp_path: Path) -> None:
+def test_targetless_task_can_inject_its_own_loss_kwargs(tmp_path: Path) -> None:
     class Appearance(ContrastiveTask):
-        def loss_context(self) -> dict[str, Any]:
+        def loss_kwargs(self) -> dict[str, Any]:
             assert self.target_info == TargetInfo("score", has_target=False)
             return {"embedding_dim": self.embedding_dim}
 
@@ -401,7 +442,7 @@ def test_ordered_project_ranking_without_an_encoder(tmp_path: Path) -> None:
     torch.testing.assert_close(outputs.outputs["score"][0, :, 0], torch.tensor([18.0, 17.0, 16.0]))
     task = built.training_module.tasks["score"]
     assert isinstance(task, RankingTask)
-    assert task.compute(outputs, batch, Stage.VAL).loss.item() == 0.0
+    assert task.compute_loss(outputs, batch, Stage.VAL).loss.item() == 0.0
     with pytest.raises(ConfigError, match="two"):
         task.set_loss(RankNetLoss())
 
@@ -441,7 +482,7 @@ def test_replacing_loss_checks_local_layout_and_rebuilding_checks_sampling(tmp_p
     assert isinstance(task.loss, InfoNCELoss)
     last = list(built.data.val_dataloader())[-1]
     with pytest.raises(DataError, match="at least 2 samples"):
-        task.compute(built.training_module.model(last.inputs), last, Stage.VAL)
+        task.compute_loss(built.training_module.model(last.inputs), last, Stage.VAL)
     raw["tasks"]["score"]["loss"] = {"_target_": "info_nce", "temperature": 1.0}
     with pytest.raises(ConfigError, match="val"):
         build_experiment(ExperimentConfig.model_validate(raw))
@@ -657,7 +698,7 @@ def test_named_contrastive_pairs_use_explicit_roles_and_restore_after_failed_rou
         task.set_loss(TripletMarginLoss())
     batch = next(iter(built.data.val_dataloader()))
     output = built.training_module.model(batch.inputs)
-    assert task.compute(output, batch, Stage.VAL).loss.isfinite()
+    assert task.compute_loss(output, batch, Stage.VAL).loss.isfinite()
 
 
 def test_invalid_embedding_dim_does_not_suggest_a_target_encoder(tmp_path: Path) -> None:

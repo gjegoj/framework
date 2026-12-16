@@ -103,7 +103,7 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Workaround** — Declare the complete vocabulary in a fresh variable such as `vars.pets` and reference it as `classes: ${vars.pets}` in the child config.
 
 ### Custom Loss Arguments
-- **Why** — A task author must declare a new argument in the loss registry for static validation and supply its value in `Task.loss_context()`. The registry declaration applies to every task, so a missing value may only surface during assembly.
+- **Why** — A task author must declare a new argument in the loss registry for static validation and supply its value in `Task.loss_kwargs()`. The registry declaration applies to every task, so a missing value may only surface during assembly.
 - **What's needed** — Revisit this contract when another task needs custom arguments. Keep `mlfw validate` usable without loading data or constructing tasks.
 
 ### Dotted Targets in Isolated Catalogs (DONE)
@@ -114,3 +114,10 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Why** — A retry can still fail during fitting, including optimizer construction, after writing a new configuration alongside an older checkpoint.
 - **What's needed** — Decide how to distinguish a new run from a resume when the output directory already contains artifacts. Keep each checkpoint associated with the configuration that produced it.
 - **Acceptance case** — Train with SGD at `lr=0.05`, then retry in the same directory with `lr=-0.1`. The failed retry must leave the original checkpoint and its configuration intact.
+
+## 2026-12-16
+
+### Validation Loss with Missing Labels
+- **Why** — `TrainingModule` weights each batch loss by its row count. When cross-entropy excludes ignored labels, changing the batch size can change which checkpoint wins on `val/loss`.
+- **What's needed** — During the training review, aggregate evaluation losses using the denominator of each reduction. Account for all-ignored batches, pixel masks and class weights. Preserve training gradients.
+- **Acceptance case** — With targets `[0, 0, 0, -100]` and `ignore_index=-100`, use logits `[0, 0]` except for `[0, 4]` on the third row. Mean cross-entropy over valid labels must be `1.801481` at batch sizes 1, 2 and 4.

@@ -4,10 +4,22 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
-from mlfw.core import Batch, ConfigError, Geometry, Layout, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
+from mlfw.core import (
+    Batch,
+    ConfigError,
+    DataError,
+    Geometry,
+    Layout,
+    ModelError,
+    ModelOutput,
+    Stage,
+    TargetInfo,
+    TensorInfo,
+)
 from mlfw.losses import ArcFaceLoss
 from mlfw.tasks.base import Task, TaskResult
 from mlfw.tasks.registry import task_registry
@@ -31,18 +43,18 @@ class MetricLearningTask(Task):
         super().__init__(target_info, weight=weight)
         if type(embedding_dim) is not int or embedding_dim < 1:
             raise ConfigError(
-                f"{self.context}: embedding_dim must be a positive integer, got {embedding_dim!r}.",
+                f"{self._context}: embedding_dim must be a positive integer, got {embedding_dim!r}.",
             )
         if target_info.geometry is not Geometry.NONE:
-            raise ConfigError(f"{self.context} requires a global target.")
+            raise ConfigError(f"{self._context} requires a global target.")
         if target_info.num_classes is None or target_info.num_classes < 2:
-            raise ConfigError(f"{self.context} requires a target_encoder with at least 2 identities.")
+            raise ConfigError(f"{self._context} requires a target_encoder with at least 2 identities.")
         if target_info.num_outputs is not None:
-            raise ConfigError(f"{self.context} requires one identity index per sample.")
+            raise ConfigError(f"{self._context} requires one identity index per sample.")
         self.embedding_dim = embedding_dim
 
     @property
-    def prediction_info(self) -> TensorInfo:
+    def output_info(self) -> TensorInfo:
         return TensorInfo(Layout.GLOBAL, self.embedding_dim)
 
     def default_loss(self) -> nn.Module:
@@ -53,37 +65,30 @@ class MetricLearningTask(Task):
             ignore_index=self.target_info.ignore_index,
         )
 
-    def loss_context(self) -> dict[str, Any]:
+    def loss_kwargs(self) -> dict[str, Any]:
         """Inject ``embedding_dim`` alongside ``num_classes`` and optional ``ignore_index``."""
-        return {**super().loss_context(), "embedding_dim": self.embedding_dim}
+        return {**super().loss_kwargs(), "embedding_dim": self.embedding_dim}
 
-    def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
+    def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute training loss, returning 0 on open-set evaluation splits with unseen identities."""
         embeddings, target = self._prepare_batch(model_output, batch)
         # Training prototypes do not cover unseen identities.
         if self.target_info.open_set and stage is not Stage.TRAIN:
             self.require_loss()
             return TaskResult(loss=(embeddings * 0.0).sum())
-        return self._evaluate_loss(embeddings, target)
+        return self.apply_loss(embeddings, target)
 
     def predict(self, output: Tensor) -> Tensor:
         """Return unit-length L2-normalized embedding directions (float32-safe for fp16 inputs)."""
         return F.normalize(output.float(), dim=1).to(dtype=output.dtype)
 
-    def metric_inputs(
-        self,
-        model_output: ModelOutput,
-        batch: Batch,
-        stage: Stage,
-        *,
-        view: str | None = None,
+    def _metric_inputs(
+        self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
     ) -> tuple[Tensor, Tensor] | None:
         """Skip training gallery updates; return L2-normalized embeddings and valid labels on evaluation."""
-        self.validate_metric_view(view)
-        if stage is Stage.TRAIN or self.name not in model_output.outputs or self.name not in batch.targets:
+        if stage is Stage.TRAIN:
             return None
         embeddings, target = self._prepare_batch(model_output, batch)
-        target = target.long()
         if self.target_info.ignore_index is not None:
             valid = target != self.target_info.ignore_index
             if not valid.any():
@@ -93,9 +98,14 @@ class MetricLearningTask(Task):
         return self.predict(embeddings), target
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
-        embeddings = self._require_output(model_output)
+        embeddings = self._require_output(model_output, batch)
         if embeddings.ndim != 2 or embeddings.shape[1] != self.embedding_dim:
             raise ModelError(
-                f"{self.context} requires embeddings (B, {self.embedding_dim}), got {tuple(embeddings.shape)}."
+                f"{self._context} requires embeddings (B, {self.embedding_dim}), got {tuple(embeddings.shape)}."
             )
-        return embeddings, self._require_target(batch)
+        target = self._require_target(batch)
+        if target.ndim != 1 or target.is_floating_point() or target.is_complex() or target.dtype == torch.bool:
+            raise DataError(
+                f"{self._context} requires integer IDs (B,), got {tuple(target.shape)} with dtype {target.dtype}."
+            )
+        return embeddings, target.long()

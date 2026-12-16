@@ -139,19 +139,19 @@ def test_training_module_skips_unupdated_stage_metrics_and_logs_verification_dic
             self.set_loss(nn.Identity())
 
         @property
-        def prediction_info(self) -> TensorInfo:
+        def output_info(self) -> TensorInfo:
             return TensorInfo(Layout.GLOBAL, 4)
 
-        def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
+        def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
             return TaskResult(loss=(model_output.outputs[self.name] * 0.0).sum())
 
-        def metric_inputs(
+        def _metric_inputs(
             self,
             model_output: ModelOutput,
             batch: Batch,
             stage: Stage,
             *,
-            view: str | None = None,
+            view: str | None,
         ) -> tuple[torch.Tensor, torch.Tensor] | None:
             if stage is Stage.TRAIN:
                 return None

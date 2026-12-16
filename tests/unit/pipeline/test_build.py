@@ -355,10 +355,10 @@ def test_later_build_does_not_change_an_existing_optimizer_factory(
     assert isinstance(second.optimizer_factory(second.parameters()), torch.optim.SGD)
 
 
-def test_new_loss_context_argument_needs_a_declaration_and_a_value(tmp_path: Path) -> None:
+def test_new_loss_kwargs_argument_needs_a_declaration_and_a_value(tmp_path: Path) -> None:
     class SpeciesTask(ClassificationTask):
-        def loss_context(self) -> dict[str, Any]:
-            return {**super().loss_context(), "class_names": self.target_info.classes}
+        def loss_kwargs(self) -> dict[str, Any]:
+            return {**super().loss_kwargs(), "class_names": self.target_info.classes}
 
     def species_loss(class_names: tuple[str, ...]) -> nn.Module:
         weights = {"negative": 1.0, "positive": 3.0}
@@ -880,7 +880,7 @@ def test_build_refuses_4d_hook_probing_on_nhwc_swin_backbone(tmp_path: Path) -> 
         build_experiment(config)
 
 
-def test_build_experiment_assembles_flat_composite_loss_with_task_loss_context(tmp_path: Path) -> None:
+def test_build_experiment_assembles_flat_composite_loss_with_task_loss_kwargs(tmp_path: Path) -> None:
     import cv2
     from segmentation_models_pytorch.losses import DiceLoss
 

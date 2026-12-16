@@ -7,7 +7,18 @@ from typing import Any, ClassVar
 import torch
 from torch import Tensor, nn
 
-from mlfw.core import Batch, ConfigError, Geometry, Layout, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
+from mlfw.core import (
+    Batch,
+    ConfigError,
+    DataError,
+    Geometry,
+    Layout,
+    ModelError,
+    ModelOutput,
+    Stage,
+    TargetInfo,
+    TensorInfo,
+)
 from mlfw.losses import BinnedRegressionLoss, HLGaussLoss, as_bin_centers, expected_bin_value, iter_loss_terms
 from mlfw.tasks.base import Task, TaskResult
 from mlfw.tasks.registry import task_registry
@@ -24,54 +35,48 @@ class RegressionTask(Task):
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
-        self.num_outputs = _require_continuous_target(target_info, context=self.context)
+        self.num_outputs = _require_continuous_target(target_info, context=self._context)
 
     @property
-    def prediction_info(self) -> TensorInfo:
+    def output_info(self) -> TensorInfo:
         return TensorInfo(Layout.GLOBAL, self.num_outputs)
 
     def default_loss(self) -> nn.Module:
         return nn.MSELoss()
 
-    def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
+    def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted regression loss over shape-aligned predictions and targets."""
         predictions, target = self._prepare_batch(model_output, batch)
-        return self._evaluate_loss(predictions, target)
+        return self.apply_loss(predictions, target)
 
     def predict(self, output: Tensor) -> Tensor:
         """Return raw continuous predictions ``(B, num_outputs)`` unchanged."""
         return output
 
-    def metric_context(self, *, view: str | None = None) -> dict[str, Any]:
+    def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide ``num_outputs`` to regression TorchMetrics that accept it."""
-        self.validate_metric_view(view)
         return {"num_outputs": self.num_outputs}
 
-    def metric_inputs(
-        self,
-        model_output: ModelOutput,
-        batch: Batch,
-        stage: Stage,
-        *,
-        view: str | None = None,
+    def _metric_inputs(
+        self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
     ) -> tuple[Tensor, Tensor] | None:
         """Return shape-aligned ``(predictions, targets)`` for regression metrics."""
-        self.validate_metric_view(view)
-        if self.name not in model_output.outputs or self.name not in batch.targets:
-            return None
-        return self._prepare_batch(model_output, batch)
+        return self._prepare_batch(model_output, batch, for_metrics=True)
 
-    def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
-        predictions = self._require_output(model_output)
-        target = self._require_target(batch)
-        if predictions.ndim != 2 or predictions.shape[1] != self.num_outputs:
+    def _prepare_batch(
+        self, model_output: ModelOutput, batch: Batch, *, for_metrics: bool = False
+    ) -> tuple[Tensor, Tensor]:
+        output = self._require_output(model_output, batch)
+        if output.ndim != 2 or output.shape[1] != self.num_outputs:
             raise ModelError(
-                f"{self.context} requires predictions (B, {self.num_outputs}), got {tuple(predictions.shape)}.",
+                f"{self._context} requires predictions (B, {self.num_outputs}), got {tuple(output.shape)}.",
             )
-        values = _align_target(target, predictions, context=self.context)
+        target = self._require_target(batch)
+        values = _align_target(target, (len(batch), self.num_outputs), context=self._context)
+        predictions = self.predict(output.float()) if for_metrics else output.float()
         if target.ndim == 1:
-            return predictions.squeeze(1).float(), values.squeeze(1)
-        return predictions.float(), values
+            return predictions.squeeze(1), values.squeeze(1)
+        return predictions, values
 
 
 @task_registry.register("binned_regression")
@@ -80,7 +85,7 @@ class BinnedRegressionTask(Task):
 
     Owns the uniform ``bin_centers`` grid over ``target_info.value_range`` and exposes both
     regression metrics (default ``view=None``, comparing expected values against exact ``y``)
-    and bin-classification metrics (``view='bins'``, comparing bin logits against nearest bin).
+    and bin-classification metrics (``view='bins'``, comparing bin probabilities against the nearest bin).
 
     Args:
         target_info (TargetInfo): Target metadata from ``ContinuousEncoder`` with ``value_range``.
@@ -94,69 +99,63 @@ class BinnedRegressionTask(Task):
     def __init__(self, target_info: TargetInfo, num_bins: int, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
         if type(num_bins) is not int or num_bins < 2:
-            raise ConfigError(f"{self.context}: num_bins must be an int >= 2, got {num_bins!r}.")
+            raise ConfigError(f"{self._context}: num_bins must be an int >= 2, got {num_bins!r}.")
         self.num_bins = num_bins
-        self.num_outputs = _require_continuous_target(target_info, context=self.context)
+        self.num_outputs = _require_continuous_target(target_info, context=self._context)
         if target_info.value_range is None:
             raise ConfigError(
-                f"{self.context} requires TargetInfo.value_range; set value_range: [low, high] on ContinuousEncoder.",
+                f"{self._context} requires TargetInfo.value_range; set value_range: [low, high] on ContinuousEncoder.",
             )
 
         low, high = target_info.value_range
         centers = as_bin_centers(
             torch.linspace(low, high, num_bins, dtype=torch.float64),
-            context=self.context,
+            context=self._context,
         )
         self.register_buffer("bin_centers", centers, persistent=False)
 
     @property
-    def prediction_info(self) -> TensorInfo:
+    def output_info(self) -> TensorInfo:
         return TensorInfo(Layout.GLOBAL, self.num_outputs * self.num_bins)
 
     def default_loss(self) -> nn.Module:
         return HLGaussLoss(self.bin_centers)
 
-    def loss_context(self) -> dict[str, Any]:
+    def loss_kwargs(self) -> dict[str, Any]:
         """Inject ``bin_centers`` derived from ``value_range`` and ``num_bins`` into binned losses."""
-        return {**super().loss_context(), "bin_centers": self.bin_centers.tolist()}
+        return {**super().loss_kwargs(), "bin_centers": self.bin_centers.tolist()}
 
-    def compute(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
+    def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Preserve each sample's (D, K) logits and D continuous targets for the loss."""
-        bin_logits, target = self._prepare_batch(model_output, batch)
-        return self._evaluate_loss(bin_logits, target)
+        output, target = self._prepare_batch(model_output, batch)
+        return self.apply_loss(output.unflatten(1, (self.num_outputs, self.num_bins)), target)
 
     def predict(self, output: Tensor) -> Tensor:
         """Decode bin logits ``(B, D * K)`` into FP32 expected continuous values ``(B, D)``."""
-        return expected_bin_value(self._reshape_logits(output), self.bin_centers)
+        self._validate_logits(output)
+        logits = output.unflatten(1, (self.num_outputs, self.num_bins))
+        return expected_bin_value(logits, self.bin_centers)
 
-    def metric_context(self, *, view: str | None = None) -> dict[str, Any]:
+    def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide ``num_outputs`` for default regression metrics or ``num_classes`` for ``view='bins'``."""
-        self.validate_metric_view(view)
         if view == "bins":
             # Local translation into TorchMetrics' dialect; TargetInfo.classes remains None.
             return {"num_classes": self.num_bins}
         return {"num_outputs": self.num_outputs}
 
-    def metric_inputs(
-        self,
-        model_output: ModelOutput,
-        batch: Batch,
-        stage: Stage,
-        *,
-        view: str | None = None,
+    def _metric_inputs(
+        self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
     ) -> tuple[Tensor, Tensor] | None:
-        """Return expected values vs. exact ``y`` (default), or bin logits vs. nearest bin (``view='bins'``)."""
-        self.validate_metric_view(view)
-        if self.name not in model_output.outputs or self.name not in batch.targets:
-            return None
-        bin_logits, target = self._prepare_batch(model_output, batch)
+        """Return decoded values vs. exact targets, or bin probabilities vs. the nearest bin."""
+        output, target = self._prepare_batch(model_output, batch)
 
         if view == "bins":
+            logits = output.reshape(-1, self.num_bins)
             centers = self.bin_centers.to(device=target.device, dtype=torch.float32)
             nearest_bins = (centers - target.reshape(-1, 1)).abs().argmin(dim=1)
-            return bin_logits.reshape(-1, self.num_bins), nearest_bins
+            return logits.softmax(dim=1, dtype=torch.float32), nearest_bins
 
-        predictions = expected_bin_value(bin_logits, self.bin_centers)
+        predictions = self.predict(output)
         if self.num_outputs == 1:
             return predictions.squeeze(1), target.squeeze(1)
         return predictions, target
@@ -166,37 +165,38 @@ class BinnedRegressionTask(Task):
         for path, term in iter_loss_terms(loss):
             if not isinstance(term, BinnedRegressionLoss):
                 raise ConfigError(
-                    f"{self.context} requires BinnedRegressionLoss at {path}, "
+                    f"{self._context} requires BinnedRegressionLoss at {path}, "
                     f"got {type(term).__name__}. For continuous predictions use "
                     "{_target_: expectation, distance: {_target_: mse}}.",
                 )
             actual_centers = term.bin_centers.cpu()
             if not torch.equal(actual_centers, expected_centers):
                 raise ConfigError(
-                    f"{self.context} at {path}: {type(term).__name__} bin_centers "
+                    f"{self._context} at {path}: {type(term).__name__} bin_centers "
                     f"{actual_centers.tolist()} do not match task bin_centers {expected_centers.tolist()}.",
                 )
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
-        bin_logits = self._reshape_logits(self._require_output(model_output))
-        target = _align_target(self._require_target(batch), bin_logits, context=self.context)
-        return bin_logits, target
+        output = self._require_output(model_output, batch)
+        self._validate_logits(output)
+        target = _align_target(self._require_target(batch), (len(batch), self.num_outputs), context=self._context)
+        return output, target
 
-    def _reshape_logits(self, logits: Tensor) -> Tensor:
+    def _validate_logits(self, logits: Tensor) -> None:
         expected_channels = self.num_outputs * self.num_bins
         if logits.ndim != 2 or logits.shape[1] != expected_channels:
             raise ModelError(
-                f"{self.context} requires logits (B, {expected_channels}), got {tuple(logits.shape)}.",
+                f"{self._context} requires logits (B, {expected_channels}), got {tuple(logits.shape)}.",
             )
-        return logits.reshape(logits.shape[0], self.num_outputs, self.num_bins)
 
 
-def _align_target(target: Tensor, output: Tensor, *, context: str) -> Tensor:
+def _align_target(target: Tensor, expected: tuple[int, int], *, context: str) -> Tensor:
     """Align scalar and vector targets with the batch and output axes without rounding to the model dtype."""
-    expected = output.shape[:2]
     values = target.unsqueeze(1) if target.ndim == 1 else target
     if values.shape != expected:
-        raise ModelError(f"{context} target shape {tuple(target.shape)} does not match expected {tuple(expected)}.")
+        raise DataError(f"{context} target shape {tuple(target.shape)} does not match expected {expected}.")
+    if target.dtype == torch.bool or target.is_complex():
+        raise DataError(f"{context} requires real-valued targets, got {target.dtype}.")
     return values.float()
 
 

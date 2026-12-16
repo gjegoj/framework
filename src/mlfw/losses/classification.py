@@ -103,7 +103,7 @@ class FocalLoss(nn.Module):
     """Cross-entropy discounted by ``(1 - p_t) ** gamma`` for multiclass, binary, and multilabel tasks.
 
     Supports both global ``(B, C)`` and spatial ``(B, C, H, W)`` logits, ``ignore_index``, and soft targets
-    from MixUp/CutMix/Mosaic. The task injects ``mode`` automatically via ``loss_context`` so multiclass
+    from MixUp/CutMix/Mosaic. The task injects ``mode`` automatically via ``loss_kwargs`` so multiclass
     uses softmax while binary and multilabel use independent per-channel sigmoid focal loss.
 
     Args:

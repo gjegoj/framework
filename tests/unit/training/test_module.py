@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
-from torchmetrics import Metric
+from torchmetrics import MeanAbsoluteError, Metric
 
 from mlfw.core import Batch, ConfigError, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.tasks import MetricLearningTask, Task, TaskResult
@@ -21,19 +21,19 @@ class _ConstantTask(Task):
         weight: float,
         value: float,
         *,
-        extra_metrics: dict[str, float] | None = None,
+        extra_logs: dict[str, float] | None = None,
     ) -> None:
         super().__init__(TargetInfo(name), weight=weight)
         self.value = value
-        self.extra_metrics = extra_metrics or {}
+        self.extra_logs = extra_logs or {}
         self.seen_outputs: list[ModelOutput] = []
         self.set_loss(nn.Identity())
 
     @property
-    def prediction_info(self) -> TensorInfo:
+    def output_info(self) -> TensorInfo:
         return TensorInfo(layout=Layout.GLOBAL, channels=1)
 
-    def compute(
+    def compute_loss(
         self,
         model_output: ModelOutput,
         batch: Batch,
@@ -43,7 +43,7 @@ class _ConstantTask(Task):
         prediction = model_output.outputs[self.name]
         return TaskResult(
             loss=self.require_loss()(prediction.sum() * 0.0 + self.value),
-            metrics=dict(self.extra_metrics),
+            logs=dict(self.extra_logs),
         )
 
     def predict(self, output: torch.Tensor) -> torch.Tensor:
@@ -127,6 +127,28 @@ def test_training_step_computes_differentiable_weighted_loss_and_owns_children()
     assert "tasks.first.loss" in dict(module.named_modules())
 
 
+def test_training_uses_task_predictions_without_tracking_metric_gradients() -> None:
+    class ProbabilityTask(_ConstantTask):
+        def predict(self, output: torch.Tensor) -> torch.Tensor:
+            assert not torch.is_grad_enabled()
+            return output.squeeze(1).sigmoid()
+
+    task = ProbabilityTask("first", 1.0, 2.0)
+    model = _TinyModel()
+    nn.init.zeros_(model.linear.weight)
+    nn.init.zeros_(model.linear.bias)
+    module = TrainingModule(
+        model=model,
+        tasks={"first": task},
+        optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+        metrics={"first": {None: {"mae": MeanAbsoluteError()}}},
+    )
+    with patch.object(module, "log"):
+        loss = module.training_step(_batch(), 0)
+    assert loss.requires_grad
+    assert module.metrics[Stage.TRAIN]["first"][None]["mae"].compute().item() == 0.5
+
+
 def test_stage_steps_update_only_their_own_metrics_and_epoch_end_logs_and_resets() -> None:
     module = _module({"first": {None: {"accuracy": _RecordingMetric()}}})
 
@@ -183,7 +205,7 @@ def test_configure_optimizers_uses_native_optimizer_and_scheduler() -> None:
 
 
 def test_training_module_forwards_backbone_features_logs_task_metrics_and_batch_size() -> None:
-    task = _ConstantTask("first", 1.0, 2.0, extra_metrics={"margin": 0.5})
+    task = _ConstantTask("first", 1.0, 2.0, extra_logs={"margin": 0.5})
     module = TrainingModule(
         model=_TinyModel(),
         tasks={"first": task},
@@ -305,13 +327,13 @@ def test_training_module_routes_metric_views_once_per_group_and_validates_invari
             super().__init__("first", 1.0, 1.0)
             self.calls: list[str | None] = []
 
-        def metric_inputs(
+        def _metric_inputs(
             self,
             model_output: ModelOutput,
             batch: Batch,
             stage: Stage,
             *,
-            view: str | None = None,
+            view: str | None,
         ) -> tuple[torch.Tensor, torch.Tensor] | None:
             self.calls.append(view)
             return model_output.outputs[self.name], batch.targets[self.name]

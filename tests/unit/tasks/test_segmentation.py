@@ -10,6 +10,7 @@ from mlfw.core import (
     CATALOG,
     Batch,
     ConfigError,
+    DataError,
     Geometry,
     Layout,
     ModelError,
@@ -31,10 +32,10 @@ def test_mask_metadata_drives_prediction_loss_and_metrics() -> None:
     output = ModelOutput(outputs={"mask": logits})
     batch = Batch(inputs={}, size=1, targets={"mask": mask})
 
-    assert task.prediction_info == TensorInfo(layout=Layout.SPATIAL, channels=2)
-    assert task.loss_context() == {"ignore_index": 255, "num_classes": 2, "mode": "multiclass"}
-    assert task.metric_context() == {"num_classes": 2, "ignore_index": 255}
-    result = task.compute(output, batch, Stage.TRAIN)
+    assert task.output_info == TensorInfo(layout=Layout.SPATIAL, channels=2)
+    assert task.loss_kwargs() == {"ignore_index": 255, "num_classes": 2, "mode": "multiclass"}
+    assert task.metric_kwargs() == {"num_classes": 2, "ignore_index": 255}
+    result = task.compute_loss(output, batch, Stage.TRAIN)
     torch.testing.assert_close(result.loss, nn.CrossEntropyLoss()(logits[..., :1], mask[..., :1]))
     result.loss.backward()
     assert logits.grad is not None
@@ -50,11 +51,11 @@ def test_segmentation_handles_all_ignored_mask_and_composite_loss() -> None:
     all_ignored = torch.full((2, 4, 4), 255, dtype=torch.long)
 
     with pytest.raises(ConfigError, match=r"mask.*set_loss"):
-        task.compute(
+        task.compute_loss(
             ModelOutput(outputs={"mask": logits}), Batch(inputs={}, size=2, targets={"mask": all_ignored}), Stage.TRAIN
         )
     task.set_loss()
-    zero_res = task.compute(
+    zero_res = task.compute_loss(
         ModelOutput(outputs={"mask": logits}), Batch(inputs={}, size=2, targets={"mask": all_ignored}), Stage.TRAIN
     )
     assert torch.isfinite(zero_res.loss)
@@ -68,10 +69,10 @@ def test_segmentation_handles_all_ignored_mask_and_composite_loss() -> None:
         ),
     )
     mask = torch.randint(0, 3, (2, 4, 4))
-    comp_res = task.compute(
+    comp_res = task.compute_loss(
         ModelOutput(outputs={"mask": logits}), Batch(inputs={}, size=2, targets={"mask": mask}), Stage.TRAIN
     )
-    assert set(comp_res.metrics) == {"loss_ce", "loss_dice"}
+    assert set(comp_res.logs) == {"loss_ce", "loss_dice"}
     assert torch.isfinite(comp_res.loss)
 
 
@@ -87,24 +88,35 @@ def test_segmentation_requires_mask_and_class_count(target: TargetInfo, error: s
         SegmentationTask(target)
 
 
+@pytest.mark.parametrize("mask", [torch.zeros(2, 2, 2), torch.full((2, 2, 2), 255.0), torch.zeros(2, 1, 2, 2)])
+@pytest.mark.parametrize("channels", [1, 2])
+def test_segmentation_requires_integer_mask_planes_even_when_all_ignored(mask: torch.Tensor, channels: int) -> None:
+    info = TargetInfo("mask", classes=("bg", "fg"), geometry=Geometry.MASK, ignore_index=255)
+    task = BinarySegmentationTask(info) if channels == 1 else SegmentationTask(info)
+    task.set_loss()
+    batch = Batch({}, size=2, targets={"mask": mask})
+    for evaluate in (task.compute_loss, task.metric_inputs):
+        with pytest.raises(DataError, match=r"mask.*integer.*\(B, H, W\)"):
+            evaluate(ModelOutput({"mask": torch.zeros(2, channels, 2, 2)}), batch, Stage.VAL)
+
+
 def test_segmentation_rejects_mismatched_logits_and_target_resolution() -> None:
     target = TargetInfo(name="mask", geometry=Geometry.MASK, classes=("bg", "fg"))
     task = SegmentationTask(target)
     task.set_loss()
-    with pytest.raises(ModelError, match=r"mask.*resolution"):
-        task.compute(
-            ModelOutput(outputs={"mask": torch.zeros(1, 2, 4, 4)}),
-            Batch(inputs={}, size=1, targets={"mask": torch.zeros(1, 8, 8, dtype=torch.long)}),
-            Stage.TRAIN,
-        )
+    batch = Batch({}, size=1, targets={"mask": torch.zeros(1, 8, 8, dtype=torch.long)})
+    for evaluate in (task.compute_loss, task.metric_inputs):
+        with pytest.raises(ModelError, match=r"mask.*resolution"):
+            evaluate(ModelOutput({"mask": torch.zeros(1, 2, 4, 4)}), batch, Stage.TRAIN)
 
 
 def test_segmentation_rejects_extra_channels_even_when_every_pixel_is_ignored() -> None:
     task = SegmentationTask(TargetInfo("mask", geometry=Geometry.MASK, classes=("bg", "fg"), ignore_index=255))
     task.set_loss()
     batch = Batch(inputs={}, size=1, targets={"mask": torch.full((1, 2, 2), 255)})
-    with pytest.raises(ModelError, match=r"mask.*\(B, 2, H, W\).*\(1, 3, 2, 2\)"):
-        task.compute(ModelOutput(outputs={"mask": torch.zeros(1, 3, 2, 2)}), batch, Stage.TRAIN)
+    for evaluate in (task.compute_loss, task.metric_inputs):
+        with pytest.raises(ModelError, match=r"mask.*\(B, 2, H, W\).*\(1, 3, 2, 2\)"):
+            evaluate(ModelOutput(outputs={"mask": torch.zeros(1, 3, 2, 2)}), batch, Stage.TRAIN)
 
 
 def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None:
@@ -113,16 +125,16 @@ def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None
     task.set_loss()
 
     assert CATALOG.registry("tasks").get("binary_segmentation") is BinarySegmentationTask
-    assert task.prediction_info == TensorInfo(layout=Layout.SPATIAL, channels=1)
-    assert task.loss_context() == {"ignore_index": 255, "num_classes": 2, "mode": "binary"}
-    assert task.metric_context() == {"ignore_index": 255}
+    assert task.output_info == TensorInfo(layout=Layout.SPATIAL, channels=1)
+    assert task.loss_kwargs() == {"ignore_index": 255, "num_classes": 2, "mode": "binary"}
+    assert task.metric_kwargs() == {"ignore_index": 255}
 
     logits = torch.tensor([[[[3.0, -3.0], [3.0, 5.0]]]], requires_grad=True)
     mask = torch.tensor([[[1, 0], [1, 255]]])
     batch = Batch(inputs={}, size=1, targets={"fg": mask})
     output = ModelOutput(outputs={"fg": logits})
 
-    res = task.compute(output, batch, Stage.TRAIN)
+    res = task.compute_loss(output, batch, Stage.TRAIN)
     assert torch.isfinite(res.loss)
     res.loss.backward()
     assert logits.grad is not None
@@ -135,11 +147,11 @@ def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None
             weights={"bce": 0.5, "dice": 0.5},
         ),
     )
-    comp = task.compute(output, batch, Stage.TRAIN)
-    assert set(comp.metrics) == {"loss_bce", "loss_dice"}
+    comp = task.compute_loss(output, batch, Stage.TRAIN)
+    assert set(comp.logs) == {"loss_bce", "loss_dice"}
 
     # Real BinaryJaccardIndex metric updates cleanly from metric_inputs.
-    iou = BinaryJaccardIndex(**task.metric_context())
+    iou = BinaryJaccardIndex(**task.metric_kwargs())
     pair = task.metric_inputs(output, batch, Stage.VAL)
     assert pair is not None
     iou.update(*pair)
@@ -147,7 +159,9 @@ def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None
     assert torch.allclose(task.predict(logits), logits.sigmoid())
 
     # All-ignored mask returns 0 without NaN.
-    zero_res = task.compute(output, Batch(inputs={}, size=1, targets={"fg": torch.full((1, 2, 2), 255)}), Stage.TRAIN)
+    zero_res = task.compute_loss(
+        output, Batch(inputs={}, size=1, targets={"fg": torch.full((1, 2, 2), 255)}), Stage.TRAIN
+    )
     assert torch.isfinite(zero_res.loss)
     assert zero_res.loss.item() == 0.0
 
@@ -159,7 +173,7 @@ def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None
         Stage.VAL,
     )
     assert small_pair is not None
-    small_iou = BinaryJaccardIndex(**task.metric_context())
+    small_iou = BinaryJaccardIndex(**task.metric_kwargs())
     small_iou.update(*small_pair)
     assert small_iou.compute().item() == 1.0
 
@@ -170,4 +184,4 @@ def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None
             TargetInfo(name="fg", geometry=Geometry.MASK, classes=("bg", "a", "b")),
         )
     with pytest.raises(ModelError, match=r"\(B, 1, H, W\)"):
-        task.compute(ModelOutput(outputs={"fg": torch.zeros(1, 2, 2, 2)}), batch, Stage.TRAIN)
+        task.compute_loss(ModelOutput(outputs={"fg": torch.zeros(1, 2, 2, 2)}), batch, Stage.TRAIN)

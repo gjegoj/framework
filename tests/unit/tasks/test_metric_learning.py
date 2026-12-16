@@ -7,6 +7,7 @@ from mlfw.core import (
     CATALOG,
     Batch,
     ConfigError,
+    DataError,
     Geometry,
     Layout,
     ModelError,
@@ -26,21 +27,21 @@ def test_metric_learning_task_open_set_train_val_and_normalized_predictions() ->
 
     assert CATALOG.registry("tasks").get("metric_learning") is MetricLearningTask
     assert isinstance(task.loss, ArcFaceLoss)
-    assert task.prediction_info == TensorInfo(layout=Layout.GLOBAL, channels=12)
-    assert task.loss_context() == {"num_classes": 4, "embedding_dim": 12}
+    assert task.output_info == TensorInfo(layout=Layout.GLOBAL, channels=12)
+    assert task.loss_kwargs() == {"num_classes": 4, "embedding_dim": 12}
 
     embeddings = torch.randn(4, 12, requires_grad=True)
     train_batch = Batch(inputs={}, size=4, targets={"identity": torch.tensor([0, 1, 2, 3])})
     train_out = ModelOutput(outputs={"identity": embeddings})
 
-    train_res = task.compute(train_out, train_batch, Stage.TRAIN)
+    train_res = task.compute_loss(train_out, train_batch, Stage.TRAIN)
     assert torch.isfinite(train_res.loss) and train_res.loss.item() > 0.0
     train_res.loss.backward()
     assert task.loss.prototypes.grad is not None
 
     # Open-set validation/test carry unseen IDs >= num_train_classes -> returns 0 loss without IndexError.
     val_batch = Batch(inputs={}, size=4, targets={"identity": torch.tensor([4, 4, 5, 5])})
-    val_res = task.compute(train_out, val_batch, Stage.VAL)
+    val_res = task.compute_loss(train_out, val_batch, Stage.VAL)
     assert val_res.loss.item() == 0.0
 
     # Gallery metric inputs are skipped on TRAIN and L2-normalized on VAL/TEST.
@@ -55,6 +56,15 @@ def test_metric_learning_task_open_set_train_val_and_normalized_predictions() ->
     assert torch.isfinite(task.predict(torch.zeros(2, 12, dtype=torch.float16))).all()
 
 
+def test_open_set_evaluation_rejects_fractional_ids_before_converting_to_indices() -> None:
+    task = MetricLearningTask(TargetInfo("identity", classes=("a", "b"), open_set=True), embedding_dim=2)
+    task.set_loss()
+    batch = Batch({}, size=2, targets={"identity": torch.tensor([0.1, 0.9])})
+    for evaluate in (task.compute_loss, task.metric_inputs):
+        with pytest.raises(DataError, match=r"identity.*integer"):
+            evaluate(ModelOutput({"identity": torch.eye(2)}), batch, Stage.VAL)
+
+
 def test_metric_learning_task_closed_set_loss_and_ignore_index_filtering() -> None:
     info = TargetInfo(name="identity", classes=("c0", "c1", "c2"), ignore_index=-100, open_set=False)
     task = MetricLearningTask(info, embedding_dim=8)
@@ -65,7 +75,7 @@ def test_metric_learning_task_closed_set_loss_and_ignore_index_filtering() -> No
     output = ModelOutput(outputs={"identity": embeddings})
 
     # Closed-set validation computes real ArcFace loss (ignoring -100).
-    val_res = task.compute(output, batch, Stage.VAL)
+    val_res = task.compute_loss(output, batch, Stage.VAL)
     assert torch.isfinite(val_res.loss) and val_res.loss.item() > 0.0
 
     # metric_inputs filters out -100 so ignored samples never collapse into a fake shared identity.
@@ -88,7 +98,7 @@ def test_metric_learning_defers_trainable_prototypes_until_loss_selection() -> N
     assert task.loss is None
     assert not list(task.parameters())
     with pytest.raises(ConfigError, match=r"identity.*set_loss"):
-        task.compute(
+        task.compute_loss(
             ModelOutput(outputs={"identity": torch.ones(1, 4)}),
             Batch(inputs={}, size=1, targets={"identity": torch.tensor([2])}),
             Stage.VAL,
@@ -115,7 +125,7 @@ def test_metric_learning_task_validation_errors() -> None:
     task = MetricLearningTask(valid_info, embedding_dim=8)
     task.set_loss()
     with pytest.raises(ModelError, match=r"\(B, 8\)"):
-        task.compute(
+        task.compute_loss(
             ModelOutput(outputs={"id": torch.zeros(2, 4)}),
             Batch(inputs={}, size=2, targets={"id": torch.tensor([0, 1])}),
             Stage.TRAIN,

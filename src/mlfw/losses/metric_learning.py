@@ -61,8 +61,8 @@ class ArcFaceLoss(nn.Module):
     the backbone and embedding head without training identities.
 
     Args:
-        num_classes (int): Number of training identities (injected via ``loss_context``).
-        embedding_dim (int): Embedding width matching the task head output (injected via ``loss_context``).
+        num_classes (int): Number of training identities (injected via ``loss_kwargs``).
+        embedding_dim (int): Embedding width matching the task head output (injected via ``loss_kwargs``).
         margin (float): Angular margin in radians in ``[0, pi)``. Defaults to ``0.5``.
         scale (float): Logit temperature multiplier ``> 0``. Defaults to ``64.0``.
         ignore_index (int | None): Optional integer target index excluded from the loss.
