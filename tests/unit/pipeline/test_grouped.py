@@ -43,18 +43,16 @@ from unit.tasks.test_ranking import OrderedMarginLoss
 
 
 class PixelModel(ImageModel):
+    feature_info: Mapping[str, TensorInfo] = {"pooled": TensorInfo(Layout.GLOBAL, 1)}
+
     def __init__(self) -> None:
         super().__init__()
         self.encoder = nn.Identity()
         self.calls = 0
 
-    @property
-    def feature_info(self) -> dict[str, TensorInfo]:
-        return {"pooled": TensorInfo(Layout.GLOBAL, 1)}
-
-    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
+    def encode_images(self, images: Tensor) -> dict[str, Tensor]:
         self.calls += 1
-        return {"pooled": self.encoder(self._image(inputs)[:, :1, 0, 0])}
+        return {"pooled": self.encoder(images[:, :1, 0, 0])}
 
 
 class PreferenceEncoder(TargetEncoder):
@@ -174,6 +172,7 @@ def test_ordered_groups_restore_rows_and_keep_the_final_validation_batch(tmp_pat
     assert [len(batch) for batch in batches] == [4, 1]
     batch = batches[0]
     assert batch.meta["index"] == [0, 1, 2, 3]
+    batch.inputs["y"].requires_grad_()
     prediction = model(batch.inputs)
     assert model.calls == 2
     expected = torch.arange(16.0, 28.0).reshape(4, 3)[:, : len(raw["model"]["inputs"])]
@@ -191,7 +190,11 @@ def test_ordered_groups_restore_rows_and_keep_the_final_validation_batch(tmp_pat
     else:
         assert isinstance(task, RankingTask)
         torch.testing.assert_close(batch.targets["score"], torch.tensor([1, 0, 1, 0]))
-        assert task.compute_loss(prediction, batch, Stage.VAL).loss.item() == 1.0
+        loss = task.compute_loss(prediction, batch, Stage.VAL).loss
+        assert loss.item() == 1.0
+        loss.backward()
+        # The second and fourth pairs already satisfy the margin.
+        torch.testing.assert_close(batch.inputs["y"].grad[:, 0, 0, 0], torch.tensor([0.25, 0.0, 0.25, 0.0]))
         task.set_loss(RankNetLoss())
     assert task.compute_loss(model(batches[1].inputs), batches[1], Stage.VAL).loss.isfinite()
 

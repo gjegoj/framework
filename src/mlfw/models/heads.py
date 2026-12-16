@@ -70,7 +70,7 @@ class Head(nn.Module, ABC):
     def forward(self, inputs: Tensor) -> Tensor:
         """Map one batch of features to task predictions."""
 
-    def validate_layout(self, feature: TensorInfo | None, prediction: TensorInfo) -> None:
+    def validate_layout(self, feature: TensorInfo | None, output_info: TensorInfo) -> None:
         """Check layout constraints at construction when the source layout is known."""
 
 
@@ -84,8 +84,8 @@ class PooledHead(Head):
         if pooling is not None:
             self.pooling, self.pooled_features = _build_pooling(pooling, in_features)
 
-    def validate_layout(self, feature: TensorInfo | None, prediction: TensorInfo) -> None:
-        if prediction.layout is not Layout.GLOBAL:
+    def validate_layout(self, feature: TensorInfo | None, output_info: TensorInfo) -> None:
+        if output_info.layout is not Layout.GLOBAL:
             raise ConfigError(f"{type(self).__name__} produces global logits.")
         if feature is None:
             return
@@ -223,8 +223,8 @@ class ConvHead(Head):
         self.out_features = out_features
         self.conv = nn.Conv2d(in_features, out_features, kernel_size=kernel_size, padding=kernel_size // 2, bias=bias)
 
-    def validate_layout(self, feature: TensorInfo | None, prediction: TensorInfo) -> None:
-        if prediction.layout is not Layout.SPATIAL:
+    def validate_layout(self, feature: TensorInfo | None, output_info: TensorInfo) -> None:
+        if output_info.layout is not Layout.SPATIAL:
             raise ConfigError(f"{type(self).__name__} produces spatial logits.")
         if feature is not None and feature.layout is not Layout.SPATIAL:
             raise ConfigError(f"{type(self).__name__} requires a spatial feature map, got {feature.layout}.")

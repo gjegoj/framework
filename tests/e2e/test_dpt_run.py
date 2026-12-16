@@ -17,7 +17,7 @@ from mlfw.pipeline.build import build_experiment
 pytestmark = pytest.mark.e2e
 
 
-def test_dinov3_dpt_yaml_matches_native_forward(classification_config: Callable[[], Path]) -> None:
+def test_dinov3_dpt_uses_normalized_timm_stages(classification_config: Callable[[], Path]) -> None:
     path = classification_config()
     raw = yaml.safe_load(path.read_text())
     raw["vars"] = {"image_size": [224, 224]}
@@ -25,6 +25,7 @@ def test_dinov3_dpt_yaml_matches_native_forward(classification_config: Callable[
         "arch": "dpt",
         "encoder_name": "tu-vit_small_plus_patch16_dinov3.lvd1689m",
         "encoder_weights": None,
+        "encoder_output_indices": [1, 4, 7, 11],
         "global_pool": "token",
         "dynamic_img_size": False,
         "img_size": "${vars.image_size}",
@@ -63,6 +64,13 @@ def test_dinov3_dpt_yaml_matches_native_forward(classification_config: Callable[
     native.segmentation_head.load_state_dict(model.get_submodule("heads.parts").state_dict())
     image = experiment.data.example_inputs()["image"]
     with torch.inference_mode():
+        stages, tokens = zip(
+            *native.encoder.model.forward_intermediates(
+                image, indices=[1, 4, 7, 11], norm=True, return_prefix_tokens=True, intermediates_only=True
+            ),
+            strict=True,
+        )
+        expected = native.segmentation_head(native.decoder(list(stages), list(tokens)))
         actual = model({"image": image}).outputs["parts"]
         assert actual.shape == (1, 3, 224, 224)
-        torch.testing.assert_close(actual, native(image))
+        torch.testing.assert_close(actual, expected)

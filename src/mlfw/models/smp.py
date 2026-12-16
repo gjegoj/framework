@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +44,12 @@ def _build_native_head_factory(native: Any) -> tuple[int, Callable[..., Head]]:
 
 @model_registry.register("smp")
 class SmpModel(ImageModel):
-    """Share one SMP encoder pass between the native decoder and a pooled image feature."""
+    """Share one SMP encoder pass between the native decoder and a pooled image feature.
+
+    With DPT, DINOv3 features use the backbone's final LayerNorm at each selected stage.
+    Earlier v3 checkpoints trained on unnormalized stages have the same weight keys
+    but can produce different predictions.
+    """
 
     def __init__(
         self,
@@ -74,34 +79,41 @@ class SmpModel(ImageModel):
         self.encoder = native.encoder
         self.decoder = native.decoder
         self._stride = native.encoder.output_stride if native.requires_divisible_input_shape else 1
+
         self._dpt = isinstance(native, smp.DPT)
-        decoder_channels, self._new_head = _build_native_head_factory(native)
-        self._feature_info: dict[str, TensorInfo] = {
-            FeatureKey.DECODER: TensorInfo(Layout.SPATIAL, decoder_channels),
-            FeatureKey.POOLED: TensorInfo(Layout.GLOBAL, self.encoder.out_channels[-1]),
-        }
+        encoder_config = self.encoder.model.pretrained_cfg if self._dpt else {}
+        self._normalize_dinov3_stages = "_dinov3" in encoder_config.get("architecture", "")
+
+        self._decoder_channels, self._new_head = _build_native_head_factory(native)
         if checkpoint_path is not None:
             load_backbone_weights(self, checkpoint_path, ignored_prefixes=_SMP_IGNORED_HEAD_PREFIXES)
 
-    @property
+    @cached_property
     def feature_info(self) -> Mapping[str, TensorInfo]:
-        return self._feature_info
+        return {
+            FeatureKey.DECODER: TensorInfo(Layout.SPATIAL, self._decoder_channels),
+            FeatureKey.POOLED: TensorInfo(Layout.GLOBAL, self.encoder.out_channels[-1]),
+        }
 
-    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
-        image = self._image(inputs)
-        if any(size % self._stride for size in image.shape[-2:]):
-            raise ModelError(f"SMP input height and width must be divisible by {self._stride}, got {image.shape[-2:]}.")
+    def encode_images(self, images: Tensor) -> dict[str, Tensor]:
+        if any(size % self._stride for size in images.shape[-2:]):
+            raise ModelError(f"SMP height and width must be divisible by {self._stride}, got {images.shape[-2:]}.")
         if self._dpt:
-            stages, prefix_tokens = self.encoder(image)
+            stages, prefix_tokens = self.encoder(images)
+            if self._normalize_dinov3_stages:
+                # SMP returns unnormalized stages. DINOv3 applies the same learned norm to every token.
+                norm = self.encoder.model.norm
+                stages = [norm(stage.movedim(1, -1)).movedim(-1, 1) for stage in stages]
+                prefix_tokens = [norm(tokens) if tokens is not None else None for tokens in prefix_tokens]
             decoded = self.decoder(stages, prefix_tokens)
         else:
-            stages = self.encoder(image)
+            stages = self.encoder(images)
             decoded = self.decoder(stages)
         return {FeatureKey.DECODER: decoded, FeatureKey.POOLED: stages[-1].mean(dim=(-2, -1))}
 
-    def default_head(self, source: str, prediction: TensorInfo, in_features: int) -> Head:
-        if source == FeatureKey.DECODER and prediction.layout == Layout.SPATIAL:
-            native = self._new_head(in_channels=in_features, out_channels=prediction.channels)
+    def default_head(self, source: str, output_info: TensorInfo, in_features: int) -> Head:
+        if source == FeatureKey.DECODER and output_info.layout == Layout.SPATIAL:
+            native = self._new_head(in_channels=in_features, out_channels=output_info.channels)
             initialize_head(native)
             return native
-        return super().default_head(source, prediction, in_features)
+        return super().default_head(source, output_info, in_features)

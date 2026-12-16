@@ -10,7 +10,7 @@ import torch
 from torch import Tensor, nn
 
 from mlfw.core import ConfigError, InputInfo, Layout, Modality, ModelError, TensorInfo
-from mlfw.models.base import ImageModel, Model
+from mlfw.models.base import FeatureKey, ImageModel, Model
 from mlfw.models.heads import ConvHead, Head, LinearHead, MLPHead
 
 
@@ -65,6 +65,14 @@ def test_width_error_mentions_source_and_expected_channels() -> None:
         model(_inputs())
 
 
+def test_unknown_head_source_reports_plain_feature_names() -> None:
+    with pytest.raises(ConfigError) as error:
+        _Fusion().add_head("score", FeatureKey.DECODER, LinearHead(2, 1))
+    assert str(error.value) == (
+        "Head 'score' references unknown model feature 'decoder'. Available: ['embedding', 'pooled']."
+    )
+
+
 @pytest.mark.parametrize("name", ["type", "eval", "keys", "a.b", ""])
 def test_invalid_head_names_raise_config_error(name: str) -> None:
     with pytest.raises(ConfigError):
@@ -112,6 +120,63 @@ def test_available_features_unifies_native_embedding_projection_and_aliases() ->
         "embedding": TensorInfo(channels=5, layout=Layout.GLOBAL),
         "merged": None,
     }
+
+
+def test_model_rejects_declaring_both_pooled_and_embedding() -> None:
+    class Ambiguous(_Fusion):
+        feature_info: Mapping[str, TensorInfo] = {key: TensorInfo(Layout.GLOBAL, 2) for key in ("pooled", "embedding")}
+
+    with pytest.raises(ConfigError, match=r"pooled.*embedding"):
+        Ambiguous().add_head("score", "embedding", LinearHead(2, 1))
+
+
+def test_model_cannot_overwrite_an_undeclared_embedding() -> None:
+    class Ambiguous(_Fusion):
+        def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
+            return {**super().extract_features(inputs), "embedding": inputs["offset"]}
+
+    with pytest.raises(ModelError, match=r"pooled.*embedding"):
+        Ambiguous().forward_features(_inputs())
+
+
+@pytest.mark.parametrize("names", [("embedding",), ("pooled", "descriptor")])
+def test_native_feature_reaches_the_head_and_keeps_gradients(names: tuple[str, ...]) -> None:
+    class Custom(Model):
+        feature_info: Mapping[str, TensorInfo] = {name: TensorInfo(Layout.GLOBAL, 1) for name in names}
+
+        def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
+            return {key: inputs[key] for key in self.feature_info}
+
+    model = Custom()
+    source = names[-1]
+    head = LinearHead(1, 1, bias=False)
+    nn.init.ones_(head.fc.weight)
+    model.add_head("score", source, head)
+    weight = torch.tensor(3.0, requires_grad=True)
+    values = torch.tensor([[1.0], [2.0]])
+    scores = model({"pooled": values, source: weight * values}).outputs["score"]
+    torch.testing.assert_close(scores, torch.tensor([[3.0], [6.0]]))
+    scores.sum().backward()
+    torch.testing.assert_close(weight.grad, torch.tensor(3.0))
+
+
+@pytest.mark.parametrize("projection", [nn.Flatten(start_dim=0), nn.MaxPool1d(2, return_indices=True)])
+def test_projection_must_return_a_matrix(projection: nn.Module) -> None:
+    model = _Fusion()
+    model.configure_features({}, projection)
+    with pytest.raises(ModelError, match="projection"):
+        model.forward_features(_inputs())
+
+
+def test_projection_cannot_drop_rows() -> None:
+    class FirstRow(nn.Module):
+        def forward(self, pooled: Tensor) -> Tensor:
+            return pooled[:1]
+
+    model = _Fusion()
+    model.configure_features({}, FirstRow())
+    with pytest.raises(ModelError, match=r"projection.*2.*\(1, 2\)"):
+        model({name: value.expand(2, *value.shape[1:]) for name, value in _inputs().items()})
 
 
 def test_projection_rejects_pooling_at_configuration_time() -> None:
@@ -372,6 +437,8 @@ def test_overlapping_forwards_capture_only_their_own_activations() -> None:
 
 
 class _CountingImageModel(ImageModel):
+    feature_info: Mapping[str, TensorInfo] = {"pooled": TensorInfo(Layout.GLOBAL, 1)}
+
     def __init__(self) -> None:
         super().__init__()
         self.encoder = nn.Conv2d(1, 1, kernel_size=1, bias=False)
@@ -382,18 +449,30 @@ class _CountingImageModel(ImageModel):
         nn.init.zeros_(head.fc.bias)
         self.add_head("task", "embedding", head)
 
-    @property
-    def feature_info(self) -> Mapping[str, TensorInfo]:
-        return {"pooled": TensorInfo(channels=1, layout=Layout.GLOBAL)}
-
-    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
+    def encode_images(self, images: Tensor) -> dict[str, Tensor]:
         self.encoder_calls += 1
-        encoded = self.encoder(self._image(inputs))
+        encoded = self.encoder(images)
         return {"pooled": encoded.mean(dim=(2, 3))}
 
 
 def _images(*names: str) -> dict[str, InputInfo]:
     return {name: InputInfo(name, Modality.IMAGE) for name in names}
+
+
+def test_image_model_requires_an_image_stream() -> None:
+    with pytest.raises(ConfigError, match="at least one image"):
+        _CountingImageModel().resolve_inputs({"text": InputInfo("text", Modality.TEXT)})
+
+
+@pytest.mark.parametrize("image", [torch.zeros(2, 1, 4, 4, dtype=torch.uint8), torch.zeros(1, 4, 4)])
+def test_single_image_requires_a_floating_point_batch(image: Tensor) -> None:
+    model = _CountingImageModel()
+    model.resolve_inputs(_images("photo"))
+    with pytest.raises(ModelError, match=r"floating-point \[B, C, H, W\].*photo") as error:
+        model.extract_features({"photo": image})
+    assert str(tuple(image.shape)) in str(error.value)
+    assert str(image.dtype) in str(error.value)
+    assert model.encoder_calls == 0
 
 
 @pytest.mark.parametrize("single", ["right", ["right"]])

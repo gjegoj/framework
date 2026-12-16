@@ -9,8 +9,8 @@ import timm
 import torch
 from timm.models.mobilenetv3 import MobileNetV3
 
-import mlfw.models  # noqa: F401
 from mlfw.core import CATALOG, ConfigError, Layout
+from mlfw.models import SmpModel
 
 
 def test_mobilenet_uses_native_pre_logits_width_and_unpooled_features() -> None:
@@ -41,7 +41,7 @@ def test_mobilenet_uses_native_pre_logits_width_and_unpooled_features() -> None:
         (
             "dpt",
             {
-                "encoder_name": "tu-vit_small_patch16_dinov3",
+                "encoder_name": "tu-vit_tiny_patch16_224",
                 "img_size": 64,
                 "embed_dim": 96,
                 "num_heads": 3,
@@ -69,6 +69,28 @@ def test_smp_preserves_native_decoder_and_prediction(arch: str, options: dict[st
         torch.testing.assert_close(features["pooled"], last.mean(dim=(-2, -1)))
         torch.testing.assert_close(head(features["decoder"]), native(image))
     assert {name.split(".")[0] for name in model.state_dict()} == {"encoder", "decoder"}
+
+
+def test_dinov3_dpt_uses_the_encoder_norm_for_pooled_and_decoder_features() -> None:
+    model = SmpModel(
+        "dpt",
+        encoder_name="tu-vit_small_patch16_dinov3",
+        img_size=64,
+        embed_dim=96,
+        num_heads=3,
+        decoder_fusion_channels=16,
+        decoder_intermediate_channels=(8, 16, 32, 32),
+    ).eval()
+    image = torch.randn(2, 3, 64, 64)
+    vit = model.encoder.model
+    with torch.no_grad():
+        patches = vit.forward_features(image)[:, vit.num_prefix_tokens :]
+    features = model.extract_features({"image": image})
+    torch.testing.assert_close(features["pooled"], patches.mean(dim=1))
+    assert {name.split(".")[0] for name in model.state_dict()} == {"encoder", "decoder"}
+    features["decoder"].square().mean().backward()
+    for parameter in (vit.norm.weight, vit.norm.bias):
+        assert parameter.grad is not None and parameter.grad.abs().sum() > 0
 
 
 @pytest.mark.parametrize(

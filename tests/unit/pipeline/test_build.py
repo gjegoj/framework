@@ -609,6 +609,22 @@ def test_explicit_width_skips_probe_and_names_mismatched_source(tmp_path: Path) 
         model({"features": torch.ones(3, 1)})
 
 
+def test_default_head_reports_the_inferred_width_and_source(tmp_path: Path) -> None:
+    model = build_experiment(make_config(tmp_path)).training_module.model
+    with pytest.raises(ModelError, match=r"Head 'label' source 'embedding' expected 1 channels, got 3"):
+        model({"features": torch.ones(4, 3)})
+
+
+def test_unknown_head_source_lists_feature_names_and_aliases(tmp_path: Path) -> None:
+    config = routed_config(tmp_path)
+    config.tasks["label"].head = HeadConfig(target="linear", source="embeddingg")
+    with pytest.raises(ConfigError) as error:
+        build_experiment(config)
+    assert str(error.value) == (
+        "Task 'label' reads unknown feature 'embeddingg'. Available: ['early', 'embedding', 'pooled']."
+    )
+
+
 def test_projection_and_its_published_hidden_layer_are_on_the_prediction_path(tmp_path: Path) -> None:
     config = routed_config(tmp_path)
     config.model.projection = ComponentConfig(target="mlp", out_features=2, hidden_features=[3])

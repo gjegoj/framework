@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -84,15 +85,15 @@ class TimmModel(ImageModel):
             )
         self._model_name = model_name
         self._nhwc_unpooled = getattr(self.encoder, "output_fmt", None) == "NHWC"
+
+    @cached_property
+    def feature_info(self) -> Mapping[str, TensorInfo | None]:
+        channels = self.encoder.num_features
         is_spatial = self._nhwc_unpooled or _has_spatial_unpooled(self.encoder)
-        self._feature_info: dict[str, TensorInfo | None] = {
+        return {
             FeatureKey.POOLED: TensorInfo(Layout.GLOBAL, getattr(self.encoder, "head_hidden_size", channels)),
             FeatureKey.UNPOOLED: TensorInfo(Layout.SPATIAL, channels) if is_spatial else None,
         }
-
-    @property
-    def feature_info(self) -> Mapping[str, TensorInfo | None]:
-        return self._feature_info
 
     def infer_feature_info(self, source: str, tensor: Tensor) -> TensorInfo:
         """Reject blind NCHW probing on NHWC timm backbones where internal 4D layers may be channels-last."""
@@ -104,8 +105,8 @@ class TimmModel(ImageModel):
             )
         return super().infer_feature_info(source, tensor)
 
-    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
-        raw = self.encoder.forward_features(self._image(inputs))
+    def encode_images(self, images: Tensor) -> dict[str, Tensor]:
+        raw = self.encoder.forward_features(images)
         pooled = self.encoder.forward_head(raw, pre_logits=True)
         if not isinstance(raw, Tensor) or not isinstance(pooled, Tensor) or pooled.ndim != 2:
             raise ModelError("timm forward_features and forward_head must produce a feature Tensor and a [B,C] Tensor.")

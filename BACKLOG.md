@@ -117,6 +117,11 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 
 ## 2026-12-16
 
+### Unused Trainable Parameters under DDP
+- **Why** — Default DDP can fail on the second step when trainable parameters do not contribute to the loss. DPT skips the final norm and classifier of `tu-vit_tiny_patch16_224`. Selecting DINOv3 stages `[1, 4, 7, 10]` leaves block 11 unused. An SMP model trained only through `embedding` leaves its decoder unused.
+- **What's needed** — During the training review, test two consecutive steps for these cases. Include DINOv3 segmentation ending at block 11 and U-Net with both segmentation and classification as controls. Preserve checkpoint keys and the default strategy.
+- **Workaround** — For intentionally unused branches, set `training.strategy` to `ddp_find_unused_parameters_true`.
+
 ### Validation Loss with Missing Labels
 - **Why** — `TrainingModule` weights each batch loss by its row count. When cross-entropy excludes ignored labels, changing the batch size can change which checkpoint wins on `val/loss`.
 - **What's needed** — During the training review, aggregate evaluation losses using the denominator of each reduction. Account for all-ignored batches, pixel masks and class weights. Preserve training gradients.

@@ -66,7 +66,11 @@ class Model(nn.Module, ABC):
     @property
     @abstractmethod
     def feature_info(self) -> Mapping[str, TensorInfo | None]:
-        """Declare native features returned by `extract_features` (`None` if shape is non-standard)."""
+        """Declare native features returned by ``extract_features`` (``None`` for a non-standard shape).
+
+        When a model provides ``pooled``, the framework derives ``embedding`` from it
+        using the optional shared projection. Use a distinct name for an independent branch.
+        """
 
     @abstractmethod
     def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
@@ -80,12 +84,12 @@ class Model(nn.Module, ABC):
         if inputs is not None:
             raise ConfigError(f"model.inputs is not supported by {type(self).__name__}.")
 
-    def default_head(self, source: str, prediction: TensorInfo, in_features: int) -> Head:
+    def default_head(self, source: str, output_info: TensorInfo, in_features: int) -> Head:
         """Build the default prediction head when a task does not declare one explicitly."""
         feature = self.available_features.get(source)
-        if prediction.layout != Layout.GLOBAL or (feature is not None and feature.layout != Layout.GLOBAL):
-            raise ConfigError(f"No default head for source {source!r} and {prediction.layout} prediction.")
-        return LinearHead(in_features, prediction.channels)
+        if output_info.layout != Layout.GLOBAL or (feature is not None and feature.layout != Layout.GLOBAL):
+            raise ConfigError(f"No default head for source {str(source)!r} and {output_info.layout} prediction.")
+        return LinearHead(in_features, output_info.channels)
 
     def infer_feature_info(self, source: str, tensor: Tensor) -> TensorInfo:
         """Infer shape contract for a probed feature tensor whose layout was not statically declared."""
@@ -102,6 +106,8 @@ class Model(nn.Module, ABC):
         """All addressable model features: native outputs, shared embedding, and hooked features."""
         features: dict[str, TensorInfo | None] = dict(self.feature_info)
         if FeatureKey.POOLED in features:
+            if FeatureKey.EMBEDDING in features:
+                raise ConfigError("A model declaring 'pooled' cannot also declare 'embedding'. Rename one feature.")
             if self.projection is None:
                 features[FeatureKey.EMBEDDING] = features[FeatureKey.POOLED]
             elif self._projection_out_features is not None:
@@ -147,9 +153,12 @@ class Model(nn.Module, ABC):
         _validate_module_name(name, label="head")
         if name in self.heads:
             raise ConfigError(f"Duplicate head {name!r}.")
-        if source not in self.available_features:
-            available = sorted(self.available_features)
-            raise ConfigError(f"Head {name!r} references unknown model feature {source!r}. Available: {available}.")
+        known = self.available_features
+        if source not in known:
+            available = sorted(map(str, known))
+            raise ConfigError(
+                f"Head {name!r} references unknown model feature {str(source)!r}. Available: {available}."
+            )
         hooks = FeatureHooks(head, features) if features else None
         self.heads[name] = head
         self._head_routes[name] = _HeadRoute(source=source, expected_in_features=in_features, hooks=hooks)
@@ -195,13 +204,21 @@ class Model(nn.Module, ABC):
         features = self.extract_features(inputs)
         if missing := self.feature_info.keys() - features.keys():
             raise ModelError(f"Model omitted declared features {sorted(missing)}.")
-        if FeatureKey.POOLED in features:
-            pooled = features[FeatureKey.POOLED]
-            if not isinstance(pooled, Tensor) or pooled.ndim != 2:
-                raise ModelError("Feature 'pooled' must be a [B,C] tensor.")
-            embedding = pooled if self.projection is None else self.projection(pooled)
-            features = {**features, FeatureKey.EMBEDDING: embedding}
-        return features
+        if FeatureKey.POOLED not in features:
+            return features
+        if FeatureKey.EMBEDDING in features:
+            raise ModelError("A model returning 'pooled' cannot also return 'embedding'. Rename one feature.")
+
+        pooled = features[FeatureKey.POOLED]
+        if not isinstance(pooled, Tensor) or pooled.ndim != 2:
+            raise ModelError("Feature 'pooled' must be a [B,C] tensor.")
+        embedding = pooled
+        if self.projection is not None:
+            embedding = self.projection(pooled)
+            if not isinstance(embedding, Tensor) or embedding.ndim != 2 or embedding.shape[0] != pooled.shape[0]:
+                actual = tuple(embedding.shape) if isinstance(embedding, Tensor) else type(embedding).__name__
+                raise ModelError(f"Model projection must return a [{pooled.shape[0]}, D] tensor, got {actual}.")
+        return {**features, FeatureKey.EMBEDDING: embedding}
 
     def _forward_head(
         self, head_name: str, head: nn.Module, features: Mapping[str, Tensor]
@@ -214,7 +231,7 @@ class Model(nn.Module, ABC):
             and head_input.shape[1] != route.expected_in_features
         ):
             raise ModelError(
-                f"Head {head_name!r} source {route.source!r} expected {route.expected_in_features} channels, "
+                f"Head {head_name!r} source {str(route.source)!r} expected {route.expected_in_features} channels, "
                 f"got {head_input.shape[1]}."
             )
         if route.hooks is None:
@@ -232,10 +249,14 @@ class Model(nn.Module, ABC):
         return selected
 
 
-def _image_tensor(inputs: Mapping[str, Any], key: str) -> Tensor:
+def _image_tensor(inputs: Mapping[str, Any], key: str, *, views: int = 1) -> Tensor:
     image = inputs.get(key)
     if not isinstance(image, Tensor):
         raise ModelError(f"Expected a Tensor input named '{key}', got {type(image).__name__}. Inputs: {list(inputs)}.")
+    valid_shape = image.ndim == 4 if views == 1 else (image.ndim == 5 and image.shape[1] == views)
+    if not valid_shape or not image.is_floating_point():
+        expected = "[B, C, H, W]" if views == 1 else f"[B, {views}, C, H, W]"
+        raise ModelError(f"Expected floating-point {expected} for '{key}', got {tuple(image.shape)} ({image.dtype}).")
     return image
 
 
@@ -243,10 +264,6 @@ def _stack_images(inputs: Mapping[str, Any], names: tuple[str, ...]) -> Tensor:
     images = [_image_tensor(inputs, key) for key in names]
     first = images[0]
     for key, image in zip(names, images, strict=True):
-        if image.ndim != 4 or not image.is_floating_point():
-            raise ModelError(
-                f"Expected floating-point [B, C, H, W] for '{key}', got shape {tuple(image.shape)} ({image.dtype})."
-            )
         if image.shape != first.shape or image.dtype != first.dtype or image.device != first.device:
             raise ModelError(
                 f"Input '{key}' ({tuple(image.shape)}, {image.dtype}, {image.device}) does not match "
@@ -258,10 +275,32 @@ def _stack_images(inputs: Mapping[str, Any], names: tuple[str, ...]) -> Tensor:
 
 
 class ImageModel(Model):
-    """Run one image encoder over individual images, stacked views or ordered image inputs."""
+    """Run a shared encoder over single images, repeated views or ordered image groups.
+
+    Declare ``feature_info`` and implement ``encode_images``. The encoder sees one flat
+    batch in row order. Only the head outputs regain the group axis.
+
+    Use ``forward_features`` to inspect all available features. Calling the model
+    returns task outputs and a selection of features.
+
+    Example:
+        >>> class MeanRGB(ImageModel):
+        ...     feature_info: Mapping[str, TensorInfo] = {"pooled": TensorInfo(Layout.GLOBAL, 3)}
+        ...
+        ...     def encode_images(self, images: Tensor) -> dict[str, Tensor]:
+        ...         return {"pooled": images.mean(dim=(-2, -1))}
+        >>> model = MeanRGB()
+        >>> inputs = {"image": torch.rand(4, 3, 16, 16)}
+        >>> assert model.forward_features(inputs)["pooled"].shape == (4, 3)
+        >>> assert model(inputs).features["embedding"].shape == (4, 3)
+    """
 
     inputs: tuple[str, ...] = ("image",)
     views: int = 1
+
+    @abstractmethod
+    def encode_images(self, images: Tensor) -> dict[str, Tensor]:
+        """Return the declared features in input order for a floating-point ``[B, C, H, W]`` batch."""
 
     def resolve_inputs(
         self,
@@ -278,6 +317,8 @@ class ImageModel(Model):
             views (int): Number of draws stacked per row of a single stream.
         """
         images = [key for key, info in available_inputs.items() if info.modality == Modality.IMAGE]
+        if not images:
+            raise ConfigError(f"{type(self).__name__} requires at least one image input in data.inputs.")
         if inputs is None:
             if len(images) != 1:
                 raise ConfigError(f"Set model.inputs to select an image from {images}.")
@@ -296,6 +337,16 @@ class ImageModel(Model):
 
         self.inputs = names
         self.views = views
+
+    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
+        """Keep all images from one dataset row adjacent in the encoder batch."""
+        if len(self.inputs) > 1:
+            images = _stack_images(inputs, self.inputs)
+        else:
+            images = _image_tensor(inputs, self.inputs[0], views=self.views)
+        if len(self.inputs) > 1 or self.views > 1:
+            images = images.flatten(0, 1)
+        return self.encode_images(images)
 
     def forward(self, inputs: Mapping[str, Any]) -> ModelOutput:
         """Restore dataset rows after the heads, leaving intermediate activations per image."""
@@ -318,17 +369,3 @@ class ImageModel(Model):
                 )
             grouped[name] = output.unflatten(0, (rows, count))
         return replace(result, outputs=grouped)
-
-    def _image(self, inputs: Mapping[str, Any]) -> Tensor:
-        if len(self.inputs) > 1:
-            return _stack_images(inputs, self.inputs).flatten(0, 1)
-        key = self.inputs[0]
-        image = _image_tensor(inputs, key)
-        if self.views == 1:
-            return image
-        if image.ndim != 5 or not image.is_floating_point() or image.shape[1] != self.views:
-            raise ModelError(
-                f"Expected floating-point [B, {self.views}, C, H, W] tensor for '{key}', "
-                f"got shape {tuple(image.shape)} ({image.dtype})."
-            )
-        return image.flatten(0, 1)

@@ -372,7 +372,8 @@ def _attach_heads(
         default_source = FeatureKey.DECODER if output_info.layout == Layout.SPATIAL else FeatureKey.EMBEDDING
         source = (head_config.source if head_config else None) or default_source
         if source not in known:
-            raise ConfigError(f"Task '{task_name}' reads unknown feature '{source}'. Available: {sorted(known)}.")
+            available = sorted(map(str, known))
+            raise ConfigError(f"Task '{task_name}' reads unknown feature '{source}'. Available: {available}.")
         provided = head_config.in_features if head_config else None
         if known[source] is None and provided is None:
             sources_to_probe.setdefault(source, task_name)
@@ -411,7 +412,7 @@ def _attach_heads(
             source,
             head,
             features=head_config.features if head_config else None,
-            in_features=provided,
+            in_features=in_features,
         )
 
 
