@@ -12,14 +12,13 @@ from mlfw.data.encoders import (
     MultilabelEncoder,
     RawEncoder,
     TextEncoder,
-    input_registry,
     single_threaded_cv2,
-    target_registry,
 )
 from mlfw.data.prepare import PreparedData, prepare_table_data
-from mlfw.data.samplers import TrainSampler, WeightedClassSampler, sampler_registry
-from mlfw.data.sources import CAP_SEED, SOURCE_COLUMN, TableSource, cap_frame, source_registry
-from mlfw.data.splits import ColumnSplit, GroupSplit, RandomSplit, StratifiedSplit, split_registry
+from mlfw.data.registry import input_registry, sampler_registry, source_registry, split_registry, target_registry
+from mlfw.data.samplers import TrainSampler, WeightedClassSampler
+from mlfw.data.sources import CAP_SEED, SOURCE_COLUMN, TableSource, cap_frame
+from mlfw.data.splits import ColumnSplit, GroupSplit, RandomSplit, StratifiedSplit
 
 __all__ = [
     "CAP_SEED",

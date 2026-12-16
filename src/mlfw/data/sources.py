@@ -9,9 +9,8 @@ from typing import Any
 
 import pandas as pd
 
-from mlfw.core import CATALOG, Category, ConfigError, DataError, DataSource, Registry
-
-source_registry: Registry[DataSource] = CATALOG.registry(Category.SOURCES)
+from mlfw.core import ConfigError, DataError, DataSource
+from mlfw.data.registry import source_registry
 
 CAP_SEED = 42
 SOURCE_COLUMN = "_source"

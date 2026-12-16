@@ -13,15 +13,9 @@ import torch
 
 from mlfw.core import DataError, Geometry, InputEncoder, InputInfo, Modality, TargetEncoder, TargetInfo
 from mlfw.data.columns import validate_column
-from mlfw.data.encoders.base import (
-    input_registry,
-    load_image_cell,
-    require_path_column,
-    target_registry,
-    to_contiguous_tensor,
-    validate_ignore_index,
-)
+from mlfw.data.encoders.base import load_image_cell, require_path_column, to_contiguous_tensor, validate_ignore_index
 from mlfw.data.encoders.vocabulary import ClassVocabulary, resolve_classes
+from mlfw.data.registry import input_registry, target_registry
 
 
 def _load_mask(row: Mapping[str, Any], column: str, *, root_dir: Path | None, context: str) -> np.ndarray[Any, Any]:

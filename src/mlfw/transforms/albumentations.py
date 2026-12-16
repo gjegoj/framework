@@ -7,8 +7,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-import albumentations
 import torch
+from albumentations import BaseCompose, BasicTransform, Compose
 from albumentations.core.type_definitions import Targets
 
 from mlfw.core import (
@@ -17,7 +17,6 @@ from mlfw.core import (
     FrameworkError,
     ImageTransformPipeline,
     Sample,
-    SampleTransform,
     normalize_input_names,
 )
 from mlfw.transforms.registry import transform_registry
@@ -25,9 +24,9 @@ from mlfw.transforms.registry import transform_registry
 log = logging.getLogger(__name__)
 
 
-def _uses_user_data(steps: Sequence[Any]) -> bool:
+def _uses_user_data(steps: Sequence[BasicTransform | BaseCompose]) -> bool:
     for step in steps:
-        if isinstance(step, albumentations.BaseCompose):
+        if isinstance(step, BaseCompose):
             if _uses_user_data(step.transforms):
                 return True
         elif Targets.USER_DATA.value in getattr(step, "targets", ()):
@@ -64,29 +63,19 @@ def _resolve_mask_keys(
 
 
 def _build_compose(
-    steps: Sequence[Any],
+    steps: Sequence[BasicTransform | BaseCompose],
     input_aliases: Sequence[tuple[str, str]],
     mask_aliases: Sequence[str],
     compose_kwargs: Mapping[str, Any],
-) -> albumentations.Compose:
+) -> Compose:
     options: dict[str, Any] = {"telemetry": False, **compose_kwargs}
     extra_targets = {alias: "image" for _, alias in input_aliases[1:]} | {alias: "mask" for alias in mask_aliases[1:]}
     if extra_targets:
         options["additional_targets"] = extra_targets
     try:
-        return albumentations.Compose(steps, **options)
+        return Compose(steps, **options)
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"Invalid albumentations.Compose option: {exc}") from exc
-
-
-def validate_named_images(sample: Sample) -> Sample:
-    """Catch missing CHW conversion before collation silently converts HWC arrays to tensors."""
-    for key, image in sample.inputs.items():
-        if not isinstance(image, torch.Tensor) or image.ndim != 3 or not image.is_floating_point():
-            raise DataError(
-                f"Input '{key}' requires a floating-point [C, H, W] tensor. Check normalization and ToTensorV2."
-            )
-    return sample
 
 
 def _stack_views(drawn: Sequence[Any], *, key: str) -> torch.Tensor:
@@ -111,13 +100,13 @@ def _stack_views(drawn: Sequence[Any], *, key: str) -> torch.Tensor:
 
 @transform_registry.register("albumentations")
 class AlbumentationsPipeline(ImageTransformPipeline):
-    """Applies Albumentations steps to one or more image inputs and their aligned mask targets.
+    """Sample pipeline that applies Albumentations steps to images and their aligned masks.
 
     When resolving targets, omitted or empty ``masks`` and ``aux_masks`` select all aligned masks.
     Each nonempty list must cover all masks of its kind for the selected inputs.
 
     Args:
-        steps (Sequence[Any]): Ordered Albumentations transforms (including containers like ``OneOf``).
+        steps (Sequence[BasicTransform | BaseCompose]): Ordered transforms and containers such as ``OneOf``.
         inputs (str | Sequence[str] | None): Image input name(s) transformed synchronously; ``None``
             resolves to all declared ``Geometry.IMAGE`` inputs when ``resolve_targets()`` runs.
         masks (str | Sequence[str]): Mask target name(s) in ``sample.targets`` transformed alongside ``inputs``.
@@ -132,7 +121,7 @@ class AlbumentationsPipeline(ImageTransformPipeline):
 
     def __init__(
         self,
-        steps: Sequence[Any],
+        steps: Sequence[BasicTransform | BaseCompose],
         *,
         inputs: str | Sequence[str] | None = None,
         masks: str | Sequence[str] = (),
@@ -326,47 +315,15 @@ class AlbumentationsPipeline(ImageTransformPipeline):
         target_masks: Sequence[tuple[str, str]],
         aux_masks: Sequence[tuple[str, str]],
     ) -> Sample:
-        if self._uses_user_data:
-            updated: Sample = transformed[Targets.USER_DATA.value]
-            next_inputs = dict(updated.inputs)
-            next_targets = dict(updated.targets)
-            next_aux = dict(updated.aux)
-            next_meta = updated.meta
-        else:
-            next_inputs = dict(sample.inputs)
-            next_targets = dict(sample.targets) if target_masks else sample.targets
-            next_aux = dict(sample.aux) if aux_masks else sample.aux
-            next_meta = sample.meta
+        base: Sample = transformed[Targets.USER_DATA.value] if self._uses_user_data else sample
+        inputs = dict(base.inputs)
+        targets = dict(base.targets) if target_masks or self._uses_user_data else base.targets
+        aux = dict(base.aux) if aux_masks or self._uses_user_data else base.aux
 
         for key, alias in self._input_aliases:
-            next_inputs[key] = transformed[alias]
+            inputs[key] = transformed[alias]
         for key, alias in target_masks:
-            next_targets[key] = transformed[alias]
+            targets[key] = transformed[alias]
         for key, alias in aux_masks:
-            next_aux[key] = transformed[alias]
-        return Sample(inputs=next_inputs, targets=next_targets, meta=next_meta, aux=next_aux)
-
-
-def resolve_image_views(
-    transforms: Mapping[str, Sequence[SampleTransform]],
-    *,
-    grouped_inputs: Sequence[str] | None,
-) -> int:
-    """Resolve the draw count from the pipelines bound to actual splits, without sampling images."""
-    views = None
-    for split, steps in transforms.items():
-        pipelines = [step for step in steps if isinstance(step, AlbumentationsPipeline)]
-        if grouped_inputs is not None:
-            if any(p.views != 1 for p in pipelines):
-                raise ConfigError(f"transforms.{split} requires views=1 for named images.")
-            covered = {key for pipeline in pipelines for key in pipeline.inputs or ()}
-            if missing := set(grouped_inputs) - covered:
-                raise ConfigError(f"transforms.{split} lacks Albumentations coverage for {sorted(missing)}.")
-            continue
-        count = max((pipeline.views for pipeline in pipelines), default=1)
-        if count > 1 and len(steps) != 1:
-            raise ConfigError(f"transforms.{split} requires a single pipeline for repeated views.")
-        if views is not None and count != views:
-            raise ConfigError(f"transforms.{split} has views={count}, expected views={views} on all splits.")
-        views = count
-    return views or 1
+            aux[key] = transformed[alias]
+        return Sample(inputs=inputs, targets=targets, meta=base.meta, aux=aux)

@@ -1,9 +1,10 @@
 """Grouped experiments through the public composition root."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pandas as pd
 import pytest
@@ -20,9 +21,11 @@ from mlfw.core import (
     ComponentCatalog,
     ConfigError,
     DataError,
+    ImageTransformPipeline,
     Layout,
     ModelError,
     ModelOutput,
+    Sample,
     Stage,
     TargetEncoder,
     TargetInfo,
@@ -65,6 +68,26 @@ class PreferenceEncoder(TargetEncoder):
 
     def encode(self, value: Any) -> Tensor:
         return torch.tensor(int(value == "a"))
+
+
+@dataclass(frozen=True)
+class CropImages(ImageTransformPipeline):
+    inputs: tuple[str, ...] | None = None
+
+    def resolve_targets(
+        self,
+        image_inputs: Sequence[str],
+        masks_by_image: Mapping[str, Sequence[str]] | None = None,
+        aux_masks_by_image: Mapping[str, Sequence[str]] | None = None,
+    ) -> Self:
+        return replace(self, inputs=tuple(self.inputs or image_inputs))
+
+    def __call__(self, sample: Sample) -> Sample:
+        assert self.inputs is not None
+        images = dict(sample.inputs)
+        for key in self.inputs:
+            images[key] = torch.from_numpy(images[key][:2, :3]).permute(2, 0, 1).float()
+        return replace(sample, inputs=images)
 
 
 class Unsized(TrainSampler):
@@ -573,6 +596,26 @@ def test_custom_preference_encoder_and_split_transform_coverage(tmp_path: Path) 
     built = build_experiment(ExperimentConfig.model_validate(raw))
     batch = next(iter(built.data.val_dataloader()))
     torch.testing.assert_close(batch.targets["score"], torch.tensor([1, 0, 1, 0]))
+
+
+@pytest.mark.parametrize("layout", ["ranking", "triplet"])
+def test_project_image_pipeline_preserves_model_input_order(tmp_path: Path, layout: str) -> None:
+    raw = _config(tmp_path, layout)
+    raw["transforms"] = {split: {"_target_": f"{__name__}.CropImages"} for split in ("train", "val")}
+    built = build_experiment(ExperimentConfig.model_validate(raw))
+    batch = next(iter(built.data.val_dataloader()))
+    model = built.training_module.model
+    expected = torch.arange(16.0, 28.0).reshape(4, 3)[:, : len(raw["model"]["inputs"])]
+    for key in raw["model"]["inputs"]:
+        assert batch.inputs[key].shape == (4, 3, 2, 3)
+    torch.testing.assert_close(model(batch.inputs).features["embedding"], expected.reshape(-1, 1))
+
+
+def test_project_image_pipeline_reports_missing_and_unknown_inputs_at_assembly(tmp_path: Path) -> None:
+    raw = _config(tmp_path, "ranking")
+    raw["transforms"]["val"] = {"_target_": f"{__name__}.CropImages", "inputs": ["x", "typo"]}
+    with pytest.raises(ConfigError, match=r"transforms\.val.*missing.*'y'.*unknown.*'typo'"):
+        build_experiment(ExperimentConfig.model_validate(raw))
 
 
 @pytest.mark.parametrize("invalid", [float("inf"), 1.1])

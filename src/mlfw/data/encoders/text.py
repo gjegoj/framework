@@ -9,7 +9,7 @@ import pandas as pd
 
 from mlfw.core import InputEncoder, InputInfo, Modality
 from mlfw.data.columns import read_cell, require_column_values, validate_column
-from mlfw.data.encoders.base import input_registry
+from mlfw.data.registry import input_registry
 
 
 @input_registry.register("text")

@@ -47,7 +47,7 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
             rendered_config = format_config_yaml(config)
             config.run.output_dir.mkdir(parents=True, exist_ok=True)
             (config.run.output_dir / "config.yaml").write_text(rendered_config, encoding="utf-8")
-            log_file_only(__name__, f"Resolved config:\n{rendered_config.rstrip()}")
+            log_file_only(log, f"Resolved config:\n{rendered_config.rstrip()}")
 
         trainer.fit(built.training_module, datamodule=built.data)
         metrics = _extract_scalar_metrics(trainer.callback_metrics)

@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from mlfw.core import ConfigError, DataError
-from mlfw.data.samplers import WeightedClassSampler, sampler_registry
+from mlfw.data import WeightedClassSampler, sampler_registry
 
 
 def test_weighted_class_sampler_is_registered_and_assigns_inverse_frequency_weights() -> None:

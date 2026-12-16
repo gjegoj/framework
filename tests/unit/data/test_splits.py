@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from mlfw.core import ConfigError, DataError
-from mlfw.data.splits import ColumnSplit, GroupSplit, RandomSplit, StratifiedSplit, split_registry
+from mlfw.data import ColumnSplit, GroupSplit, RandomSplit, StratifiedSplit, split_registry
 
 
 def test_split_strategies_are_registered() -> None:

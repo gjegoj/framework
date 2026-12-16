@@ -1,4 +1,4 @@
-"""Shared image decoding, tensor conversion and encoder registries."""
+"""Shared encoder validation, image decoding and tensor conversion."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from mlfw.core import CATALOG, Category, ConfigError, DataError, InputEncoder, Registry, TargetEncoder
+from mlfw.core import ConfigError, DataError
 from mlfw.data.columns import read_cell, require_column_values
 
 
@@ -68,9 +68,3 @@ def to_contiguous_tensor(value: Any, *, dtype: torch.dtype | None = None) -> tor
     else:
         tensor = torch.as_tensor(value)
     return tensor.to(dtype=dtype) if dtype is not None else tensor
-
-
-TARGET_PARAMS = ("name",)
-
-input_registry: Registry[InputEncoder] = CATALOG.registry(Category.INPUTS)
-target_registry: Registry[TargetEncoder] = CATALOG.registry(Category.TARGETS, injected_params=TARGET_PARAMS)

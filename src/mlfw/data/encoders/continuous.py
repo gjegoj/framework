@@ -11,7 +11,7 @@ import torch
 
 from mlfw.core import ConfigError, DataError, TargetEncoder, TargetInfo, normalize_value_range
 from mlfw.data.columns import parse_finite_float, read_cell, require_columns, validate_column, validate_columns
-from mlfw.data.encoders.base import target_registry
+from mlfw.data.registry import target_registry
 
 
 @target_registry.register("continuous")

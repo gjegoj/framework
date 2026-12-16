@@ -108,7 +108,14 @@ type BatchTransform = Callable[[Batch], Batch]
 
 
 class ImageTransformPipeline(ABC):
-    """Image transform pipeline that resolves its inputs and masks against dataset geometry."""
+    """Transform selected images and their aligned masks in a decoded sample.
+
+    The resolved pipeline lists the image keys it handles in ``inputs``. Set ``views``
+    above one only when stacking multiple draws of a single image.
+    """
+
+    inputs: tuple[str, ...] | None = None
+    views: int = 1
 
     @abstractmethod
     def resolve_targets(
@@ -116,7 +123,7 @@ class ImageTransformPipeline(ABC):
         image_inputs: Sequence[str],
         masks_by_image: Mapping[str, Sequence[str]] | None = None,
         aux_masks_by_image: Mapping[str, Sequence[str]] | None = None,
-    ) -> SampleTransform:
+    ) -> ImageTransformPipeline:
         """Return a pipeline configured with concrete image inputs and aligned mask/aux targets."""
 
     @abstractmethod

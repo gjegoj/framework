@@ -13,7 +13,8 @@ import torch
 
 from mlfw.core import ConfigError, Geometry, InputEncoder, InputInfo, Modality
 from mlfw.data.columns import validate_column
-from mlfw.data.encoders.base import input_registry, load_image_cell, require_path_column
+from mlfw.data.encoders.base import load_image_cell, require_path_column
+from mlfw.data.registry import input_registry
 
 _COLOR_MODE_FLAGS: dict[str, int] = {
     "RGB": cv2.IMREAD_COLOR_RGB,

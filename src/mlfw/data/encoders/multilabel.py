@@ -18,8 +18,8 @@ from mlfw.data.columns import (
     validate_column,
     validate_columns,
 )
-from mlfw.data.encoders.base import target_registry
 from mlfw.data.encoders.vocabulary import ClassVocabulary, lookup_class, raise_unknown_classes, resolve_classes
+from mlfw.data.registry import target_registry
 
 
 def _parse_binary_indicator(raw: Any, column: str, *, context: str) -> bool:

@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from mlfw.core import ConfigError, DataError
-from mlfw.data.sources import SOURCE_COLUMN, TableSource, cap_frame, source_registry
+from mlfw.data import SOURCE_COLUMN, TableSource, cap_frame, source_registry
 
 
 def test_table_source_is_registered_in_catalog() -> None:

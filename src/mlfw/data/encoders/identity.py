@@ -11,7 +11,7 @@ import torch
 
 from mlfw.core import ConfigError, DataError, TargetEncoder, TargetInfo
 from mlfw.data.columns import is_missing, normalize_label, read_cell, require_columns, validate_column
-from mlfw.data.encoders.base import target_registry
+from mlfw.data.registry import target_registry
 
 log = logging.getLogger(__name__)
 

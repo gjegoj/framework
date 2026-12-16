@@ -284,8 +284,10 @@ def test_albumentations_pipeline_moves_aux_masks_and_forwards_aux_user_data() ->
     [
         (1, 2),
         ("2", 3),
+        (" 0 ", 1),
         (3.0, 0),
         (np.int64(1), 2),
+        (np.float32(2), 3),
     ],
 )
 def test_rotate90_with_target_parses_valid_orientations_and_wraps_mod_4(raw_value: object, expected: int) -> None:
@@ -295,7 +297,15 @@ def test_rotate90_with_target_parses_valid_orientations_and_wraps_mod_4(raw_valu
     assert type(out.targets["rotation"]) is int
 
 
-@pytest.mark.parametrize("missing_value", [None, float("nan"), np.nan, pd.NA])
+@pytest.mark.parametrize("raw", [90, "90", -1, 1.5, True, "left"])
+def test_rotate90_rejects_invalid_quarter_turns_even_on_identity(raw: object) -> None:
+    transform = Rotate90WithTarget(task="rotation", group_element="e")
+    with pytest.raises(DataError, match=r"rotation.*quarter.turn.*0\.\.3") as error:
+        transform.apply_to_user_data(Sample(inputs={}, targets={"rotation": raw}), group_element="e")
+    assert repr(raw) in str(error.value)
+
+
+@pytest.mark.parametrize("missing_value", [None, float("nan"), np.nan, np.float32("nan"), pd.NA])
 def test_rotate90_with_target_preserves_missing_labels_for_ignore_index(missing_value: object) -> None:
     transform = Rotate90WithTarget(task="rotation", p=1.0)
     sample = Sample(inputs={}, targets={"rotation": missing_value})

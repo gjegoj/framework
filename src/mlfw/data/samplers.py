@@ -9,8 +9,9 @@ from collections import Counter
 import pandas as pd
 from torch.utils.data import Sampler, WeightedRandomSampler
 
-from mlfw.core import CATALOG, Category, ConfigError, DataError, Registry
+from mlfw.core import ConfigError, DataError
 from mlfw.data.columns import require_column_values, validate_column
+from mlfw.data.registry import sampler_registry
 
 
 class TrainSampler(ABC):
@@ -26,9 +27,6 @@ class TrainSampler(ABC):
         Returns:
             Sampler[int]: PyTorch sampler yielding positional row indices.
         """
-
-
-sampler_registry: Registry[TrainSampler] = CATALOG.registry(Category.SAMPLERS)
 
 
 @sampler_registry.register("weighted")

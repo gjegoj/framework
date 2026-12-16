@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import replace
+from numbers import Real
 from typing import Any, Literal
 
 import albumentations
@@ -19,7 +20,7 @@ _TURNS: dict[str, int] = {"e": 0, "r90": 1, "r180": 2, "r270": 3}
 
 @transform_registry.register("Rotate90WithTarget")
 class Rotate90WithTarget(albumentations.RandomRotate90):
-    """Rotate images/masks by a random multiple of 90° and advance ``task`` orientation modulo 4.
+    """Albumentations step that rotates images and masks and updates a counterclockwise quarter-turn label.
 
     Args:
         task (str): Task name in ``sample.targets`` whose quarter-turn index (``0..3``) is updated.
@@ -58,6 +59,14 @@ class Rotate90WithTarget(albumentations.RandomRotate90):
                 f"Rotate90WithTarget: missing target '{self.task}' in sample targets {sorted(data.targets)}.",
             )
         raw = data.targets[self.task]
-        if raw is None or (isinstance(raw, float) and math.isnan(raw)) or type(raw).__name__ == "NAType":
+        if raw is None or type(raw).__name__ == "NAType" or (isinstance(raw, Real) and math.isnan(raw)):
             return data
+        if isinstance(raw, str):
+            valid = raw.strip() in ("0", "1", "2", "3")
+        else:
+            valid = isinstance(raw, Real) and not isinstance(raw, bool) and raw in range(4)
+        if not valid:
+            raise DataError(
+                f"Rotate90WithTarget: target '{self.task}' requires a quarter-turn count in 0..3, got {raw!r}."
+            )
         return replace(data, targets={**data.targets, self.task: (int(raw) + _TURNS[group_element]) % 4})

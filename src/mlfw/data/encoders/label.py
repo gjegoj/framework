@@ -10,8 +10,9 @@ import torch
 
 from mlfw.core import ConfigError, DataError, TargetEncoder, TargetInfo
 from mlfw.data.columns import is_missing, normalize_label, read_cell, require_columns, validate_column
-from mlfw.data.encoders.base import target_registry, validate_ignore_index
+from mlfw.data.encoders.base import validate_ignore_index
 from mlfw.data.encoders.vocabulary import ClassVocabulary, lookup_class, raise_unknown_classes, resolve_classes
+from mlfw.data.registry import target_registry
 
 
 @target_registry.register("label")

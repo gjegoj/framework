@@ -151,11 +151,11 @@ def _attach_handler(
     _STATE.handlers.append(handler)
 
 
-def log_file_only(logger_name: str, message: str, *, level: int = logging.INFO) -> None:
+def log_file_only(logger: logging.Logger, message: str, *, level: int = logging.INFO) -> None:
     """Write a formatted log entry to `run.log` only (avoiding duplicate console prints)."""
     if _STATE.file_handler is None or global_rank() != 0:
         return
-    record = logging.getLogger(logger_name).makeRecord(logger_name, level, "", 0, message, (), None)
+    record = logger.makeRecord(logger.name, level, "", 0, message, (), None)
     _STATE.file_handler.handle(record)
 
 

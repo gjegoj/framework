@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Mapping, Sized
+from collections.abc import Callable, Mapping, Sequence, Sized
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -29,6 +29,7 @@ from mlfw.core import (
     ComponentCatalog,
     ConfigError,
     FrameworkError,
+    ImageTransformPipeline,
     Layout,
     Modality,
     SampleTransform,
@@ -37,7 +38,7 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.data import PreparedData, prepare_table_data
-from mlfw.data.encoders.base import TARGET_PARAMS
+from mlfw.data.registry import TARGET_PARAMS
 from mlfw.losses import CompositeLoss, iter_loss_terms
 from mlfw.models import FeatureKey, Head, ImageModel, Model
 from mlfw.models.registry import HEAD_PARAMS, PROJECTION_PARAMS
@@ -46,7 +47,7 @@ from mlfw.tasks import Task
 from mlfw.tasks.registry import TASK_PARAMS
 from mlfw.training import TrainingData, TrainingModule
 from mlfw.training.registry import OPTIMIZER_PARAMS, SCHEDULER_PARAMS
-from mlfw.transforms.albumentations import resolve_image_views, validate_named_images
+from mlfw.transforms import validate_named_images
 
 # Assembly supplies these arguments even for dotted targets with no registry entries.
 FRAMEWORK_KWARGS: Mapping[str, tuple[str, ...]] = {
@@ -121,6 +122,32 @@ def _build_transforms(config: ExperimentConfig, catalog: ComponentCatalog) -> di
     return transforms
 
 
+def _resolve_image_views(prepared: PreparedData, grouped_inputs: Sequence[str] | None) -> int:
+    """Check declared image coverage and draw counts across active splits without sampling."""
+    expected = set(grouped_inputs or ())
+    views = None
+    for split, dataset in prepared.datasets.items():
+        steps = dataset.transforms
+        pipelines = [step for step in steps if isinstance(step, ImageTransformPipeline)]
+        if expected:
+            if any(pipeline.views != 1 for pipeline in pipelines):
+                raise ConfigError(f"transforms.{split} requires views=1 for named images.")
+            covered = {key for pipeline in pipelines for key in pipeline.inputs or ()}
+            if covered != expected:
+                raise ConfigError(
+                    f"transforms.{split} does not match model.inputs: "
+                    f"missing {sorted(expected - covered)}, unknown {sorted(covered - expected)}."
+                )
+            continue
+        count = max((pipeline.views for pipeline in pipelines), default=1)
+        if count > 1 and len(steps) != 1:
+            raise ConfigError(f"transforms.{split} requires a single pipeline for repeated views.")
+        if views is not None and count != views:
+            raise ConfigError(f"transforms.{split} has views={count}, expected views={views} on all splits.")
+        views = count
+    return views or 1
+
+
 def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[PreparedData, int]:
     source = instantiate(config.data.source, catalog.lookup(Category.SOURCES))
     input_registry = catalog.lookup(Category.INPUTS)
@@ -152,8 +179,7 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[Pr
     images = {key for key, info in prepared.info.inputs.items() if info.modality == Modality.IMAGE}
     if names is not None and set(names) != images:
         raise ConfigError(f"model.inputs must match the image inputs {sorted(images)}, got {list(names)}.")
-    transforms = {stage: dataset.transforms for stage, dataset in prepared.datasets.items()}
-    views = resolve_image_views(transforms, grouped_inputs=names)
+    views = _resolve_image_views(prepared, names)
     if names is not None or views > 1:
         if aux or images != inputs.keys():
             raise ConfigError("Grouped tasks require image inputs only and do not support data.aux.")

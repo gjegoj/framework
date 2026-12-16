@@ -10,11 +10,11 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import GroupShuffleSplit, train_test_split
 
-from mlfw.core import CATALOG, Category, ConfigError, DataError, Registry, SplitStrategy, Stage
+from mlfw.core import ConfigError, DataError, SplitStrategy, Stage
 from mlfw.data.columns import normalize_label, require_column_values, validate_column
+from mlfw.data.registry import split_registry
 
 log = logging.getLogger(__name__)
-split_registry: Registry[SplitStrategy] = CATALOG.registry(Category.SPLITS)
 
 
 def split_table(frame: pd.DataFrame, strategy: SplitStrategy) -> dict[str, pd.DataFrame]:
