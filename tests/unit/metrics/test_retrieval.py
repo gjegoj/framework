@@ -6,12 +6,13 @@ import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
+from torchmetrics import MetricCollection
 from torchmetrics.retrieval import RetrievalHitRate, RetrievalMAP
 
 from mlfw.config import ComponentConfig, instantiate
-from mlfw.core import Batch, ConfigError, DataError, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
+from mlfw.core import Batch, ConfigError, DataError, ModelOutput, TargetInfo
 from mlfw.metrics import MeanAveragePrecision, RecallAtK, Verification, metric_registry, retrieval
-from mlfw.tasks import Task, TaskResult
+from mlfw.tasks import MetricLearningTask
 from mlfw.training import TrainingModule
 
 
@@ -79,6 +80,7 @@ def test_verification_separates_perfect_collapsed_and_random_galleries_accuratel
     collapsed_metric.update(collapsed_emb, collapsed_lbl)
     collapsed_res = collapsed_metric.compute()
     assert collapsed_res["best_balanced_accuracy"].item() == pytest.approx(0.5, abs=1e-6)
+    assert collapsed_res["threshold"].item() == -1.0
 
     # 3. General gallery: reported best_balanced_accuracy matches exact pairwise evaluation at reported threshold.
     torch.manual_seed(7)
@@ -95,6 +97,70 @@ def test_verification_separates_perfect_collapsed_and_random_galleries_accuratel
     tpr = predicted_same[same].float().mean()
     tnr = (~predicted_same[~same]).float().mean()
     assert torch.isclose(res["best_balanced_accuracy"], 0.5 * (tpr + tnr), atol=1e-5)
+
+
+@pytest.mark.parametrize(("dtype", "autocast"), [(torch.float32, False), (torch.float32, True), (torch.float16, True)])
+def test_verification_resolves_close_directions_in_fp32(dtype: torch.dtype, autocast: bool) -> None:
+    metric = Verification()
+    embeddings = torch.tensor([[1.0, t] for t in (0.0, 0.01, 0.06, 0.07)], dtype=dtype, requires_grad=True)
+    metric.update(embeddings[:2], torch.tensor([2, 2]))
+    metric.update(embeddings[2:], torch.tensor([3, 3]))
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+        result = metric.compute()
+    assert result["best_balanced_accuracy"].item() == 1.0
+    assert result["threshold"].item() == pytest.approx(0.999)
+    assert not metric.embeddings[0].requires_grad
+    assert not metric.state_dict()
+    metric.reset()
+    assert not metric.embeddings and not metric.labels
+
+
+def test_verification_includes_pairs_exactly_on_the_threshold() -> None:
+    metric = Verification()
+    embeddings = torch.tensor([[1, 1, 1, 1], [-1, 1, 1, 1], [0, 1, 0.02, -0.02]])
+    metric.update(embeddings, torch.tensor([2, 2, 3]))
+    result = metric.compute()
+    assert result["best_balanced_accuracy"].item() == 1.0
+    assert result["threshold"].item() == 0.5
+
+
+def test_verification_chooses_lowest_threshold_when_rates_tie() -> None:
+    metric = Verification(num_thresholds=5)
+    embeddings = torch.tensor([[2, 1, -1], [2, -2, 1], [1, -2, -1], [1, -1, -1], [0, 0, -2]], dtype=torch.float32)
+    metric.update(embeddings, torch.tensor([2, 2, 2, 3, 3]))
+    result = metric.compute()
+    # At 0 and 0.5 the rates are (4/4, 1/6) and (2/4, 4/6), respectively.
+    assert result["best_balanced_accuracy"].item() == pytest.approx(7 / 12)
+    assert result["threshold"].item() == 0.0
+
+
+@pytest.mark.parametrize(
+    ("embeddings", "labels", "message"),
+    [
+        (torch.ones(2, 3, dtype=torch.long), torch.tensor([0, 1]), "floating"),
+        (torch.ones(2, 3), torch.tensor([0.1, 1.9]), "integer"),
+        (torch.ones(2, 3), torch.tensor([False, True]), "integer"),
+        (torch.ones(2, 0), torch.tensor([0, 1]), "embeddings"),
+        (torch.ones(3, 2), torch.tensor([0, 1]), "embeddings"),
+    ],
+)
+def test_gallery_rejects_invalid_batches(embeddings: torch.Tensor, labels: torch.Tensor, message: str) -> None:
+    with pytest.raises(DataError, match=message):
+        RecallAtK().update(embeddings, labels)
+
+
+def test_gallery_rejects_changed_embedding_width_before_concatenation() -> None:
+    metric = RecallAtK()
+    metric.update(torch.ones(2, 3), torch.tensor([0, 1]))
+    with pytest.raises(DataError, match=r"3.*4"):
+        metric.update(torch.ones(2, 4), torch.tensor([0, 1]))
+
+
+def test_gallery_rejects_zero_directions() -> None:
+    metric = MeanAveragePrecision()
+    metric.update(torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]), torch.tensor([0, 0, 1]))
+    with pytest.raises(DataError, match="zero"):
+        metric.compute()
 
 
 def test_embedding_metrics_registry_and_validation_refusals() -> None:
@@ -132,61 +198,44 @@ def test_embedding_metrics_registry_and_validation_refusals() -> None:
         no_pairs.compute()
 
 
-def test_training_module_skips_unupdated_stage_metrics_and_logs_verification_dict() -> None:
-    class _ValOnlyTask(Task):
-        def __init__(self) -> None:
-            super().__init__(TargetInfo("identity"), weight=1.0)
-            self.set_loss(nn.Identity())
-
-        @property
-        def output_info(self) -> TensorInfo:
-            return TensorInfo(Layout.GLOBAL, 4)
-
-        def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
-            return TaskResult(loss=(model_output.outputs[self.name] * 0.0).sum())
-
-        def _metric_inputs(
-            self,
-            model_output: ModelOutput,
-            batch: Batch,
-            stage: Stage,
-            *,
-            view: str | None,
-        ) -> tuple[torch.Tensor, torch.Tensor] | None:
-            if stage is Stage.TRAIN:
-                return None
-            return model_output.outputs[self.name], batch.targets[self.name]
-
-        def predict(self, output: torch.Tensor) -> torch.Tensor:
-            return F.normalize(output, dim=1)
-
-    class _IdentityModel(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.linear = nn.Linear(4, 4)
-
+@pytest.mark.parametrize("prebuilt", [False, True])
+def test_training_skips_empty_stages_and_logs_each_gallery_metric_by_alias(prebuilt: bool) -> None:
+    class IdentityModel(nn.Module):
         def forward(self, inputs: dict[str, torch.Tensor]) -> ModelOutput:
-            return ModelOutput(outputs={"identity": self.linear(inputs["x"])})
+            return ModelOutput(outputs={"identity": inputs["x"]})
 
+    task = MetricLearningTask(TargetInfo("identity", classes=("a", "b"), open_set=True), embedding_dim=2)
+    task.set_loss()
+    metrics = {"recall_at_1": RecallAtK(), "map": MeanAveragePrecision(), "verification": Verification(5)}
+    x, y = [1.0, 0.0], [0.0, 1.0]
+    if prebuilt:
+        # A first update can make TorchMetrics share gallery lists across members.
+        collection = MetricCollection({**metrics, "fine": Verification(9)})
+        collection.update(torch.tensor([x, y]), torch.tensor([0, 1]))
     module = TrainingModule(
-        model=_IdentityModel(),
-        tasks={"identity": _ValOnlyTask()},
-        metrics={"identity": {None: {"recall_at_1": RecallAtK(k=1), "verification": Verification()}}},
+        model=IdentityModel(),
+        tasks={"identity": task},
+        metrics={"identity": {None: collection if prebuilt else metrics}},
         optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
     )
-    batch = Batch(inputs={"x": torch.randn(6, 4)}, size=6, targets={"identity": torch.tensor([0, 0, 1, 1, 2, 2])})
-
     with patch.object(module, "log") as log:
-        module.training_step(batch, 0)
-        module.on_train_epoch_end()  # Must skip compute() cleanly without raising on empty gallery.
-        train_logged = {call.args[0] for call in log.call_args_list}
-        assert "train/identity/recall_at_1" not in train_logged
+        module.training_step(Batch({"x": torch.tensor([x, y])}, 2, {"identity": torch.tensor([0, 1])}), 0)
+        module.on_train_epoch_end()
+        assert {call.args[0] for call in log.call_args_list} == {"train/identity/loss", "train/loss"}
 
-        module.validation_step(batch, 0)
+        module.validation_step(Batch({"x": torch.tensor([x, y])}, 2, {"identity": torch.tensor([2, 3])}), 0)
+        module.validation_step(
+            Batch({"x": torch.tensor([x, y, [-1.0, 0.0]])}, 3, {"identity": torch.tensor([2, 3, 4])}), 1
+        )
+        log.reset_mock()
         module.on_validation_epoch_end()
-        val_logged = {call.args[0] for call in log.call_args_list}
-        assert {
-            "val/identity/recall_at_1",
-            "val/identity/best_balanced_accuracy",
-            "val/identity/threshold",
-        } <= val_logged
+
+    expected = {
+        "val/identity/recall_at_1": 0.8,
+        "val/identity/map": 1.0,
+        "val/identity/verification/best_balanced_accuracy": 1.0,
+        "val/identity/verification/threshold": 0.5,
+    }
+    if prebuilt:
+        expected.update({"val/identity/fine/best_balanced_accuracy": 1.0, "val/identity/fine/threshold": 0.25})
+    assert {call.args[0]: call.args[1].item() for call in log.call_args_list} == pytest.approx(expected)

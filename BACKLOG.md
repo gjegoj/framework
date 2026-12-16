@@ -43,10 +43,11 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 
 ### DDP Safety for Gallery Metrics & Partial-Label Evaluation
 - **Why:** Multi-GPU (`DDP`) evaluation has two subtle edge cases with gallery metrics and `ignore_index`:
-  1. Checking local `metric.update_count == 0` can diverge across ranks if one rank receives only ignored samples, hanging `TorchMetrics` collective synchronization.
+  1. A view can receive updates on only some ranks when others see only ignored samples. Skipping metric computation locally can hang TorchMetrics synchronization.
   2. Standard `DistributedSampler` pads indivisible eval splits with duplicate sample indices; `EmbeddingMetric` currently drops only the diagonal self-match, so duplicated samples become trivial perfect neighbors.
 - **What's needed:**
   - Coordinate metric collection skip decisions globally across ranks (or allow empty local gallery states to enter `dist_reduce_fx="cat"` cleanly) during the `training/` DDP pass.
+  - Define how to report metrics when every target in a split is ignored despite the view receiving updates.
   - Propagate sample indices into `EmbeddingMetric` under DDP and deduplicate padded indices after `all_gather` before computing retrieval/verification scores.
 
 ### Explicit Omitted `val/loss` for Open-Set Tasks & Validation-Fixed Verification Threshold
@@ -126,3 +127,18 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Why** — `TrainingModule` weights each batch loss by its row count. When cross-entropy excludes ignored labels, changing the batch size can change which checkpoint wins on `val/loss`.
 - **What's needed** — During the training review, aggregate evaluation losses using the denominator of each reduction. Account for all-ignored batches, pixel masks and class weights. Preserve training gradients.
 - **Acceptance case** — With targets `[0, 0, 0, -100]` and `ignore_index=-100`, use logits `[0, 0]` except for `[0, 4]` on the third row. Mean cross-entropy over valid labels must be `1.801481` at batch sizes 1, 2 and 4.
+
+### Missing Validation Metrics
+- When a task skips a validation pass or a metric omits a field, Lightning can retain the previous
+  score in `callback_metrics`. In a two-epoch run, both checkpoints recorded `current_score=0.25`
+  even though the second pass omitted `accuracy`.
+- During the training review, address stale values in checkpoint monitors and `RunResult.metrics`
+  while allowing tasks to skip updates.
+
+### Retrieval with Identical Embeddings
+- With four identical nonzero embeddings, reordering IDs from `[0, 0, 1, 2]` to `[1, 2, 0, 0]` changed mAP
+  from `1` to `1/3`. Decide how to handle tied neighbors in recall and mAP. Keep verification at `0.5` for collapse.
+
+### ClearML Reporting for Losses and Metrics
+- Report loss and metric series once. Use the original epoch results before reset for labeled confusion
+  matrices and ROC and precision-recall curves. Keep scalar monitor keys independent of display names.

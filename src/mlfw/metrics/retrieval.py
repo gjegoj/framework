@@ -6,7 +6,6 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 
 import torch
-import torch.nn.functional as F  # noqa: N812
 import torchmetrics
 from torch import Tensor
 from torchmetrics.utilities.data import dim_zero_cat
@@ -19,11 +18,7 @@ _DEFAULT_VERIFICATION_THRESHOLDS = 2001
 
 
 class EmbeddingMetric[T](torchmetrics.Metric, ABC):
-    """Base TorchMetrics class accumulating epoch embeddings and labels for gallery evaluation.
-
-    Computes cosine similarities in memory-bounded blocks (avoiding full ``N x N`` matrices) and
-    shares accumulated state across sibling metrics inside a ``MetricCollection`` via compute groups.
-    """
+    """Accumulate an epoch gallery and compare normalized embeddings in bounded query blocks."""
 
     higher_is_better: bool | None = True
     full_state_update = False
@@ -38,37 +33,47 @@ class EmbeddingMetric[T](torchmetrics.Metric, ABC):
 
     def update(self, predictions: Tensor, targets: Tensor) -> None:
         """Append one batch of embeddings ``(B, D)`` and integer identity labels ``(B,)``."""
-        if predictions.ndim != 2 or targets.ndim != 1 or predictions.shape[0] != targets.shape[0]:
+        if predictions.ndim != 2 or predictions.shape[1] == 0 or not predictions.is_floating_point():
             raise DataError(
-                f"{type(self).__name__} requires 2D embeddings (B, D) and 1D labels (B,), "
-                f"got {tuple(predictions.shape)} and {tuple(targets.shape)}.",
+                f"{type(self).__name__} requires floating-point embeddings (B, D) with D >= 1, "
+                f"got {tuple(predictions.shape)} and {predictions.dtype}.",
+            )
+        if self.embeddings and predictions.shape[1] != self.embeddings[0].shape[1]:
+            raise DataError(
+                f"{type(self).__name__} expected embedding dimension {self.embeddings[0].shape[1]}, "
+                f"got {predictions.shape[1]}.",
+            )
+        if (
+            targets.shape != (len(predictions),)
+            or targets.is_floating_point()
+            or targets.is_complex()
+            or targets.dtype == torch.bool
+        ):
+            raise DataError(
+                f"{type(self).__name__} requires one integer label per embedding, "
+                f"got {tuple(targets.shape)} and {targets.dtype} for {len(predictions)} embeddings.",
             )
         self.embeddings.append(predictions.detach())
         self.labels.append(targets.detach().long())
 
     def compute(self) -> T:
         """Validate and normalize the accumulated gallery, then compute the metric."""
-        embeddings = dim_zero_cat(self.embeddings)
         labels = dim_zero_cat(self.labels)
-        self._validate_gallery(embeddings, labels)
-        normalized = F.normalize(embeddings.float(), dim=1)
-        return self._compute_from_gallery(normalized, labels)
-
-    def _validate_gallery(self, embeddings: Tensor, labels: Tensor) -> None:
-        non_finite = int((~embeddings.isfinite().all(dim=1)).sum())
-        if non_finite:
-            raise DataError(
-                f"{type(self).__name__}: {non_finite} of {len(embeddings)} embeddings contain NaN or Inf values.",
-            )
-        if int(labels.unique().numel()) < 2:
+        num_identities = labels.unique().numel()
+        if num_identities < 2:
             raise DataError(
                 f"{type(self).__name__} requires at least 2 distinct identities in the gallery, "
-                f"got {len(labels)} sample(s) of a single identity.",
+                f"got {num_identities} across {len(labels)} sample(s).",
             )
+        with torch.autocast(device_type=labels.device.type, enabled=False):
+            embeddings = dim_zero_cat(self.embeddings).float()
+            norms = embeddings.norm(dim=1, keepdim=True)
+            if not (norms.isfinite() & (norms > 0)).all():
+                raise DataError(f"{type(self).__name__}: embedding norms cannot be zero, NaN or Inf.")
+            return self._compute_from_gallery(embeddings / norms, labels)
 
     def _require_matching_pairs(self, labels: Tensor) -> None:
-        max_count = int(labels.unique(return_counts=True)[1].max())
-        if max_count < 2:
+        if labels.unique().numel() == len(labels):
             raise DataError(
                 f"{type(self).__name__} requires at least one identity to appear twice in the gallery.",
             )
@@ -78,10 +83,9 @@ class EmbeddingMetric[T](torchmetrics.Metric, ABC):
             queries = embeddings[offset : offset + _BLOCK_SIZE]
             yield queries @ embeddings.T, labels[offset : offset + len(queries)], offset
 
-    def _iter_ranked_blocks(self, embeddings: Tensor, labels: Tensor) -> Iterator[tuple[Tensor, Tensor]]:
+    def _iter_neighbor_similarities(self, embeddings: Tensor, labels: Tensor) -> Iterator[tuple[Tensor, Tensor]]:
         for similarity, block_labels, offset in self._iter_similarity_blocks(embeddings, labels):
-            rows = torch.arange(len(block_labels), device=similarity.device)
-            similarity[rows, rows + offset] = float("-inf")
+            similarity.diagonal(offset=offset).fill_(float("-inf"))
             yield similarity, block_labels
 
     @abstractmethod
@@ -110,7 +114,7 @@ class RecallAtK(EmbeddingMetric[Tensor]):
             )
         hits = [
             (labels[similarity.topk(self.k, dim=-1).indices] == block_labels.unsqueeze(-1)).any(dim=-1)
-            for similarity, block_labels in self._iter_ranked_blocks(embeddings, labels)
+            for similarity, block_labels in self._iter_neighbor_similarities(embeddings, labels)
         ]
         return torch.cat(hits).float().mean()
 
@@ -123,7 +127,7 @@ class MeanAveragePrecision(EmbeddingMetric[Tensor]):
         self._require_matching_pairs(labels)
         scores = [
             self._block_average_precision(similarity, block_labels, labels)
-            for similarity, block_labels in self._iter_ranked_blocks(embeddings, labels)
+            for similarity, block_labels in self._iter_neighbor_similarities(embeddings, labels)
         ]
         return torch.cat(scores).mean()
 
@@ -142,15 +146,17 @@ class MeanAveragePrecision(EmbeddingMetric[Tensor]):
 
 @metric_registry.register("verification")
 class Verification(EmbeddingMetric[dict[str, Tensor]]):
-    """1:1 cosine-threshold verification returning ``best_balanced_accuracy`` and best ``threshold`` in one sweep.
+    """Cosine verification. Monitor val/<task>/<alias>/best_balanced_accuracy in max mode.
 
-    Sweeps ``num_thresholds`` evenly spaced thresholds across ``[-1, 1]`` (plus one sentinel above ``1.0``
-    so collapsed identical embeddings cannot beat random chance) and reports the lowest threshold maximizing
-    ``balanced_accuracy = 0.5 * (TPR + TNR)``.
+    Sweeps ``num_thresholds`` evenly spaced thresholds across ``[-1, 1]`` and reports the lowest threshold maximizing
+    ``balanced_accuracy = 0.5 * (TPR + TNR)``. For task ``identity`` and alias ``verify``, the two results
+    are ``val/identity/verify/best_balanced_accuracy`` and ``val/identity/verify/threshold``.
 
     Args:
         num_thresholds (int): Grid resolution across ``[-1, 1]``. Defaults to ``2001``.
     """
+
+    higher_is_better = None
 
     def __init__(self, num_thresholds: int = _DEFAULT_VERIFICATION_THRESHOLDS) -> None:
         if isinstance(num_thresholds, bool) or not isinstance(num_thresholds, int) or num_thresholds < 2:
@@ -160,20 +166,19 @@ class Verification(EmbeddingMetric[dict[str, Tensor]]):
 
     def _compute_from_gallery(self, embeddings: Tensor, labels: Tensor) -> dict[str, Tensor]:
         self._require_matching_pairs(labels)
-        candidates = self.num_thresholds + 1
-        step = 2.0 / (self.num_thresholds - 1)
-        thresholds = torch.linspace(-1.0, 1.0 + step, candidates, device=labels.device)
-        positive_hist = torch.zeros(candidates, dtype=torch.long, device=labels.device)
+        # Center the grid before division to preserve exact boundaries such as 0.5.
+        intervals = self.num_thresholds - 1
+        thresholds = (2 * torch.arange(self.num_thresholds, device=labels.device) - intervals) / intervals
+        positive_hist = torch.zeros_like(thresholds, dtype=torch.long)
         negative_hist = torch.zeros_like(positive_hist)
 
         for similarity, block_labels, offset in self._iter_similarity_blocks(embeddings, labels):
             buckets = torch.bucketize(similarity, thresholds, right=True, out_int32=True).sub_(1).clamp_(min=0)
-            rows = torch.arange(len(block_labels), device=buckets.device)
-            # Exclude self-pairs by sending diagonal entries to the sentinel bucket past `candidates`.
-            buckets[rows, rows + offset] = candidates
-            all_counts = torch.bincount(buckets.flatten(), minlength=candidates + 1)[:candidates]
+            # Discard the last histogram bin reserved for self-pairs.
+            buckets.diagonal(offset=offset).fill_(self.num_thresholds)
+            all_counts = torch.bincount(buckets.flatten(), minlength=self.num_thresholds + 1)[:-1]
             same_mask = labels == block_labels.unsqueeze(-1)
-            same_counts = torch.bincount(buckets[same_mask], minlength=candidates + 1)[:candidates]
+            same_counts = torch.bincount(buckets[same_mask], minlength=self.num_thresholds + 1)[:-1]
             positive_hist += same_counts
             negative_hist += all_counts - same_counts
 
@@ -181,11 +186,12 @@ class Verification(EmbeddingMetric[dict[str, Tensor]]):
         total_negative = negative_hist.sum()
         true_positive = total_positive - positive_hist.cumsum(0) + positive_hist
         true_negative = negative_hist.cumsum(0) - negative_hist
-        tpr = true_positive.float() / total_positive.float()
-        tnr = true_negative.float() / total_negative.float()
-        balanced_accuracy = 0.5 * (tpr + tnr)
-        best_index = int((balanced_accuracy == balanced_accuracy.max()).nonzero()[0])
+        # Compare over a common denominator. Rounding each rate separately can break a tie.
+        dtype = torch.float32 if labels.device.type == "mps" else torch.float64
+        positives, negatives = total_positive.to(dtype), total_negative.to(dtype)
+        scores = true_positive * negatives + true_negative * positives
+        best_score, best_index = scores.max(dim=0)
         return {
-            "best_balanced_accuracy": balanced_accuracy[best_index],
-            "threshold": thresholds[best_index],
+            "best_balanced_accuracy": (best_score / (2 * positives * negatives)).float(),
+            "threshold": thresholds.gather(0, best_index),
         }

@@ -7,10 +7,51 @@ from pathlib import Path
 import pytest
 import torch
 
-from mlfw.config import ComponentConfig, load_config
-from mlfw.core import ConfigError, DataError
-from mlfw.pipeline import run_experiment
+from mlfw.config import ComponentConfig, HeadConfig, MetricConfig, format_config_yaml, load_config
+from mlfw.core import Category, ComponentCatalog, ConfigError, DataError
+from mlfw.models import LinearHead
+from mlfw.pipeline import load_builtin_packages, run_experiment
 from unit.pipeline.test_build import make_config
+
+
+def test_checkpoint_uses_independent_binary_thresholds_after_sanity_validation(tmp_path: Path) -> None:
+    catalog = load_builtin_packages(ComponentCatalog())
+
+    @catalog.registry(Category.HEADS).register("fixed_logits")
+    def fixed_logits(in_features: int, out_features: int) -> LinearHead:
+        head = LinearHead(in_features, out_features, bias=False)
+        torch.nn.init.ones_(head.fc.weight)
+        return head
+
+    config = make_config(tmp_path)
+    rows = ["feature,label,split", "0,negative,train", "1,positive,train"]
+    for probability, label in [(0.1, "negative"), (0.9, "positive"), (0.6, "positive"), (0.7, "positive")]:
+        rows.append(f"{math.log(probability / (1 - probability))},{label},val")
+    (tmp_path / "data.csv").write_text("\n".join(rows))
+    config.data.split = ComponentConfig(target="column", column="split")
+    config.data.loader.batch_size = 2
+    task = config.tasks["label"]
+    task.target = "binary_classification"
+    task.head = HeadConfig(target="fixed_logits")
+    task.metrics = {
+        "at_50": MetricConfig(target="BinaryAccuracy", threshold=0.5),
+        "at_80": MetricConfig(target="BinaryAccuracy", threshold=0.8),
+    }
+    config.training.optimizer = ComponentConfig(target="SGD", lr=0.0)
+    config.training.max_epochs = 2
+    config.training.num_sanity_val_steps = 1
+    config.callbacks["checkpoint"] = ComponentConfig(
+        target="ModelCheckpoint", monitor="val/label/at_80", mode="max", dirpath=tmp_path / "checkpoints"
+    )
+    path = tmp_path / "thresholds.yaml"
+    path.write_text(format_config_yaml(config))
+    result = run_experiment(load_config(path), catalog=catalog)
+    assert result.metrics["val/label/at_50"] == 1.0
+    assert result.metrics["val/label/at_80"] == 0.5
+    assert result.best_checkpoint is not None
+    checkpoint = torch.load(result.best_checkpoint, map_location="cpu", weights_only=False)
+    checkpoint_state = next(iter(checkpoint["callbacks"].values()))
+    assert checkpoint_state["best_model_score"].item() == 0.5
 
 
 def test_run_without_test_split_or_checkpoint_does_not_require_best_checkpoint(tmp_path: Path) -> None:

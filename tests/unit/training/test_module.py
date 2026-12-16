@@ -7,10 +7,20 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
-from torchmetrics import MeanAbsoluteError, Metric
+from torchmetrics import MeanAbsoluteError, Metric, MetricCollection
+from torchmetrics.classification import (
+    BinaryAccuracy,
+    MulticlassAccuracy,
+    MulticlassConfusionMatrix,
+    MulticlassF1Score,
+    MulticlassPrecisionRecallCurve,
+    MulticlassROC,
+)
+from torchmetrics.wrappers import BootStrapper, ClasswiseWrapper
 
 from mlfw.core import Batch, ConfigError, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
-from mlfw.tasks import MetricLearningTask, Task, TaskResult
+from mlfw.losses import CompositeLoss
+from mlfw.tasks import BinnedRegressionTask, ClassificationTask, MetricLearningTask, Task, TaskResult
 from mlfw.training import TaskMetricGroups, TrainingModule
 
 
@@ -55,13 +65,15 @@ class _MappingMetric(Metric):
     updates: torch.Tensor
 
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(compute_with_cache=False)
+        self.computations = 0
         self.add_state("updates", default=torch.tensor(0), dist_reduce_fx="sum")
 
     def update(self, predictions: torch.Tensor, targets: torch.Tensor) -> None:
         self.updates = self.updates + 1
 
     def compute(self) -> dict[str, torch.Tensor]:
+        self.computations += 1
         return {"a": self.updates.to(torch.float32), "b": self.updates.to(torch.float32) * 2.0}
 
 
@@ -112,6 +124,12 @@ def _batch() -> Batch:
 def _updates(module: TrainingModule, stage: Stage) -> float:
     metric = cast(_RecordingMetric, module.metrics[stage]["first"][None]["accuracy"])
     return metric.updates.item()
+
+
+def _validate_predictions(module: TrainingModule, predictions: torch.Tensor, targets: torch.Tensor) -> None:
+    batch = Batch(inputs={"image": predictions}, size=len(targets), targets={"first": targets})
+    with patch.object(module.model, "linear", nn.Identity()), patch.object(module, "log"):
+        module.validation_step(batch, 0)
 
 
 def test_training_step_computes_differentiable_weighted_loss_and_owns_children() -> None:
@@ -225,8 +243,169 @@ def test_training_module_forwards_backbone_features_logs_task_metrics_and_batch_
     assert "val/first/margin" in logged
     assert logged["val/first/margin"].args[1] == 0.5
     assert logged["val/loss"].kwargs["batch_size"] == 2
-    assert logged["val/first/a"].args[1].item() == 1.0
-    assert logged["val/first/b"].args[1].item() == 2.0
+    assert logged["val/first/breakdown/a"].args[1].item() == 1.0
+    assert logged["val/first/breakdown/b"].args[1].item() == 2.0
+    metric = module.metrics[Stage.VAL]["first"][None]["breakdown"]
+    assert metric.computations == 1
+    assert metric.update_count == 0
+
+
+def test_prebuilt_collection_starts_fresh_and_keeps_public_names_and_independent_counts() -> None:
+    declared = MetricCollection(
+        {"low": BinaryAccuracy(threshold=0.5), "high": BinaryAccuracy(threshold=0.8)}, prefix="cam_", postfix="_a"
+    )
+    first = torch.tensor([0.1, 0.9]), torch.tensor([0, 1])
+    second = torch.tensor([0.6, 0.7]), torch.tensor([1, 1])
+    declared.update(*first)
+    module = _module({"first": {None: declared}})
+
+    combined = torch.tensor([0.1, 0.9, 0.6, 0.7]), torch.tensor([0, 1, 1, 1])
+    for batches, high in [([second], 0.0), ([first, second], 0.5), ([combined], 0.5)]:
+        for preds, targets in batches:
+            _validate_predictions(module, preds, targets)
+        with patch.object(module, "log") as log:
+            module.on_validation_epoch_end()
+        assert {call.args[0]: call.args[1].item() for call in log.call_args_list} == {
+            "val/first/cam_low_a": 1.0,
+            "val/first/cam_high_a": high,
+        }
+    assert declared["cam_high_a"].update_count == 1
+    assert declared["cam_high_a"].compute().item() == 1.0
+
+
+@pytest.mark.parametrize("with_accuracy", [False, True])
+def test_bootstrap_logs_both_fields_when_its_view_receives_predictions(with_accuracy: bool) -> None:
+    metrics: dict[str, Metric] = {
+        "ci": BootStrapper(MulticlassAccuracy(2, average="micro"), num_bootstraps=8, sampling_strategy="multinomial")
+    }
+    if with_accuracy:
+        metrics["accuracy"] = MulticlassAccuracy(2, average="micro")
+    module = _module({"first": {None: metrics}})
+    _validate_predictions(module, torch.eye(2), torch.tensor([0, 1]))
+    with patch.object(module, "log") as log:
+        module.on_validation_epoch_end()
+    expected = {"val/first/ci/mean": 1.0, "val/first/ci/std": 0.0}
+    if with_accuracy:
+        expected["val/first/accuracy"] = 1.0
+    assert {call.args[0]: call.args[1].item() for call in log.call_args_list} == expected
+
+
+def test_skipped_view_does_not_report_classwise_zeros() -> None:
+    metric = ClasswiseWrapper(MulticlassF1Score(2, average=None), labels=["cat", "dog"])
+    module = _module({"first": {None: {"f1": metric}}})
+    batch = Batch(inputs={"image": torch.eye(2)}, size=2, targets={"second": torch.tensor([0, 1])})
+    with patch.object(module, "log") as log:
+        module.training_step(batch, 0)
+        log.reset_mock()
+        module.on_train_epoch_end()
+    log.assert_not_called()
+
+
+def test_validation_logs_only_fields_returned_in_the_current_pass() -> None:
+    class Report(_MappingMetric):
+        def compute(self) -> dict[str, torch.Tensor]:
+            fields = {"count": self.updates.float()}
+            if self.updates > 1:
+                fields["score"] = torch.tensor(0.75)
+            return fields
+
+    module = _module({"first": {None: {"report": Report()}}})
+    for batches, expected in [
+        (2, {"val/first/report/count": 2.0, "val/first/report/score": 0.75}),
+        (1, {"val/first/report/count": 1.0}),
+    ]:
+        with patch.object(module, "log") as log:
+            for index in range(batches):
+                module.validation_step(_batch(), index)
+            log.reset_mock()
+            module.on_validation_epoch_end()
+        assert {call.args[0]: call.args[1].item() for call in log.call_args_list} == expected
+
+
+def test_binned_regression_scores_exact_values_and_nearest_bins_from_the_same_logits() -> None:
+    task = BinnedRegressionTask(TargetInfo("first", num_outputs=1, value_range=(0, 20)), num_bins=3)
+    task.set_loss()
+    model = _TinyModel()
+    logits = torch.tensor([[0.6, 0.3, 0.1], [0.1, 0.4, 0.5]]).log()
+    model.linear = nn.Linear(2, 3, bias=False)
+    model.linear.weight = nn.Parameter(logits.T)
+    module = TrainingModule(
+        model=model,
+        tasks={"first": task},
+        optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+        metrics={
+            "first": {None: {"mae": MeanAbsoluteError()}, "bins": {"accuracy": MulticlassAccuracy(3, average="micro")}}
+        },
+    )
+    batch = Batch(inputs={"image": torch.eye(2)}, targets={"first": torch.tensor([4.0, 13.0])}, size=2)
+    with patch.object(module, "log") as log:
+        module.validation_step(batch, 0)
+        module.on_validation_epoch_end()
+    logged = {call.args[0]: call.args[1].item() for call in log.call_args_list}
+    assert logged["val/first/mae"] == pytest.approx(1.0)
+    assert logged["val/first/accuracy"] == 0.5
+
+
+def test_per_class_f1_keeps_every_class_at_top_three() -> None:
+    module = _module({"first": {None: {"f1_top3": MulticlassF1Score(4, average="none", top_k=3)}}})
+    scores = torch.tensor([[0.6, 0.2, 0.15, 0.05], [0.5, 0.3, 0.2, 0.0], [0.1, 0.2, 0.3, 0.4]])
+    _validate_predictions(module, scores, torch.tensor([0, 1, 2]))
+    with patch.object(module, "log") as log:
+        module.on_validation_epoch_end()
+    assert {call.args[0]: call.args[1].item() for call in log.call_args_list} == {
+        "val/first/f1_top3_0": 1.0,
+        "val/first/f1_top3_1": 1.0,
+        "val/first/f1_top3_2": 1.0,
+        "val/first/f1_top3_3": 0.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("metric", "message"),
+    [(MulticlassConfusionMatrix(4), "4, 4"), (MulticlassPrecisionRecallCurve(4), "tuple"), (MulticlassROC(4), "tuple")],
+)
+def test_structured_results_need_tracking_before_any_scalar_is_logged(metric: Metric, message: str) -> None:
+    module = _module({"first": {None: {"report": metric}}})
+    _validate_predictions(module, torch.eye(4), torch.arange(4))
+    with (
+        patch.object(module, "log") as log,
+        pytest.raises(ConfigError, match=rf"val/first/report.*{message}.*tracking"),
+    ):
+        module.on_validation_epoch_end()
+    log.assert_not_called()
+
+
+@pytest.mark.parametrize("result", [{}, {"score": torch.ones(2)}, torch.empty(0), True])
+def test_invalid_project_metric_result_names_the_metric(result: object) -> None:
+    class ProjectMetric(Metric):
+        def update(self, predictions: torch.Tensor, targets: torch.Tensor) -> None:
+            pass
+
+        def compute(self) -> object:
+            return result
+
+    module = _module({"first": {None: {"project": ProjectMetric()}}})
+    _validate_predictions(module, torch.eye(2), torch.arange(2))
+    with patch.object(module, "log"), pytest.raises(ConfigError, match="val/first/project"):
+        module.on_validation_epoch_end()
+
+
+def test_metric_cannot_overwrite_a_composite_loss_term() -> None:
+    task = ClassificationTask(TargetInfo("first", classes=("a", "b")))
+    task.set_loss(CompositeLoss({"ce": nn.CrossEntropyLoss()}))
+    model = _TinyModel()
+    model.linear = nn.Linear(2, 2)
+    module = TrainingModule(
+        model=model,
+        tasks={"first": task},
+        metrics={"first": {None: {"loss_ce": MulticlassAccuracy(2)}}},
+        optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+    batch = Batch(inputs={"image": torch.eye(2)}, targets={"first": torch.tensor([0, 1])}, size=2)
+    with patch.object(module, "log"):
+        module.validation_step(batch, 0)
+        with pytest.raises(ConfigError, match="val/first/loss_ce"):
+            module.on_validation_epoch_end()
 
 
 def test_training_module_logs_vector_metrics_per_output_index() -> None:
@@ -294,7 +473,7 @@ def test_training_module_rejects_empty_tasks_unknown_metric_tasks_and_reserved_n
             optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         )
 
-    with pytest.raises(ConfigError, match="eval"):
+    with pytest.raises(ConfigError, match=r"tasks\.first\.metrics.*eval"):
         TrainingModule(
             model=_TinyModel(),
             tasks={"first": _ConstantTask("first", 1.0, 1.0)},
@@ -317,6 +496,12 @@ def test_training_module_rejects_empty_tasks_unknown_metric_tasks_and_reserved_n
             metrics={"first": {None: {"bad": nn.Linear(1, 1)}}},  # type: ignore[dict-item]
             optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
         )
+
+
+def test_metric_names_are_validated_after_applying_collection_prefixes() -> None:
+    collection = MetricCollection({"date": _RecordingMetric()}, prefix="up")
+    with pytest.raises(ConfigError, match=r"tasks\.first\.metrics.*update"):
+        _module({"first": {None: collection}})
 
 
 def test_training_module_routes_metric_views_once_per_group_and_validates_invariants() -> None:

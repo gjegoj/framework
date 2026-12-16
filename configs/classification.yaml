@@ -62,7 +62,7 @@ tasks:
     # A project factory can accept (in_features, out_features) and return a Head.
     # head: { _target_: project_heads.bias_free }
     metrics:
-      accuracy: { _target_: MulticlassAccuracy }
+      accuracy: { _target_: MulticlassAccuracy, average: macro }
       f1: { _target_: MulticlassF1Score, average: macro }
 
 training:

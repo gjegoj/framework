@@ -18,60 +18,71 @@ from mlfw.tasks import Task
 type TaskMetricGroups = Mapping[str | None, MetricCollection | Mapping[str, Metric]]
 
 
-def _as_module_dict(modules: Mapping[str, nn.Module], *, label: str) -> nn.ModuleDict:
-    for name in modules:
-        if not name or "." in name or hasattr(nn.ModuleDict(), name):
-            raise ConfigError(f"Invalid or reserved PyTorch {label} name {name!r}. Rename it.")
-    return nn.ModuleDict(modules)
-
-
-def _to_metric_collection(declared: MetricCollection | Mapping[str, Metric]) -> MetricCollection:
-    if isinstance(declared, MetricCollection):
-        for name, metric in declared.items(copy_state=False):
-            if str(name) == "loss":
-                raise ConfigError("Metric name 'loss' is reserved by TrainingModule.")
-            if not isinstance(metric, Metric):
-                raise ConfigError(f"Metric '{name}' must be a torchmetrics.Metric, got {type(metric).__name__}.")
-        return declared
-    for name, metric in declared.items():
-        if name == "loss":
-            raise ConfigError("Metric name 'loss' is reserved by TrainingModule.")
-        if not isinstance(metric, Metric):
-            raise ConfigError(f"Metric '{name}' must be a torchmetrics.Metric, got {type(metric).__name__}.")
-    _as_module_dict(declared, label="metric")
-    return MetricCollection(dict(declared))
-
-
-def _to_metric_groups(task: Task, declared: TaskMetricGroups) -> dict[str | None, MetricCollection]:
-    groups: dict[str | None, MetricCollection] = {}
+def _metric_declarations(task: Task, declared: TaskMetricGroups) -> dict[str | None, dict[str, Metric]]:
+    """Keep the caller's public metric names, independent of collection grouping and reductions."""
+    groups: dict[str | None, dict[str, Metric]] = {}
     seen_names: set[str] = set()
     for view, group in declared.items():
         task.validate_metric_view(view)
-        collection = _to_metric_collection(group)
-        if not collection:
+        if not group:
             continue
-        names = [str(key) for key in collection]
-        duplicates = sorted(seen_names.intersection(names))
-        if duplicates:
-            raise ConfigError(f"Duplicate metric name(s) {duplicates} across views for task '{task.name}'.")
-        seen_names.update(names)
-        groups[view] = collection
+        members = dict(group.items(copy_state=False)) if isinstance(group, MetricCollection) else dict(group)
+        for name, metric in members.items():
+            path = f"tasks.{task.name}.metrics.{name}"
+            if name == "loss":
+                raise ConfigError(f"{path}: 'loss' is reserved for the task loss.")
+            if name in seen_names:
+                raise ConfigError(f"Duplicate metric name '{name}' across views for task '{task.name}'.")
+            if not isinstance(metric, Metric):
+                raise ConfigError(f"{path} must be a torchmetrics.Metric, got {type(metric).__name__}.")
+            seen_names.add(name)
+        groups[view] = members
     return groups
 
 
-def _expand_collection_metrics(collection: MetricCollection) -> list[tuple[str, Any]]:
-    expanded: list[tuple[str, Any]] = []
-    for metric_name, value in collection.compute().items():
-        if isinstance(value, Tensor) and value.ndim > 0:
-            for index, item in enumerate(value.flatten()):
-                expanded.append((f"{metric_name}_{index}", item))
+def _fresh_collection(task_name: str, members: Mapping[str, Metric]) -> MetricCollection:
+    """Clone each member separately. Cloning a populated collection preserves shared state lists."""
+    metrics: dict[str, Metric | MetricCollection] = {name: metric.clone() for name, metric in members.items()}
+    # Equal counts on the first batch do not imply equal thresholds or update rules.
+    try:
+        collection = MetricCollection(metrics, compute_groups=False)
+    except KeyError as exc:
+        raise ConfigError(f"tasks.{task_name}.metrics: invalid metric name: {exc}") from exc
+    collection.reset()
+    return collection
+
+
+def _metric_scalars(path: str, result: Any) -> dict[str, Tensor | float]:
+    """Derive Lightning keys from one named result without flattening structured data."""
+    if isinstance(result, Mapping):
+        if not result or any(not isinstance(key, str) or not key.strip() for key in result):
+            raise ConfigError(f"Metric '{path}' must return a non-empty mapping with named scalar fields.")
+        values = {f"{path}/{key}": value for key, value in result.items()}
+    elif isinstance(result, Tensor) and result.ndim == 1:
+        if not result.numel():
+            raise ConfigError(f"Metric '{path}' returned an empty vector.")
+        values = {f"{path}_{index}": value for index, value in enumerate(result)}
+    else:
+        values = {path: result}
+
+    for key, value in values.items():
+        if isinstance(value, Tensor):
+            if value.ndim == 0 and not value.is_complex() and value.dtype != torch.bool:
+                continue
+            actual = f"{value.dtype} tensor with shape {tuple(value.shape)}"
+        elif type(value) in (int, float):
+            continue
         else:
-            expanded.append((str(metric_name), value))
-    return expanded
+            actual = type(value).__name__
+        raise ConfigError(f"Metric '{key}' expected a real scalar, got {actual}. Matrices and curves require tracking.")
+    return values
 
 
 class TrainingModule(lightning.LightningModule):
-    """Computes weighted losses and independent per-stage MetricCollections grouped by task and metric view."""
+    """Compute weighted losses and track metrics independently for each stage, task and view.
+
+    Only views updated by the training module during the current pass produce metrics.
+    """
 
     def __init__(
         self,
@@ -88,7 +99,10 @@ class TrainingModule(lightning.LightningModule):
         for task in tasks.values():
             task.require_loss()
         self.model = model
-        self.tasks = _as_module_dict(tasks, label="task")
+        try:
+            self.tasks = nn.ModuleDict(tasks)
+        except KeyError as exc:
+            raise ConfigError(f"Invalid task name: {exc}") from exc
 
         declared = dict(metrics or {})
         unknown_tasks = sorted(set(declared) - set(tasks))
@@ -96,22 +110,16 @@ class TrainingModule(lightning.LightningModule):
             raise ConfigError(
                 f"Metrics declared for unknown task(s) {unknown_tasks}; tasks: {sorted(tasks)}.",
             )
-        base_groups = {
-            task_name: _to_metric_groups(tasks[task_name], task_metrics) for task_name, task_metrics in declared.items()
-        }
-        self.metrics: dict[Stage, dict[str, dict[str | None, MetricCollection]]] = {
-            stage: {
-                task_name: {view: collection.clone() for view, collection in view_map.items()}
-                for task_name, view_map in base_groups.items()
-            }
-            for stage in Stage
-        }
-        self._metric_modules = nn.ModuleList(
-            collection
-            for stage_map in self.metrics.values()
-            for view_map in stage_map.values()
-            for collection in view_map.values()
-        )
+        self._task_log_keys: dict[Stage, set[str]] = {stage: set() for stage in Stage}
+        self._updated_views: dict[Stage, set[tuple[str, str | None]]] = {stage: set() for stage in Stage}
+        groups = {name: _metric_declarations(tasks[name], metrics) for name, metrics in declared.items()}
+        self.metrics: dict[Stage, dict[str, dict[str | None, MetricCollection]]] = {stage: {} for stage in Stage}
+        self._metric_modules = nn.ModuleList()
+        for stage in Stage:
+            for name, views in groups.items():
+                collections = {view: _fresh_collection(name, members) for view, members in views.items()}
+                self.metrics[stage][name] = collections
+                self._metric_modules.extend(collections.values())
 
         self.optimizer_factory = optimizer_factory
         self.scheduler_factory = scheduler_factory
@@ -129,12 +137,16 @@ class TrainingModule(lightning.LightningModule):
 
             self.log(f"{stage}/{name}/loss", result.loss, **log_kwargs)
             for log_name, value in result.logs.items():
-                self.log(f"{stage}/{name}/{log_name}", value, **log_kwargs)
+                key = f"{stage}/{name}/{log_name}"
+                self._task_log_keys[stage].add(key)
+                self.log(key, value, **log_kwargs)
             with torch.no_grad():
                 for view, collection in self.metrics[stage].get(name, {}).items():
                     pair = task.metric_inputs(model_output, batch, stage, view=view)
                     if pair is not None:
                         collection.update(*pair)
+                        # TorchMetrics wrappers can delegate updates without incrementing their own counters.
+                        self._updated_views[stage].add((name, view))
 
         if total is None:
             raise ConfigError("TrainingModule requires at least one task.")
@@ -150,25 +162,32 @@ class TrainingModule(lightning.LightningModule):
     def test_step(self, batch: Batch, batch_idx: int) -> None:
         self._shared_step(batch, Stage.TEST)
 
+    def _compute_epoch_metrics(self, stage: Stage) -> dict[str, Tensor | float]:
+        values: dict[str, Tensor | float] = {}
+        for task_name, views in self.metrics[stage].items():
+            for view, collection in views.items():
+                if (task_name, view) not in self._updated_views[stage]:
+                    continue
+                for alias, metric in collection.items(copy_state=False):
+                    path = f"{stage}/{task_name}/{alias}"
+                    result = metric.compute()
+                    for key, value in _metric_scalars(path, result).items():
+                        if key in values or key in self._task_log_keys[stage]:
+                            raise ConfigError(f"Duplicate logged metric key '{key}'.")
+                        values[key] = value
+        return values
+
     def _log_epoch_metrics(self, stage: Stage) -> None:
-        sanity_checking = getattr(self, "_trainer", None) is not None and self.trainer.sanity_checking
-        for task_name, view_map in self.metrics[stage].items():
-            seen_keys: set[str] = {"loss"}
-            for collection in view_map.values():
-                if sanity_checking:
-                    collection.reset()
-                    continue
-                # copy_state=False avoids cloning shared gallery state across compute-group members.
-                if all(metric.update_count == 0 for metric in collection.values(copy_state=False)):
-                    continue
-                for key, item in _expand_collection_metrics(collection):
-                    if key in seen_keys:
-                        raise ConfigError(
-                            f"Duplicate logged metric key '{stage}/{task_name}/{key}' for task '{task_name}'.",
-                        )
-                    seen_keys.add(key)
-                    self.log(f"{stage}/{task_name}/{key}", item, prog_bar=False)
-                collection.reset()
+        try:
+            if self._trainer is not None and self.trainer.sanity_checking:
+                return
+            for key, value in self._compute_epoch_metrics(stage).items():
+                self.log(key, value, prog_bar=False)
+        finally:
+            for task_name, view in self._updated_views[stage]:
+                self.metrics[stage][task_name][view].reset()
+            self._updated_views[stage].clear()
+            self._task_log_keys[stage].clear()
 
     def on_train_epoch_end(self) -> None:
         self._log_epoch_metrics(Stage.TRAIN)

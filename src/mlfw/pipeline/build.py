@@ -32,6 +32,7 @@ from mlfw.core import (
     ImageTransformPipeline,
     Layout,
     Modality,
+    Registry,
     SampleTransform,
     Stage,
     TargetInfo,
@@ -219,22 +220,23 @@ def _task_context(config: ComponentConfig, context: Mapping[str, Any], path: str
     return {key: value for key, value in context.items() if key not in params}
 
 
-def _instantiate_loss(
-    loss_config: ComponentConfig,
-    catalog: ComponentCatalog,
+def _instantiate_task_module(
+    config: ComponentConfig,
+    registry: Registry[Any],
     *,
     path: str,
-    loss_kwargs: Mapping[str, Any],
+    context: Mapping[str, Any],
+    **required: Any,
 ) -> nn.Module:
-    context = _task_context(loss_config, loss_kwargs, path)
+    """Build a loss or metric and report constructor errors at its declaration."""
     try:
-        built = instantiate(loss_config, catalog.lookup(Category.LOSSES), context=context)
+        built = instantiate(config, registry, context=context, **required)
     except ConfigError as exc:
-        raise ConfigError(f"{path}: {exc}") from exc
+        raise ConfigError(f"{path} ({config.target}): {exc}") from exc
     except FrameworkError:
         raise
     except ValueError as exc:
-        raise ConfigError(f"{path} ({loss_config.target}): {exc}") from exc
+        raise ConfigError(f"{path} ({config.target}): {exc}") from exc
     if not isinstance(built, nn.Module):
         raise ConfigError(f"{path} must build a torch.nn.Module.")
     return built
@@ -248,12 +250,15 @@ def _build_task_loss(
     loss_kwargs: Mapping[str, Any],
 ) -> nn.Module:
     path = f"tasks.{task_name}.loss"
+    registry = catalog.lookup(Category.LOSSES)
+
+    def build_loss(config: ComponentConfig, path: str) -> nn.Module:
+        context = _task_context(config, loss_kwargs, path)
+        return _instantiate_task_module(config, registry, path=path, context=context)
+
     if isinstance(declared, ComponentConfig):
-        return _instantiate_loss(declared, catalog, path=path, loss_kwargs=loss_kwargs)
-    children = {
-        term_name: _instantiate_loss(term_config, catalog, path=f"{path}.{term_name}", loss_kwargs=loss_kwargs)
-        for term_name, term_config in declared.items()
-    }
+        return build_loss(declared, path)
+    children = {name: build_loss(term, f"{path}.{name}") for name, term in declared.items()}
     weights = {term_name: term_config.loss_weight for term_name, term_config in declared.items()}
     return CompositeLoss(losses=children, weights=weights)
 
@@ -271,8 +276,14 @@ def _build_task_metrics(
         view = metric_config.view
         if view not in kwargs_by_view:
             kwargs_by_view[view] = task.metric_kwargs(view=view)
-        context = _task_context(metric_config, kwargs_by_view[view], f"tasks.{task.name}.metrics.{metric_name}")
-        built.setdefault(view, {})[metric_name] = instantiate(metric_config, metric_registry, context=context)
+        path = f"tasks.{task.name}.metrics.{metric_name}"
+        context = _task_context(metric_config, kwargs_by_view[view], path)
+        # A metric may omit dimension hints, but must handle every ignored target it receives.
+        ignore_index = context.pop("ignore_index", None)
+        required = {} if ignore_index is None else {"ignore_index": ignore_index}
+        built.setdefault(view, {})[metric_name] = _instantiate_task_module(
+            metric_config, metric_registry, path=path, context=context, **required
+        )
     return built
 
 

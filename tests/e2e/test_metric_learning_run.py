@@ -93,8 +93,8 @@ def test_open_set_metric_learning_e2e_with_grouped_split_and_retrieval_metrics(t
     for stage in ("val", "test"):
         assert 0.0 <= result.metrics[f"{stage}/identity/recall_at_1"] <= 1.0
         assert 0.0 <= result.metrics[f"{stage}/identity/map"] <= 1.0
-        assert 0.0 <= result.metrics[f"{stage}/identity/best_balanced_accuracy"] <= 1.0
-        assert -1.0 <= result.metrics[f"{stage}/identity/threshold"] <= 1.01
+        assert 0.0 <= result.metrics[f"{stage}/identity/verification/best_balanced_accuracy"] <= 1.0
+        assert -1.0 <= result.metrics[f"{stage}/identity/verification/threshold"] <= 1.0
 
 
 def test_closed_set_classification_e2e_with_cosine_head_and_cosine_arcface(tmp_path: Path) -> None:

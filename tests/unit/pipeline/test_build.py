@@ -298,6 +298,13 @@ def test_metric_accepts_matching_class_count_and_reports_conflict_at_its_path(tm
         build_experiment(config)
 
 
+def test_invalid_metric_reports_its_declaration_and_constructor_error(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.tasks["label"].metrics["top3"] = MetricConfig(target="MulticlassAccuracy", top_k=3)
+    with pytest.raises(ConfigError, match=r"tasks\.label\.metrics\.top3.*MulticlassAccuracy.*top_k"):
+        build_experiment(config)
+
+
 def test_dotted_targets_do_not_add_categories_to_a_local_catalog(tmp_path: Path) -> None:
     catalog = ComponentCatalog()
     catalog.registry(Category.TARGETS, injected_params="name").register("label")(LabelEncoder)
@@ -529,12 +536,12 @@ class _InlineMask(TargetEncoder):
         return torch.as_tensor(value, dtype=torch.long)
 
 
-def test_build_uses_fitted_target_geometry_for_custom_masks(tmp_path: Path) -> None:
+def _mask_config(tmp_path: Path) -> ExperimentConfig:
     pixels = np.array([[255, 0, 0], [255, 0, 0]], dtype=np.uint8)
     Image.fromarray(pixels).save(tmp_path / "photo.png")
     path = tmp_path / "rows.csv"
     path.write_text("img\nphoto.png\n")
-    config = ExperimentConfig.model_validate(
+    return ExperimentConfig.model_validate(
         {
             "data": {
                 "source": {"_target_": "table", "path": {"train": path}},
@@ -558,9 +565,34 @@ def test_build_uses_fitted_target_geometry_for_custom_masks(tmp_path: Path) -> N
             "training": {"optimizer": {"_target_": "SGD", "lr": 0.1}},
         }
     )
-    batch = next(iter(build_experiment(config).data.train_dataloader()))
+
+
+def test_build_uses_fitted_target_geometry_for_custom_masks(tmp_path: Path) -> None:
+    batch = next(iter(build_experiment(_mask_config(tmp_path)).data.train_dataloader()))
     assert batch.inputs["image"][0, 0].tolist() == [[0, 0, 255], [0, 0, 255]]
     assert batch.targets["seg"][0].tolist() == [[0, 0, 1], [0, 0, 1]]
+
+
+def test_segmentation_metrics_must_honor_ignored_background(tmp_path: Path) -> None:
+    config = _mask_config(tmp_path)
+    task = config.tasks["seg"]
+    task.target_encoder = ComponentConfig(target="mask", column="img", classes=["bg", "fg"], ignore_index=0)
+    task.metrics = {
+        "iou": MetricConfig(target="MulticlassJaccardIndex", average="micro"),
+        "explicit": MetricConfig(target="MulticlassJaccardIndex", average="micro", ignore_index=0),
+    }
+    collection = build_experiment(config).training_module.metrics[Stage.VAL]["seg"][None]
+    collection.update(torch.ones(1, 2, 2, dtype=torch.long), torch.tensor([[[0, 1], [1, 1]]]))
+    assert collection.compute() == {"iou": 1.0, "explicit": 1.0}
+
+    task.metrics = {"dice": MetricConfig(target="DiceScore", input_format="mixed")}
+    with pytest.raises(ConfigError, match=r"tasks\.seg\.metrics\.dice.*DiceScore.*ignore_index"):
+        build_experiment(config)
+
+    task.target_encoder = ComponentConfig(target=f"{__name__}._InlineMask")
+    dice = build_experiment(config).training_module.metrics[Stage.VAL]["seg"][None]["dice"]
+    dice.update(torch.tensor([[[[1.0, 0.0]], [[0.0, 1.0]]]]), torch.tensor([[[0, 1]]]))
+    assert dice.compute().item() == 1.0
 
 
 class VectorModel(Model):
