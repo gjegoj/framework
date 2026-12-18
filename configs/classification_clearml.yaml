@@ -1,0 +1,31 @@
+# Image classification with ClearML tracking (scalars, per-class series, confusion matrix, ROC, PR).
+#
+# Quick start on mock data:
+#   uv run mlfw validate configs/classification_clearml.yaml
+#   uv run mlfw train configs/classification_clearml.yaml
+#
+# Override project or run locally without tracking:
+#   uv run mlfw train configs/classification_clearml.yaml tracking.clearml.project_name=my-project
+#   uv run mlfw train configs/classification.yaml
+
+extends: classification.yaml
+
+vars:
+  exp_name: image-classification-clearml
+  image_size: [64, 64]
+  epochs: 2
+
+tracking:
+  clearml:
+    _target_: clearml
+    project_name: mlfw-smoke-test
+    task_name: "${run.name}"
+    tags: [smoke, "${model.model_name}"]
+
+tasks:
+  label:
+    metrics:
+      per_class_f1: { _target_: MulticlassF1Score, average: none }
+      confusion: { _target_: MulticlassConfusionMatrix }
+      roc: { _target_: MulticlassROC }
+      pr: { _target_: MulticlassPrecisionRecallCurve }

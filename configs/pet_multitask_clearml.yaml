@@ -1,0 +1,171 @@
+# Multi-task Oxford-IIIT Pet training with ClearML tracking:
+#   - species: binary classification (cat / dog) + ROC, PR, confusion matrix
+#   - breed:   37-class classification + confusion matrix
+#   - mask:    3-class semantic segmentation (pet / background / boundary) + CE/Dice + per-class IoU + confusion matrix
+#   - age:     binned regression (HL-Gauss + expectation) over random_age + MAE + bin accuracy
+#
+# Run:
+#   uv run mlfw validate configs/pet_multitask_clearml.yaml
+#   uv run mlfw train configs/pet_multitask_clearml.yaml
+
+vars:
+  exp_name: pet-multitask-clearml
+  image_size: [128, 128]
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+  batch_size: 32
+  num_workers: 4
+  epochs: 5
+  lr: 0.0003
+  seed: 42
+
+run:
+  name: "${vars.exp_name}"
+  seed: "${vars.seed}"
+  output_dir: "outputs/${run.name}"
+
+data:
+  source: { _target_: table, path: data/pet/data.csv }
+  split: { _target_: stratified, column: breed, val_size: 0.15, test_size: 0.15, seed: "${vars.seed}" }
+  inputs:
+    image: { _target_: image, column: image_path }
+  loader:
+    batch_size: "${vars.batch_size}"
+    num_workers: "${vars.num_workers}"
+    pin_memory: false
+
+transforms:
+  train:
+    _target_: albumentations
+    seed: "${vars.seed}"
+    steps:
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
+      - { _target_: HorizontalFlip, p: 0.5 }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  val:
+    _target_: albumentations
+    seed: "${vars.seed}"
+    steps:
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  test: ${transforms.val}
+
+model:
+  _target_: smp
+  arch: Unet
+  encoder_name: resnet18
+  encoder_weights: imagenet
+
+tasks:
+  species:
+    _target_: binary_classification
+    weight: 1.0
+    target_encoder: { _target_: label, column: species, classes: [cat, dog] }
+    metrics:
+      accuracy: { _target_: BinaryAccuracy }
+      f1: { _target_: BinaryF1Score }
+      auroc: { _target_: BinaryAUROC }
+      confusion: { _target_: BinaryConfusionMatrix, normalize: "true" }
+      roc: { _target_: BinaryROC }
+      pr: { _target_: BinaryPrecisionRecallCurve }
+
+  breed:
+    _target_: classification
+    weight: 1.0
+    target_encoder:
+      _target_: label
+      column: breed
+      classes:
+        - Abyssinian
+        - Bengal
+        - Birman
+        - Bombay
+        - British_Shorthair
+        - Egyptian_Mau
+        - Maine_Coon
+        - Persian
+        - Ragdoll
+        - Russian_Blue
+        - Siamese
+        - Sphynx
+        - american_bulldog
+        - american_pit_bull_terrier
+        - basset_hound
+        - beagle
+        - boxer
+        - chihuahua
+        - english_cocker_spaniel
+        - english_setter
+        - german_shorthaired
+        - great_pyrenees
+        - havanese
+        - japanese_chin
+        - keeshond
+        - leonberger
+        - miniature_pinscher
+        - newfoundland
+        - pomeranian
+        - pug
+        - saint_bernard
+        - samoyed
+        - scottish_terrier
+        - shiba_inu
+        - staffordshire_bull_terrier
+        - wheaten_terrier
+        - yorkshire_terrier
+    metrics:
+      accuracy: { _target_: MulticlassAccuracy, average: macro }
+      f1: { _target_: MulticlassF1Score, average: macro }
+      confusion: { _target_: MulticlassConfusionMatrix }
+
+  mask:
+    _target_: segmentation
+    weight: 1.0
+    target_encoder: { _target_: mask, column: mask_path, classes: [pet, background, boundary] }
+    loss:
+      ce: { _target_: cross_entropy, loss_weight: 1.0 }
+      dice: { _target_: dice, loss_weight: 0.5 }
+    metrics:
+      iou: { _target_: MulticlassJaccardIndex, average: macro }
+      per_class_iou: { _target_: MulticlassJaccardIndex, average: none }
+      confusion: { _target_: MulticlassConfusionMatrix, normalize: "true" }
+
+  age:
+    _target_: binned_regression
+    num_bins: 15
+    weight: 0.25
+    target_encoder: { _target_: continuous, column: random_age, value_range: [0.0, 16.0] }
+    loss:
+      hl_gauss: { _target_: hl_gauss, loss_weight: 1.0 }
+      expectation: { _target_: expectation, distance: { _target_: l1 }, loss_weight: 0.2 }
+    metrics:
+      mae: { _target_: MeanAbsoluteError }
+      bin_acc: { _target_: MulticlassAccuracy, view: bins, average: micro }
+
+training:
+  optimizer: { _target_: AdamW, lr: "${vars.lr}", weight_decay: 0.01 }
+  scheduler: { _target_: CosineAnnealingLR, T_max: "${vars.epochs}", interval: epoch }
+  max_epochs: "${vars.epochs}"
+  accelerator: auto
+  devices: auto
+  enable_progress_bar: true
+
+callbacks:
+  checkpoint:
+    _target_: ModelCheckpoint
+    dirpath: "${run.output_dir}/checkpoints"
+    filename: best
+    monitor: val/loss
+    mode: min
+  lr_monitor:
+    _target_: LearningRateMonitor
+    logging_interval: epoch
+
+tracking:
+  clearml:
+    _target_: clearml
+    project_name: mlfw-smoke-test
+    task_name: "${run.name}"
+    tags: [multitask, pet, "${model.encoder_name}"]
