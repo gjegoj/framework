@@ -1105,3 +1105,22 @@ def test_build_validates_binned_regression_bin_centers_and_metric_views(tmp_path
     }
     with pytest.raises(ConfigError, match="metric view"):
         build_experiment(ExperimentConfig.model_validate(bad_view_raw))
+
+
+def test_native_plots_require_tracking_before_model_creation(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.tasks["label"].metrics["report"] = MetricConfig(target="ConfusionMatrix", task="multiclass")
+    with pytest.raises(ConfigError, match=r"tasks\.label\.metrics\.report.*tracking"):
+        build_experiment(config)
+
+
+@pytest.mark.parametrize("thresholds", [3, 32])
+@pytest.mark.parametrize("metric", ["MulticlassROC", "MulticlassPrecisionRecallCurve"])
+def test_micro_mask_curves_reject_broken_threshold_grid(tmp_path: Path, metric: str, thresholds: int) -> None:
+    config = _mask_config(tmp_path)
+    config.tracking["team"] = ComponentConfig(target="clearml", project_name="test", task_name="masks")
+    task = config.tasks["seg"]
+    task.target_encoder = ComponentConfig(target="mask", column="img", classes=["bg", "a", "b"], ignore_index=255)
+    task.metrics["curve"] = MetricConfig(target=metric, average="micro", thresholds=thresholds)
+    with pytest.raises(ConfigError, match=r"tasks\.seg\.metrics\.curve.*micro.*thresholds.*macro"):
+        build_experiment(config)

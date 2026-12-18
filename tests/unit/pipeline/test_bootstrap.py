@@ -43,6 +43,7 @@ def test_load_builtin_packages_populates_fresh_isolated_catalog() -> None:
         Category.OPTIMIZERS,
         Category.SCHEDULERS,
         Category.CALLBACKS,
+        Category.TRACKING,
     }
     assert expected_categories <= set(catalog.categories())
     assert torch.Tensor in catalog.type_coercers()

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from mlfw.core.entities import Batch, DatasetInfo, InputInfo, Sample, TargetInfo
+from mlfw.core.entities import Batch, Curve, DatasetInfo, InputInfo, Matrix, Sample, TargetInfo
 from mlfw.core.taxonomy import Geometry
 
 if TYPE_CHECKING:
@@ -144,24 +143,27 @@ class BatchTransformPipeline(ABC):
 
 
 class ExperimentTracker(ABC):
-    """Experiment logging destination (local CSV, ClearML, etc.)."""
+    """One destination for a run spanning fit and optional test.
+
+    Curves and matrices contain detached CPU tensors shared read-only across destinations.
+    """
 
     @abstractmethod
-    def log_params(self, params: Mapping[str, Any]) -> None:
-        """Record experiment configuration parameters."""
+    def start(self, config: Mapping[str, Any]) -> None:
+        """Open the run and record the resolved experiment configuration."""
 
     @abstractmethod
-    def log_metrics(self, metrics: Mapping[str, float], step: int | None = None) -> None:
-        """Record scalar metrics at the given training step."""
+    def log_scalar(self, key: str, value: float, *, step: int, class_series: tuple[str, str] | None = None) -> None:
+        """Record the original key, optionally paired with its unindexed metric path and class name."""
 
     @abstractmethod
-    def log_artifact(self, path: Path, name: str | None = None) -> None:
-        """Upload or store a file artifact."""
+    def log_curve(self, title: str, series: str, curve: Curve, *, step: int) -> None:
+        """Draw one named line. Lines with the same title and step share a plot."""
 
     @abstractmethod
-    def log_image(self, name: str, image_bytes: bytes, step: int | None = None) -> None:
-        """Log a rendered image buffer."""
+    def log_matrix(self, title: str, matrix: Matrix, *, step: int) -> None:
+        """Draw one matrix with its first row at the top."""
 
     @abstractmethod
-    def finish(self) -> None:
-        """Flush pending logs and close the tracking session."""
+    def finish(self, *, failed: bool) -> None:
+        """Flush and close the run, including after a partial start. Safe to repeat."""

@@ -2,8 +2,10 @@
 
 from mlfw.core.entities import (
     Batch,
+    Curve,
     DatasetInfo,
     InputInfo,
+    Matrix,
     ModelOutput,
     RunResult,
     Sample,
@@ -36,6 +38,7 @@ __all__ = [
     "Category",
     "ComponentCatalog",
     "ConfigError",
+    "Curve",
     "DataError",
     "DataSource",
     "DatasetInfo",
@@ -47,6 +50,7 @@ __all__ = [
     "InputEncoder",
     "InputInfo",
     "Layout",
+    "Matrix",
     "Modality",
     "ModelError",
     "ModelOutput",

@@ -20,7 +20,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "tracking": {"core"},
     "data": {"core"},
     "tasks": {"core", "losses", "metrics"},
-    "training": {"core", "data", "tasks"},
+    "training": {"core", "data", "tasks", "metrics"},
     "export": {"core", "models"},
     "callbacks": {"core", "visualization"},
     "pipeline": {
@@ -46,6 +46,7 @@ FORBIDDEN_IDENTIFIER_TOKENS: set[str] = {"spec", "binding", "bindings"}
 
 SPOKEN_EVERYWHERE: set[str] = {"torch", "numpy"}
 THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
+    "clearml": {"tracking"},
     "pydantic": {"config"},
     "pydantic_core": {"config"},
     "omegaconf": {"config"},

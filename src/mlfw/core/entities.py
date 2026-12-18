@@ -220,6 +220,35 @@ class Batch:
         )
 
 
+@dataclass(slots=True, kw_only=True)
+class Curve:
+    """One line with paired 1-D coordinates and explicit axis titles.
+
+    Return a curve from a metric's ``compute()``, or return a mapping such as
+    ``{"baseline": baseline, "candidate": candidate}`` for lines on the same plot.
+    """
+
+    x: Tensor
+    y: Tensor
+    xaxis: str
+    yaxis: str
+
+
+@dataclass(slots=True, kw_only=True)
+class Matrix:
+    """A two-dimensional metric with optional column (X) and row (Y) labels.
+
+    Return a matrix from a metric's ``compute()``, or return a mapping of names
+    to matrices for a separate plot per name.
+    """
+
+    values: Tensor
+    xaxis: str
+    yaxis: str
+    xlabels: tuple[str, ...] | None = None
+    ylabels: tuple[str, ...] | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class RunResult:
     """Summary returned by an experiment run."""

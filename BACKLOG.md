@@ -139,6 +139,6 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - With four identical nonzero embeddings, reordering IDs from `[0, 0, 1, 2]` to `[1, 2, 0, 0]` changed mAP
   from `1` to `1/3`. Decide how to handle tied neighbors in recall and mAP. Keep verification at `0.5` for collapse.
 
-### ClearML Reporting for Losses and Metrics
+### ClearML Reporting for Losses and Metrics (DONE)
 - Report loss and metric series once. Use the original epoch results before reset for labeled confusion
   matrices and ROC and precision-recall curves. Keep scalar monitor keys independent of display names.

@@ -1,0 +1,147 @@
+"""ClearML experiment tracking via Task.init with explicit reporting."""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+import torch
+
+from mlfw.core import ConfigError, Curve, ExperimentTracker, FrameworkError, Matrix, Stage
+from mlfw.tracking.registry import tracker_registry
+
+if TYPE_CHECKING:
+    from clearml import Task
+
+log = logging.getLogger(__name__)
+
+
+@tracker_registry.register("clearml")
+class ClearMLTracker(ExperimentTracker):
+    """Report one local experiment to a new ClearML task.
+
+    Args:
+        project_name (str): Destination project in ClearML.
+        task_name (str): Display name for the run.
+        tags (Sequence[str]): Optional labels for filtering experiments.
+    """
+
+    def __init__(self, project_name: str, task_name: str, tags: Sequence[str] = ()) -> None:
+        for key, value in (("project_name", project_name), ("task_name", task_name)):
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigError(f"ClearML {key} must be a nonblank string, got {value!r}.")
+        if (
+            not isinstance(tags, Sequence)
+            or isinstance(tags, (str, bytes, bytearray))
+            or any(not isinstance(tag, str) or not tag.strip() for tag in tags)
+        ):
+            raise ConfigError(f"ClearML tags must be a sequence of nonblank strings, got {tags!r}.")
+        self.project_name = project_name
+        self.task_name = task_name
+        self.tags = list(tags)
+        self._task: Task | None = None
+
+    def start(self, config: Mapping[str, Any]) -> None:
+        """Initialize a new ClearML task without changing the seed or patching ML frameworks."""
+        try:
+            from clearml import Task
+        except ImportError as exc:
+            raise ConfigError("Install clearml>=2.4.2 to enable ClearML tracking.") from exc
+
+        if Task.current_task() is not None:
+            raise ConfigError(
+                "ClearML already has an active task in this process; only one ClearML destination can run at a time."
+            )
+        Task.set_random_seed(None)
+        task: Task = Task.init(
+            project_name=self.project_name,
+            task_name=self.task_name,
+            tags=self.tags or None,
+            reuse_last_task_id=False,
+            auto_connect_frameworks=False,
+            auto_connect_arg_parser=False,
+            auto_resource_monitoring=True,
+            auto_connect_streams=True,
+        )
+        self._task = task
+        task.set_parameters_as_dict(dict(config))
+        if not Task.is_offline():
+            # ClearML edits parameters with raise_on_errors=False and updates the local cache regardless.
+            expected = task.get_parameters()
+            if expected:
+                remote: Task = Task.get_task(task_id=task.id)
+                stored = remote.get_parameters()
+                if not stored or not expected.items() <= stored.items():
+                    raise FrameworkError(f"ClearML configuration verification failed for task {task.id}.")
+        task.get_logger()
+        log.info("ClearML task %s: %s", task.id, task.get_output_log_web_page())
+
+    @property
+    def _active_task(self) -> Task:
+        if self._task is None:
+            raise FrameworkError("Start the ClearML tracker before reporting.")
+        return self._task
+
+    def log_scalar(self, key: str, value: float, *, step: int, class_series: tuple[str, str] | None = None) -> None:
+        """Group stages or class names while keeping the full measurement path."""
+        if not math.isfinite(value):
+            log.warning("ClearML task %s skipped %s=%s at step %d", self._active_task.id, key, value, step)
+            return
+        stage, separator, path = key.partition("/")
+        if class_series is not None:
+            title, series = class_series
+        elif separator and stage in Stage:
+            title, series = path, stage
+        else:
+            title, series = key, "value"
+        self._active_task.get_logger().report_scalar(title=title, series=series, value=value, iteration=step)
+
+    def log_curve(self, title: str, series: str, curve: Curve, *, step: int) -> None:
+        """Render paired coordinates in the supplied order."""
+        points = torch.stack((curve.x.detach().cpu(), curve.y.detach().cpu()), dim=1)
+        if points.dtype == torch.bfloat16:
+            points = points.float()
+        self._active_task.get_logger().report_scatter2d(
+            title=title,
+            series=series,
+            scatter=points.numpy(),
+            iteration=step,
+            xaxis=curve.xaxis,
+            yaxis=curve.yaxis,
+            mode="lines",
+        )
+
+    def log_matrix(self, title: str, matrix: Matrix, *, step: int) -> None:
+        """Keep row zero at the top and preserve independent column and row labels."""
+        values = matrix.values.detach().cpu()
+        extra_layout = {"texttemplate": "%{z:.3f}"} if values.is_floating_point() else None
+        if values.dtype == torch.bfloat16:
+            values = values.float()
+        self._active_task.get_logger().report_confusion_matrix(
+            title=title,
+            series="value",
+            matrix=values.numpy(),
+            iteration=step,
+            xaxis=matrix.xaxis,
+            yaxis=matrix.yaxis,
+            yaxis_reversed=True,
+            xlabels=list(matrix.xlabels) if matrix.xlabels else None,
+            ylabels=list(matrix.ylabels) if matrix.ylabels else None,
+            extra_layout=extra_layout,
+        )
+
+    def finish(self, *, failed: bool) -> None:
+        """Drain outstanding events and close even if a status update fails."""
+        task, self._task = self._task, None
+        if task is None:
+            return
+        try:
+            task.flush(wait_for_uploads=True)
+            if failed:
+                task.mark_failed(ignore_errors=False)
+            else:
+                task.mark_completed(ignore_errors=False)
+        finally:
+            task.close()

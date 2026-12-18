@@ -1,8 +1,10 @@
 """Tests for Lightning training orchestration."""
 
 from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 import torch
@@ -18,10 +20,11 @@ from torchmetrics.classification import (
 )
 from torchmetrics.wrappers import BootStrapper, ClasswiseWrapper
 
-from mlfw.core import Batch, ConfigError, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
+from mlfw.core import Batch, ConfigError, Curve, Layout, Matrix, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.losses import CompositeLoss
 from mlfw.tasks import BinnedRegressionTask, ClassificationTask, MetricLearningTask, Task, TaskResult
-from mlfw.training import TaskMetricGroups, TrainingModule
+from mlfw.training import TaskMetricGroups, TrackerLogger, TrainingModule
+from unit.pipeline.test_tracking import RecordingTracker
 
 
 class _ConstantTask(Task):
@@ -591,3 +594,193 @@ def test_training_module_routes_metric_views_once_per_group_and_validates_invari
     colliding.validation_step(_batch(), 0)
     with pytest.raises(ConfigError, match="Duplicate logged metric key 'val/first/mae_0'"):
         colliding.on_validation_epoch_end()
+
+
+class _ChartMetric(Metric):
+    def __init__(self, value: object) -> None:
+        super().__init__(compute_with_cache=False)
+        self.value = value
+        self.computations = 0
+
+    def update(self, predictions: torch.Tensor, targets: torch.Tensor) -> None:
+        pass
+
+    def compute(self) -> object:
+        self.computations += 1
+        return self.value
+
+
+def _curve() -> Curve:
+    return Curve(
+        x=torch.tensor([0.0, 1.0, 2.0]),
+        y=torch.tensor([0.25, float("nan"), 1.0]),
+        xaxis="Tolerance (years)",
+        yaxis="Fraction within tolerance",
+    )
+
+
+def _matrix() -> Matrix:
+    return Matrix(
+        values=torch.tensor([[1, 7, 0], [3, 0, 9]]),
+        xaxis="True class",
+        yaxis="Outcome",
+        xlabels=("cat", "dog", "fox"),
+        ylabels=("incorrect", "correct"),
+    )
+
+
+def test_project_results_reach_two_destinations_once(tmp_path: Path) -> None:
+    metrics = {
+        "within": _ChartMetric(_curve()),
+        "outcomes": _ChartMetric(_matrix()),
+        "lines": _ChartMetric({"baseline": _curve(), "candidate": _curve()}),
+        "matrices": _ChartMetric({"left": _matrix(), "right": _matrix()}),
+    }
+    module = _module({"first": {None: metrics}})
+    first, second = RecordingTracker(), RecordingTracker()
+    loggers = [TrackerLogger(str(i), tracker, module, tmp_path) for i, tracker in enumerate([first, second])]
+    with patch.object(TrainingModule, "loggers", new_callable=PropertyMock, return_value=loggers):
+        for count in (1, 2):
+            _validate_predictions(module, torch.ones(2, 1), torch.zeros(2))
+            module.on_validation_epoch_end()
+            for member in module.metrics[Stage.VAL]["first"][None].values():
+                assert member.computations == count
+                assert member.update_count == 0
+    assert len(first.curves) == len(second.curves) == 6
+    assert len(first.matrices) == len(second.matrices) == 6
+    for tracker in (first, second):
+        curves = {(title, series): chart for title, series, chart, _ in tracker.curves}
+        assert curves.keys() == {
+            ("val/first/within", "value"),
+            ("val/first/lines", "baseline"),
+            ("val/first/lines", "candidate"),
+        }
+        curve = curves["val/first/within", "value"]
+        assert curve.xaxis == "Tolerance (years)"
+        assert curve.x.tolist() == [0, 2]
+        assert curve.y.tolist() == [0.25, 1.0]
+        matrices = {title: chart for title, chart, _ in tracker.matrices}
+        assert matrices.keys() == {"val/first/outcomes", "val/first/matrices/left", "val/first/matrices/right"}
+        matrix = matrices["val/first/outcomes"]
+        assert matrix.values.tolist() == [[1, 7, 0], [3, 0, 9]]
+        assert matrix.xlabels == ("cat", "dog", "fox")
+        assert matrix.ylabels == ("incorrect", "correct")
+    assert first.curves[0][2] is second.curves[0][2]
+    assert first.matrices[0][1] is second.matrices[0][1]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        replace(_curve(), x=torch.ones(5)),
+        replace(_curve(), yaxis=" "),
+        replace(_matrix(), xlabels=("one", "two")),
+        replace(_matrix(), ylabels=("one", "two", "three")),
+        {"a": _curve(), "b": _matrix()},
+        {"a": _matrix(), "b": 1.0},
+        {"a": {"b": _curve()}},
+        {" ": _curve()},
+    ],
+)
+def test_bad_chart_prevents_any_publication_and_resets(tmp_path: Path, bad: object) -> None:
+    module = _module(
+        {"first": {None: {"a": _RecordingMetric(), "other": _ChartMetric(_curve()), "z": _ChartMetric(bad)}}}
+    )
+    tracker = RecordingTracker()
+    loggers = [TrackerLogger("team", tracker, module, tmp_path)]
+    _validate_predictions(module, torch.ones(2, 1), torch.zeros(2))
+    with (
+        patch.object(TrainingModule, "loggers", new_callable=PropertyMock, return_value=loggers),
+        patch.object(module, "log") as log,
+        pytest.raises(ConfigError, match="val/first/z"),
+    ):
+        module.on_validation_epoch_end()
+    log.assert_not_called()
+    assert tracker.curves == []
+    assert module.metrics[Stage.VAL]["first"][None]["z"].update_count == 0
+
+
+def test_project_chart_requires_tracker_and_cannot_overwrite_loss() -> None:
+    module = _module({"first": {None: {"within": _ChartMetric(_curve())}}})
+    _validate_predictions(module, torch.ones(2, 1), torch.zeros(2))
+    with pytest.raises(ConfigError, match=r"val/first/within.*tracking"):
+        module.on_validation_epoch_end()
+    cast(_ConstantTask, module.tasks["first"]).extra_logs = {"within": 1.0}
+    _validate_predictions(module, torch.ones(2, 1), torch.zeros(2))
+    with pytest.raises(ConfigError, match=r"Duplicate.*val/first/within"):
+        module.on_validation_epoch_end()
+
+
+def test_undefined_series_is_skipped_once_for_all_destinations(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    result = {"good": _curve(), "absent": replace(_curve(), y=torch.full((3,), torch.nan))}
+    module = _module({"first": {None: {"within": _ChartMetric(result)}}})
+    trackers = [RecordingTracker(), RecordingTracker()]
+    loggers = [TrackerLogger(str(i), tracker, module, tmp_path) for i, tracker in enumerate(trackers)]
+    with patch.object(TrainingModule, "loggers", new_callable=PropertyMock, return_value=loggers):
+        _validate_predictions(module, torch.ones(2, 1), torch.zeros(2))
+        module.on_validation_epoch_end()
+        with patch.object(TrainingModule, "global_rank", new_callable=PropertyMock, return_value=1):
+            _validate_predictions(module, torch.ones(2, 1), torch.zeros(2))
+            module.on_validation_epoch_end()
+    assert caplog.text.count("absent") == 1
+    assert "val/first/within" in caplog.text
+    for tracker in trackers:
+        assert [series for _, series, _, _ in tracker.curves] == ["good"]
+    assert module.metrics[Stage.VAL]["first"][None]["within"].computations == 2
+
+
+def test_persistent_metric_keys_survive_strict_reload() -> None:
+    count = _RecordingMetric()
+    count.persistent(True)
+    metrics: dict[str, TaskMetricGroups] = {"first": {None: {"count": count}}}
+    module = _module(metrics)
+    _validate_predictions(module, torch.ones(2, 1), torch.zeros(2))
+    state = module.state_dict()
+    assert {key for key in state if key.endswith(".updates")} == {
+        f"_metric_modules.{index}.count.updates" for index in range(3)
+    }
+    restored = _module(metrics)
+    restored.load_state_dict(state, strict=True)
+    counts = [cast(_RecordingMetric, restored.metrics[stage]["first"][None]["count"]) for stage in Stage]
+    assert [metric.updates.item() for metric in counts] == [0, 1, 0]
+
+
+def test_python_task_key_names_both_the_loss_and_metrics() -> None:
+    module = TrainingModule(
+        model=_TinyModel(),
+        tasks={"score": _ConstantTask("first", 1.0, 2.0)},
+        metrics={"score": {None: {"count": _RecordingMetric()}}},
+        optimizer_factory=lambda params: torch.optim.SGD(params, lr=0.1),
+    )
+    with patch.object(module, "log") as log:
+        module.validation_step(_batch(), 0)
+        module.on_validation_epoch_end()
+    assert {call.args[0]: call.args[1].item() for call in log.call_args_list} == {
+        "val/score/loss": 2.0,
+        "val/loss": 2.0,
+        "val/score/count": 1.0,
+    }
+
+
+@pytest.mark.parametrize("mixed", [{"value": 1.0, "line": _curve()}, {"line": _curve(), "value": 1.0}])
+def test_mixed_metric_error_does_not_depend_on_first_entry(mixed: dict[str, object]) -> None:
+    module = _module({"first": {None: {"mixed": _ChartMetric(mixed)}}})
+    _validate_predictions(module, torch.ones(2, 1), torch.zeros(2))
+    with pytest.raises(ConfigError, match=r"val/first/mixed.*only scalars, only curves or only matrices"):
+        module.on_validation_epoch_end()
+
+
+def test_native_pr_preserves_last_point_after_undefined_precision(tmp_path: Path) -> None:
+    module = _module({"first": {None: {"pr": MulticlassPrecisionRecallCurve(3, thresholds=4)}}})
+    tracker = RecordingTracker()
+    logger = TrackerLogger("team", tracker, module, tmp_path)
+    scores = torch.tensor([[0.5, 0.4, 0.1], [0.1, 0.8, 0.1], [0.2, 0.2, 0.6]])
+    _validate_predictions(module, scores, torch.arange(3))
+    with patch.object(TrainingModule, "loggers", new_callable=PropertyMock, return_value=[logger]):
+        module.on_validation_epoch_end()
+    [(line, step)] = [(c, s) for title, name, c, s in tracker.curves if title == "val/first/pr" and name == "0"]
+    assert step == 0
+    torch.testing.assert_close(line.x, torch.tensor([1.0, 1.0, 0.0]))
+    torch.testing.assert_close(line.y, torch.tensor([1 / 3, 1.0, 1.0]))

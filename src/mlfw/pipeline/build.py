@@ -28,6 +28,7 @@ from mlfw.core import (
     Category,
     ComponentCatalog,
     ConfigError,
+    ExperimentTracker,
     FrameworkError,
     ImageTransformPipeline,
     Layout,
@@ -41,6 +42,7 @@ from mlfw.core import (
 from mlfw.data import PreparedData, prepare_table_data
 from mlfw.data.registry import TARGET_PARAMS
 from mlfw.losses import CompositeLoss, iter_loss_terms
+from mlfw.metrics.results import is_native_plot, validate_curve_options
 from mlfw.models import FeatureKey, Head, ImageModel, Model
 from mlfw.models.registry import HEAD_PARAMS, PROJECTION_PARAMS
 from mlfw.pipeline.bootstrap import load_builtin_packages
@@ -68,6 +70,7 @@ class BuiltExperiment:
     data: TrainingData
     training_module: TrainingModule
     callbacks: list[Callback]
+    trackers: dict[str, ExperimentTracker]
 
 
 def _reject_unsupported(config: ExperimentConfig) -> None:
@@ -80,8 +83,6 @@ def _reject_unsupported(config: ExperimentConfig) -> None:
             f"training.precision={precision!r} is not supported; "
             "use mixed precision ('16-mixed' or 'bf16-mixed') or '32-true'.",
         )
-    if config.tracking:
-        raise ConfigError("Experiment tracking is not supported in this pipeline yet.")
     if config.export:
         raise ConfigError("Model export is not supported in this pipeline yet.")
 
@@ -268,6 +269,7 @@ def _build_task_metrics(
     *,
     task: Task,
     catalog: ComponentCatalog,
+    tracking: bool,
 ) -> dict[str | None, dict[str, Any]]:
     metric_registry = catalog.lookup(Category.METRICS)
     kwargs_by_view: dict[str | None, dict[str, Any]] = {}
@@ -281,9 +283,11 @@ def _build_task_metrics(
         # A metric may omit dimension hints, but must handle every ignored target it receives.
         ignore_index = context.pop("ignore_index", None)
         required = {} if ignore_index is None else {"ignore_index": ignore_index}
-        built.setdefault(view, {})[metric_name] = _instantiate_task_module(
-            metric_config, metric_registry, path=path, context=context, **required
-        )
+        metric = _instantiate_task_module(metric_config, metric_registry, path=path, context=context, **required)
+        if not tracking and is_native_plot(metric):
+            raise ConfigError(f"{path} requires tracking. Configure a tracker or choose a scalar metric.")
+        validate_curve_options(metric, path=path)
+        built.setdefault(view, {})[metric_name] = metric
     return built
 
 
@@ -340,7 +344,9 @@ def _build_tasks(
             _validate_in_batch_negatives(config, prepared)
         tasks[task_name] = task
         if task_config.metrics:
-            metrics[task_name] = _build_task_metrics(task_config.metrics, task=task, catalog=catalog)
+            metrics[task_name] = _build_task_metrics(
+                task_config.metrics, task=task, catalog=catalog, tracking=bool(config.tracking)
+            )
 
     return tasks, task_outputs, metrics
 
@@ -485,6 +491,20 @@ def _build_optimization(
     return optimizer_factory, scheduler_factory
 
 
+def _build_trackers(config: ExperimentConfig, catalog: ComponentCatalog) -> dict[str, ExperimentTracker]:
+    trackers = {}
+    registry = catalog.lookup(Category.TRACKING)
+    for name, declared in config.tracking.items():
+        try:
+            tracker = instantiate(declared, registry)
+        except ConfigError as exc:
+            raise ConfigError(f"tracking.{name}: {exc}") from exc
+        if not isinstance(tracker, ExperimentTracker):
+            raise ConfigError(f"tracking.{name} must build an ExperimentTracker, got {type(tracker).__name__}.")
+        trackers[name] = tracker
+    return trackers
+
+
 def _build_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> list[Callback]:
     return [instantiate(callback, catalog.lookup(Category.CALLBACKS)) for callback in config.callbacks.values()]
 
@@ -513,6 +533,7 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | No
 
 def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> BuiltExperiment:
     """Build the components after declaration checks and any run-specific seeding."""
+    trackers = _build_trackers(config, catalog)
     prepared, views = _build_data(config, catalog)
     tasks, task_outputs, metrics = _build_tasks(config, catalog, prepared, views)
     data = TrainingData(
@@ -532,4 +553,6 @@ def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) ->
         optimizer_factory=optimizer_factory,
         scheduler_factory=scheduler_factory,
     )
-    return BuiltExperiment(data=data, training_module=training_module, callbacks=_build_callbacks(config, catalog))
+    return BuiltExperiment(
+        data=data, training_module=training_module, callbacks=_build_callbacks(config, catalog), trackers=trackers
+    )
