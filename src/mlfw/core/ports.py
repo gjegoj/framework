@@ -90,6 +90,13 @@ class ImageAligned(Protocol):
     def image_input(self) -> str | None: ...
 
 
+@runtime_checkable
+class CheckpointWeights(Protocol):
+    """Callback supplying alternative weights when saving weights-only checkpoints."""
+
+    def checkpoint_state_dict(self) -> dict[str, Tensor] | None: ...
+
+
 class SplitStrategy(ABC):
     """Assign each row once to train, val or test before capping or sampling."""
 

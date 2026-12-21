@@ -32,7 +32,8 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 ### Per-Source Evaluation Metrics (`val` / `test` Breakdown by `_source`)
 - **Why:** Track aggregate metrics alongside per-source metrics (e.g., `open_source` vs. `local` production data) so strong scores on one source cannot hide regressions on another.
 - **What's needed:**
-  - Read `batch.meta["_source"]` (already populated by `TableSource` and `prepare_table_data`) in `TrainingModule` during `val` / `test` when a split has multiple sources, updating cloned per-source `MetricCollection` instances and logging both aggregate and per-source metrics.
+  - Read `batch.meta["_source"]` (already populated by `TableSource` and `prepare_table_data`) in `StageMetrics` during `val` / `test` when a split has multiple sources, updating cloned per-source `MetricCollection` instances in a single forward pass without splitting into multiple Lightning `DataLoader`s.
+  - Keep `MetricsProgressBar` focused on aggregate metrics (hiding per-source breakdowns the same way it hides per-class expansions) and print a dedicated post-test Rich breakdown table (`Metric | Overall | <source_1> | <source_2>`) alongside tracker logging.
 
 ### Revisit Top-Level Package Layout After Core Capability Modules Settle
 - **Why:** Reduce top-level package sprawl once `models/`, `losses/`, `metrics/`, `tasks/`, `training/`, and `callbacks/` reach their real scope without introducing package dependency cycles.
@@ -156,3 +157,13 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 ### Layer-Wise Learning Rate Decay (LLRD)
 - **Why:** Fine-tuning deep Vision Transformers and ConvNeXt backbones benefits from decaying the learning rate exponentially by layer depth.
 - **What's needed:** Design depth-based parameter grouping per encoder family with explicit decay factor configuration once a concrete fine-tuning experiment needs it.
+
+## 2026-12-21
+
+### Dataset Summary Callback (`DatasetSummary` + `data/statistics.py`)
+- **Why:** Inspecting class balance and target value distributions across splits before epoch 0 helps catch data bugs and class imbalance early.
+- **What's needed:** Compute per-split target distributions in `data/` (explicitly opt-in because dense masks require a full pass) and display them as Rich tables (plus optional tracker bar charts) in a `dataset_summary` callback.
+
+### Scheduled Loss Parameter Annealing (`Anneal`) (DONE)
+- **Why:** Useful for ramping task weights, composite term weights, or scalar loss hyperparameters (e.g. focal `gamma`, ArcFace `margin`, `label_smoothing`) across epochs.
+- **Done:** Implemented `Anneal` (`_target_: anneal`) with train-only application (eval/test hold base YAML values), `after`/`until` epoch bounds, pipeline-owned target wiring via `Task.set_weight` and `CompositeLoss.set_weight`, build-time validation and duplicate target detection, stateless checkpoint resume, and `schedule/<task>/<parameter>` logging.

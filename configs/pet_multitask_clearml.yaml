@@ -150,7 +150,6 @@ training:
   max_epochs: "${vars.epochs}"
   accelerator: auto
   devices: auto
-  enable_progress_bar: true
 
 callbacks:
   checkpoint:
@@ -161,6 +160,8 @@ callbacks:
     mode: min
   lr_monitor:
     _target_: LearningRateMonitor
+  progress:
+    _target_: progress
 
 tracking:
   clearml:

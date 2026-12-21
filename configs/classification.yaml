@@ -71,7 +71,7 @@ training:
   max_epochs: "${vars.epochs}"
   accelerator: auto
   devices: auto
-  enable_progress_bar: true
 
 callbacks:
   checkpoint: { _target_: ModelCheckpoint, dirpath: "${run.output_dir}/checkpoints", filename: best, monitor: val/loss, mode: min }
+  progress: { _target_: progress }

@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from mlfw.config import (
+    BatchTransformConfig,
     ComponentConfig,
     DataConfig,
     ExperimentConfig,
@@ -413,12 +414,26 @@ def test_task_config_parses_single_and_flat_multi_loss_with_loss_weight() -> Non
         TaskConfig.model_validate({"_target_": "segmentation", "loss": {}})
 
 
-@pytest.mark.parametrize("weight", [0.0, True, "0.4"])
+@pytest.mark.parametrize("weight", [0.0, -0.1, True, "0.4"])
 def test_task_config_rejects_invalid_loss_term_weight(weight: object) -> None:
     with pytest.raises(ValidationError, match="loss_weight"):
         TaskConfig.model_validate(
             {"_target_": "segmentation", "loss": {"ce": {"_target_": "CrossEntropyLoss", "loss_weight": weight}}},
         )
+
+
+def test_task_config_allows_zero_loss_weight_when_another_term_is_positive() -> None:
+    task = TaskConfig.model_validate(
+        {
+            "_target_": "segmentation",
+            "loss": {
+                "ce": {"_target_": "CrossEntropyLoss", "loss_weight": 1.0},
+                "dice": {"_target_": "dice", "loss_weight": 0.0},
+            },
+        },
+    )
+    assert isinstance(task.loss, dict)
+    assert task.loss["dice"].loss_weight == 0.0
 
 
 def test_task_config_parses_metric_view_and_excludes_it_from_extra_kwargs() -> None:
@@ -474,3 +489,52 @@ def test_scheduler_config_rejects_step_frequency_above_one() -> None:
 
     with pytest.raises(ValidationError, match="frequency"):
         SchedulerConfig.model_validate({"_target_": "StepLR", "interval": "step", "frequency": 2})
+
+
+@pytest.mark.parametrize("until", [None, 1, 5, 0.25, 0.8])
+def test_batch_transform_config_accepts_positive_int_or_open_fraction_and_hides_until(
+    until: int | float | None,
+) -> None:
+    cfg = BatchTransformConfig.model_validate({"_target_": "MixUp", "alpha": 0.4, "until": until})
+    assert cfg.until == until
+    assert cfg.extra_kwargs() == {"alpha": 0.4}
+
+
+@pytest.mark.parametrize("bad_until", [0, -1, 0.0, -0.5, 1.0, 1.5, float("nan"), float("inf"), True, False, "2"])
+def test_batch_transform_config_rejects_invalid_until(bad_until: object) -> None:
+    with pytest.raises(ValidationError, match="until"):
+        BatchTransformConfig.model_validate({"_target_": "MixUp", "until": bad_until})
+
+
+def test_validate_experiment_components_checks_transforms_batch_and_nested_targets(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
+    catalog = _validation_catalog()
+    transforms_registry = catalog.registry(Category.TRANSFORMS)
+
+    class _Mix:
+        def __init__(self, alpha: float = 1.0) -> None:
+            self.alpha = alpha
+
+    class _OneOf:
+        def __init__(self, transforms: list[object], p: float = 1.0) -> None:
+            self.transforms = transforms
+            self.p = p
+
+    transforms_registry.register("MixUp")(_Mix)
+    transforms_registry.register("BatchOneOf")(_OneOf)
+
+    valid_yaml = (
+        _experiment_yaml()
+        + "transforms:\n"
+        + "  batch:\n"
+        + "    _target_: BatchOneOf\n"
+        + "    until: 2\n"
+        + "    transforms:\n"
+        + "      - { _target_: MixUp, alpha: 0.4 }\n"
+    )
+    validate_experiment_components(load_config(write_yaml("valid_batch.yaml", valid_yaml)), catalog)
+
+    invalid_yaml = _experiment_yaml() + "transforms:\n  batch: { _target_: MixUp, unknown_arg: 1 }\n"
+    with pytest.raises(ConfigError, match=r"\[transforms\.batch\].*does not accept"):
+        validate_experiment_components(load_config(write_yaml("bad_batch.yaml", invalid_yaml)), catalog)

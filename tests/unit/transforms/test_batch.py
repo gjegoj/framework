@@ -397,3 +397,10 @@ def test_mosaic_handles_ignore_index_short_batch_and_registry() -> None:
         targets={"species": torch.tensor([0, 1]), "seg": torch.zeros(2, 8, 8, dtype=torch.long)},
     )
     assert combo(seg_pair).targets["seg"].shape == (2, 8, 8)
+
+
+def test_batch_one_of_rejects_sample_only_children_with_index() -> None:
+    import albumentations
+
+    with pytest.raises(ConfigError, match=r"BatchOneOf\.transforms\[1\].*sample transform HorizontalFlip"):
+        BatchOneOf([MixUp(), albumentations.HorizontalFlip()])

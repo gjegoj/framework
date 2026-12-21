@@ -50,6 +50,7 @@ def test_composite_loss_reports_the_term_returning_a_python_float() -> None:
         (lambda: CompositeLoss({}), "at least one"),
         (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"dice": 1.0}), "unknown"),
         (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"ce": 0.0}), "positive"),
+        (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"ce": -0.5}), "nonnegative"),
         (lambda: CompositeLoss({"a.b": nn.CrossEntropyLoss()}), "invalid or reserved"),
         (lambda: CompositeLoss({"training": nn.CrossEntropyLoss()}), "invalid or reserved"),
     ],
@@ -58,3 +59,21 @@ def test_composite_loss_rejects_invalid_arguments(factory: object, match: str) -
     assert callable(factory)
     with pytest.raises(ConfigError, match=match):
         factory()
+
+
+def test_composite_loss_allows_zero_term_weight_with_positive_sibling_and_validates_set_weight() -> None:
+    composite = CompositeLoss(
+        {"ce": nn.CrossEntropyLoss(), "dice": DiceLoss(mode="multiclass")},
+        weights={"ce": 1.0, "dice": 0.0},
+    )
+    assert composite.weights == {"ce": 1.0, "dice": 0.0}
+
+    composite.set_weight("dice", 0.5)
+    assert composite.weights["dice"] == 0.5
+    composite.set_weight("dice", 0.0)
+    assert composite.weights["dice"] == 0.0
+
+    with pytest.raises(ConfigError, match=r"unknown loss term 'missing'"):
+        composite.set_weight("missing", 0.5)
+    with pytest.raises(ConfigError, match=r"finite nonnegative"):
+        composite.set_weight("dice", -0.1)

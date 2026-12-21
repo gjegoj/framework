@@ -73,6 +73,7 @@ class StageMetrics:
             for name, views in groups.items()
         }
         self._task_log_keys: set[str] = set()
+        self._class_keys: set[str] = set()
         self._updated_views: dict[tuple[str, str | None], tuple[str, ...] | None] = {}
 
     def __getitem__(self, task: str) -> dict[str | None, MetricCollection]:
@@ -86,6 +87,20 @@ class StageMetrics:
     def record_log_key(self, key: str) -> None:
         """Reserve a task-logged key so epoch metrics cannot collide with it."""
         self._task_log_keys.add(key)
+
+    def metric_directions(self) -> dict[str, bool | None]:
+        """Return ``task/alias -> higher_is_better`` for every declared metric."""
+        directions: dict[str, bool | None] = {}
+        for task_name, views in self.collections.items():
+            for collection in views.values():
+                for alias, metric in collection.items(copy_state=False):
+                    higher = getattr(metric, "higher_is_better", None)
+                    directions[f"{task_name}/{alias}"] = higher if isinstance(higher, bool) else None
+        return directions
+
+    def class_metric_keys(self) -> set[str]:
+        """Return logged keys produced by per-class metric expansions."""
+        return set(self._class_keys)
 
     @torch.no_grad()
     def update(self, name: str, task: Task, output: ModelOutput, batch: Batch) -> None:
@@ -105,6 +120,7 @@ class StageMetrics:
                 for alias, metric in collection.items(copy_state=False):
                     path = f"{self.stage}/{name}/{alias}"
                     results.collect(path, metric, classes=classes)
+        self._class_keys.update(results.class_series)
         return results
 
     def reset(self) -> None:

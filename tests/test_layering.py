@@ -52,7 +52,7 @@ THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
     "omegaconf": {"config"},
     "yaml": {"config"},
     "typer": {"cli"},
-    "rich": {"cli", "pipeline"},
+    "rich": {"cli", "pipeline", "callbacks"},
     "albumentations": {"transforms"},
     "timm": {"models"},
     "segmentation_models_pytorch": {"models", "losses"},

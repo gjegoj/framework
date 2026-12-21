@@ -22,11 +22,12 @@ from mlfw.core import (
     DataError,
     DatasetInfo,
     Geometry,
+    ImageTransformPipeline,
     Modality,
     TargetInfo,
     normalize_input_names,
 )
-from mlfw.transforms.registry import transform_registry
+from mlfw.transforms.registry import is_sample_only_transform, transform_registry
 
 
 def _is_finite_number(value: object) -> TypeGuard[int | float]:
@@ -111,6 +112,7 @@ class _MixPlan:
 class _BatchMix(BatchTransformPipeline):
     """Shared pairing, target validation, and probability control for batch mixing transforms."""
 
+    mixes_targets: ClassVar[bool] = True
     _supports_masks: ClassVar[bool] = False
     _require_float_images: ClassVar[bool] = False
 
@@ -406,9 +408,16 @@ class BatchOneOf(BatchTransformPipeline):
     ) -> None:
         if not transforms:
             raise ConfigError("BatchOneOf requires at least one child batch transform.")
-        for child in transforms:
+        for index, child in enumerate(transforms):
+            if isinstance(child, ImageTransformPipeline) or is_sample_only_transform(child):
+                raise ConfigError(
+                    f"BatchOneOf.transforms[{index}] must be a batch transform, "
+                    f"got sample transform {type(child).__name__}.",
+                )
             if not callable(child):
-                raise ConfigError(f"BatchOneOf children must be callable, got {type(child).__name__}.")
+                raise ConfigError(
+                    f"BatchOneOf.transforms[{index}] must be callable, got {type(child).__name__}.",
+                )
         self.transforms = tuple(transforms)
         self.p = _validate_probability(p, context="BatchOneOf")
 
@@ -426,6 +435,11 @@ class BatchOneOf(BatchTransformPipeline):
             )
         probs = torch.tensor(self.weights, dtype=torch.float64)
         self._probs = probs / probs.sum()
+
+    @property
+    def mixes_targets(self) -> bool:
+        """Whether any candidate child transform produces mixed soft targets."""
+        return any(getattr(child, "mixes_targets", False) for child in self.transforms)
 
     def resolve_targets(self, dataset_info: DatasetInfo) -> BatchOneOf:
         """Resolve every child batch transform against ``dataset_info``."""

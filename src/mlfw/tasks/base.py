@@ -45,9 +45,7 @@ class Task(nn.Module, ABC):
         if not isinstance(target_info, TargetInfo):
             raise ConfigError(f"Expected TargetInfo, got {type(target_info).__name__}.")
         self.target_info = target_info
-        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
-            raise ConfigError(f"{self._context}: weight must be a finite nonnegative number, got {weight!r}.")
-        self.weight = weight
+        self.set_weight(weight)
         self.lr: float | None = None
         self.loss: nn.Module | None = None
 
@@ -148,6 +146,12 @@ class Task(nn.Module, ABC):
         if not self.metric_views:
             raise ConfigError(f"{self._context} declares no named metric views. Got view={view!r}.")
         raise ConfigError(f"{self._context} has no metric view {view!r}. Available views: {list(self.metric_views)}.")
+
+    def set_weight(self, weight: float) -> None:
+        """Validate and update the nonnegative task loss weight."""
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
+            raise ConfigError(f"{self._context}: weight must be a finite nonnegative number, got {weight!r}.")
+        self.weight = float(weight)
 
     def set_loss(self, loss: nn.Module | None = None) -> None:
         """Validate and install a loss before optimizer setup. Omit it to select the task default."""

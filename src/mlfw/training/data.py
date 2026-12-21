@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -10,8 +11,10 @@ import torch
 from lightning.pytorch.overrides.distributed import UnrepeatedDistributedSampler
 from torch.utils.data import DataLoader, Dataset, Sampler
 
-from mlfw.core import Batch, ConfigError, DatasetInfo, Sample, Stage
+from mlfw.core import Batch, BatchTransform, ConfigError, DataError, DatasetInfo, Sample, Stage
 from mlfw.data import collate_batch, single_threaded_cv2
+
+log = logging.getLogger(__name__)
 
 
 class TrainingData(lightning.LightningDataModule):
@@ -23,6 +26,8 @@ class TrainingData(lightning.LightningDataModule):
         *,
         info: DatasetInfo,
         train_sampler: Sampler[int] | None = None,
+        batch_transform: BatchTransform | None = None,
+        batch_transform_until_epoch: int | None = None,
         collate_fn: Callable[[list[Sample]], Any] = collate_batch,
         **loader_kwargs: Any,
     ) -> None:
@@ -30,6 +35,9 @@ class TrainingData(lightning.LightningDataModule):
         self.dataset_info = info
         self._datasets = dict(datasets)
         self._train_sampler = train_sampler
+        self._batch_transform = batch_transform
+        self._batch_transform_until_epoch = batch_transform_until_epoch
+        self._logged_batch_transform_stop = False
         self._collate_fn = collate_fn
 
         options = dict(loader_kwargs)
@@ -40,6 +48,40 @@ class TrainingData(lightning.LightningDataModule):
         if options.get("persistent_workers") and not options.get("num_workers", 0):
             options["persistent_workers"] = False
         self._loader_kwargs = options
+
+    def setup(self, stage: str) -> None:
+        """Reset per-fit logging state and announce any configured training batch transform."""
+        if stage != "fit" or self._batch_transform is None:
+            return
+        self._logged_batch_transform_stop = False
+        name = getattr(self._batch_transform, "__name__", type(self._batch_transform).__name__)
+        if self._batch_transform_until_epoch is None:
+            log.info("Batch transform %s active for full training.", name)
+        else:
+            log.info("Batch transform %s active until epoch %d.", name, self._batch_transform_until_epoch)
+
+    def on_after_batch_transfer(self, batch: Any, dataloader_idx: int) -> Any:
+        """Apply the optional training batch transform after device transfer."""
+        del dataloader_idx
+        if (
+            self._batch_transform is None
+            or not isinstance(batch, Batch)
+            or self.trainer is None
+            or not self.trainer.training
+        ):
+            return batch
+        if (
+            self._batch_transform_until_epoch is not None
+            and self.trainer.current_epoch >= self._batch_transform_until_epoch
+        ):
+            if not self._logged_batch_transform_stop:
+                self._logged_batch_transform_stop = True
+                log.info("Batch transform disabled at epoch %d.", self.trainer.current_epoch)
+            return batch
+        transformed = self._batch_transform(batch)
+        if not isinstance(transformed, Batch):
+            raise DataError(f"Batch transform must return Batch, got {type(transformed).__name__}.")
+        return transformed
 
     def example_inputs(self) -> Mapping[str, Any]:
         """Get a single collated example (preferring deterministic val transforms) without starting workers."""

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import lightning
-from lightning.pytorch.callbacks import ModelCheckpoint
+from lightning.pytorch.callbacks import ModelCheckpoint, ProgressBar
 from torch import Tensor
 
 from mlfw.config import ExperimentConfig, format_config_yaml
@@ -73,12 +73,17 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
             TrackerLogger(name, tracker, built.training_module, config.run.output_dir)
             for name, tracker in built.trackers.items()
         ]
+        trainer_kwargs = config.training.trainer_kwargs()
+        if "enable_progress_bar" not in config.training.extra_kwargs() and any(
+            isinstance(callback, ProgressBar) for callback in built.callbacks
+        ):
+            trainer_kwargs["enable_progress_bar"] = True
         try:
             trainer = lightning.Trainer(
                 default_root_dir=config.run.output_dir,
                 callbacks=built.callbacks,
                 logger=loggers or False,
-                **config.training.trainer_kwargs(),
+                **trainer_kwargs,
             )
         except (TypeError, ValueError) as exc:
             raise ConfigError(f"Invalid Trainer option in training config: {exc}") from exc
@@ -106,12 +111,13 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
                     built.training_module,
                     datamodule=built.data,
                     ckpt_path="best" if best_checkpoint else None,
+                    verbose=False,
                 )
                 metrics.update(_extract_scalar_metrics(trainer.callback_metrics))
 
             if metrics:
                 summary = "\n".join(f"  {name}: {value:.6f}" for name, value in sorted(metrics.items()))
-                log.info("Final metrics:\n%s", summary)
+                log_file_only(log, f"Final metrics:\n{summary}")
             if best_checkpoint:
                 log.info("Best checkpoint: %s", best_checkpoint)
             return RunResult(

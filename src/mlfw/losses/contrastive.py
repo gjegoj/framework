@@ -95,16 +95,17 @@ class InfoNCELoss(ContrastiveLoss):
             raise ConfigError(
                 f"InfoNCELoss: learnable_temperature must be a boolean, got {learnable_temperature!r}.",
             )
-        self.initial_temperature = _validate_temperature(
+        validated_temperature = _validate_temperature(
             temperature,
             min_value=_MIN_LEARNABLE_TEMPERATURE if learnable_temperature else None,
             context="InfoNCELoss",
         )
         self.log_scale: nn.Parameter | None
         if learnable_temperature:
-            self.log_scale = nn.Parameter(torch.tensor(math.log(1.0 / self.initial_temperature), dtype=torch.float32))
+            self.log_scale = nn.Parameter(torch.tensor(math.log(1.0 / validated_temperature), dtype=torch.float32))
         else:
             self.log_scale = None
+            self.temperature = validated_temperature
 
     def validate_layout(self, *, num_embeddings: int | None, embedding_dim: int, named: bool | None = None) -> None:
         if num_embeddings not in (None, 2):
@@ -121,7 +122,7 @@ class InfoNCELoss(ContrastiveLoss):
             scale: Tensor | float = (
                 self.log_scale.float().clamp(max=_MAX_LOG_SCALE).exp()
                 if self.log_scale is not None
-                else 1.0 / self.initial_temperature
+                else 1.0 / self.temperature
             )
             logits = (first_unit @ second_unit.T) * scale
             targets = torch.arange(first_unit.shape[0], device=first_unit.device)
@@ -159,7 +160,7 @@ class TripletMarginLoss(ContrastiveLoss):
                 raise ConfigError(
                     "TripletMarginLoss requires PairwiseDistance(keepdim=False) for one distance per row."
                 )
-        self.margin = margin
+        self.margin = float(margin)
         self.distance_function = distance_function
         self.swap = swap
 

@@ -28,6 +28,7 @@ class CosineArcFaceLoss(nn.Module):
     """
 
     requires_cosines: ClassVar[bool] = True
+    requires_hard_targets: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -36,7 +37,8 @@ class CosineArcFaceLoss(nn.Module):
         ignore_index: int | None = None,
     ) -> None:
         super().__init__()
-        self.margin, self.scale = _validate_margin_and_scale(margin, scale, context="CosineArcFaceLoss")
+        self.margin = _validate_margin(margin, context="CosineArcFaceLoss")
+        self.scale = _validate_scale(scale, context="CosineArcFaceLoss")
         if ignore_index is not None and (isinstance(ignore_index, bool) or not isinstance(ignore_index, int)):
             raise ConfigError(f"CosineArcFaceLoss: ignore_index must be an int or None, got {ignore_index!r}.")
         self.ignore_index = ignore_index
@@ -68,6 +70,8 @@ class ArcFaceLoss(nn.Module):
         ignore_index (int | None): Optional integer target index excluded from the loss.
     """
 
+    requires_hard_targets: ClassVar[bool] = True
+
     def __init__(
         self,
         num_classes: int,
@@ -79,7 +83,8 @@ class ArcFaceLoss(nn.Module):
         super().__init__()
         self.num_classes = _validate_positive_int(num_classes, name="num_classes", context="ArcFaceLoss", min_value=2)
         self.embedding_dim = _validate_positive_int(embedding_dim, name="embedding_dim", context="ArcFaceLoss")
-        self.margin, self.scale = _validate_margin_and_scale(margin, scale, context="ArcFaceLoss")
+        self.margin = _validate_margin(margin, context="ArcFaceLoss")
+        self.scale = _validate_scale(scale, context="ArcFaceLoss")
         if ignore_index is not None and (isinstance(ignore_index, bool) or not isinstance(ignore_index, int)):
             raise ConfigError(f"ArcFaceLoss: ignore_index must be an int or None, got {ignore_index!r}.")
         self.ignore_index = ignore_index
@@ -105,14 +110,18 @@ class ArcFaceLoss(nn.Module):
         )
 
 
-def _validate_margin_and_scale(margin: float, scale: float, *, context: str) -> tuple[float, float]:
+def _validate_margin(margin: float, *, context: str) -> float:
     if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin):
         raise ConfigError(f"{context}: margin must be a finite number in [0, pi), got {margin!r}.")
     if not 0.0 <= margin < math.pi:
         raise ConfigError(f"{context}: margin must be in [0, pi), got {margin!r}.")
+    return float(margin)
+
+
+def _validate_scale(scale: float, *, context: str) -> float:
     if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0.0:
         raise ConfigError(f"{context}: scale must be a finite positive number, got {scale!r}.")
-    return float(margin), float(scale)
+    return float(scale)
 
 
 def _validate_positive_int(value: int, *, name: str, context: str, min_value: int = 1) -> int:

@@ -131,8 +131,22 @@ class DataConfig(BaseModel):
 type StageTransforms = ComponentConfig | list[ComponentConfig]
 
 
+class BatchTransformConfig(ComponentConfig):
+    """Training-only batch transform declaration with optional epoch cutoff."""
+
+    until: (
+        Annotated[StrictInt, Field(ge=1)] | Annotated[StrictFloat, Field(gt=0.0, lt=1.0, allow_inf_nan=False)] | None
+    ) = Field(
+        default=None,
+        description=(
+            "Optional training cutoff: integer >= 1 runs for that many epochs (0..N-1), "
+            "float in (0, 1) runs for that fraction of training.max_epochs."
+        ),
+    )
+
+
 class TransformsConfig(BaseModel):
-    """Explicit sample transform pipelines per split."""
+    """Explicit sample transform pipelines per split and optional training batch transform."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -141,6 +155,10 @@ class TransformsConfig(BaseModel):
     test: StageTransforms | None = Field(
         default=None,
         description="Sample transform(s) applied on test (use `${transforms.val}` to reuse val).",
+    )
+    batch: BatchTransformConfig | None = Field(
+        default=None,
+        description="Optional training-only batch transform applied after device transfer (e.g. MixUp, CutMix).",
     )
 
 
@@ -206,9 +224,9 @@ class LossTermConfig(ComponentConfig):
 
     loss_weight: StrictFloat = Field(
         default=1.0,
-        gt=0.0,
+        ge=0.0,
         allow_inf_nan=False,
-        description="Positive scalar weight applied to this loss term in CompositeLoss.",
+        description="Nonnegative scalar weight applied to this loss term in CompositeLoss.",
     )
 
 
@@ -265,6 +283,16 @@ class TaskConfig(ComponentConfig):
     def _validate_loss(cls, value: Any) -> Any:
         if isinstance(value, Mapping) and not value:
             raise ValueError("Task 'loss' mapping cannot be empty.")
+        return value
+
+    @field_validator("loss", mode="after")
+    @classmethod
+    def _validate_loss_weights(
+        cls,
+        value: ComponentConfig | dict[str, LossTermConfig] | None,
+    ) -> ComponentConfig | dict[str, LossTermConfig] | None:
+        if isinstance(value, dict) and not any(term.loss_weight > 0.0 for term in value.values()):
+            raise ValueError("Task 'loss' mapping requires at least one term with positive loss_weight.")
         return value
 
 

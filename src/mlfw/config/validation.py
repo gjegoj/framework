@@ -35,6 +35,8 @@ def _iter_transforms(transforms: TransformsConfig) -> Iterator[tuple[str, Catego
         elif declared is not None:
             for index, transform in enumerate(declared):
                 yield f"transforms.{stage}[{index}]", Category.TRANSFORMS, transform
+    if transforms.batch is not None:
+        yield "transforms.batch", Category.TRANSFORMS, transforms.batch
 
 
 def _iter_components(config: ExperimentConfig) -> Iterator[tuple[str, Category, ComponentConfig]]:

@@ -9,7 +9,7 @@ from typing import Any, cast
 import lightning
 from torch import Tensor, nn
 
-from mlfw.core import Batch, ConfigError, ModelOutput, Stage
+from mlfw.core import Batch, CheckpointWeights, ConfigError, ModelOutput, Stage
 from mlfw.tasks import Task
 from mlfw.training.logger import publish_epoch
 from mlfw.training.metrics import TaskMetricGroups, build_stage_metrics
@@ -58,8 +58,12 @@ class TrainingModule(lightning.LightningModule):
         self.optimizer_factory = optimizer_factory
         self.scheduler_factory = scheduler_factory
 
+    def forward(self, inputs: Mapping[str, Any]) -> ModelOutput:
+        """Run the wrapped model directly (used by Lightning summary profiling and inference)."""
+        return cast(ModelOutput, self.model(inputs))
+
     def _shared_step(self, batch: Batch, stage: Stage) -> Tensor:
-        model_output = cast(ModelOutput, self.model(batch.inputs))
+        model_output = self.forward(batch.inputs)
         log_kwargs: dict[str, Any] = {"on_step": False, "on_epoch": True, "batch_size": len(batch)}
 
         metrics = self.metrics[stage]
@@ -107,6 +111,25 @@ class TrainingModule(lightning.LightningModule):
 
     def on_test_epoch_end(self) -> None:
         self._log_epoch_metrics(Stage.TEST)
+
+    def metric_directions(self) -> dict[str, bool | None]:
+        """Return ``task/alias -> higher_is_better`` for declared metrics."""
+        return self.metrics[Stage.TRAIN].metric_directions()
+
+    def class_metric_keys(self) -> set[str]:
+        """Return logged keys expanded from per-class metrics across stages."""
+        return {key for stage_metrics in self.metrics.values() for key in stage_metrics.class_metric_keys()}
+
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        # Lightning skips callback on_save_checkpoint hooks when save_weights_only=True;
+        # delegate to any callback implementing CheckpointWeights without pulling callback state into the file.
+        if "callbacks" in checkpoint or self._trainer is None:
+            return
+        for callback in getattr(self._trainer, "callbacks", ()):
+            if isinstance(callback, CheckpointWeights):
+                if (state := callback.checkpoint_state_dict()) is not None:
+                    checkpoint["state_dict"] = state
+                return
 
     def configure_optimizers(self) -> Any:
         tasks = {name: cast(Task, module) for name, module in self.tasks.items()}

@@ -295,7 +295,7 @@ def test_shipped_cosine_config_cli_max_epochs_override_resizes_t_max(
             "training.max_epochs=2",
             "training.accelerator=cpu",
             "training.devices=1",
-            "training.enable_progress_bar=false",
+            "callbacks.progress=null",
             "training.num_sanity_val_steps=0",
         ],
     )

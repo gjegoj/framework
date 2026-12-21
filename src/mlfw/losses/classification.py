@@ -28,6 +28,27 @@ class CrossEntropyLoss(nn.CrossEntropyLoss):
       and avoid PyTorch's ``RuntimeError`` when ``ignore_index != -100``.
     """
 
+    def __init__(
+        self,
+        weight: Tensor | None = None,
+        ignore_index: int = -100,
+        reduction: str = "mean",
+        label_smoothing: float = 0.0,
+    ) -> None:
+        if (
+            isinstance(label_smoothing, bool)
+            or not isinstance(label_smoothing, (int, float))
+            or not math.isfinite(label_smoothing)
+            or not 0.0 <= label_smoothing <= 1.0
+        ):
+            raise ConfigError(f"CrossEntropyLoss: label_smoothing must be in [0.0, 1.0], got {label_smoothing!r}.")
+        super().__init__(
+            weight=weight,
+            ignore_index=ignore_index,
+            reduction=reduction,
+            label_smoothing=float(label_smoothing),
+        )
+
     def forward(self, input: Tensor, target: Tensor) -> Tensor:
         """Compute cross-entropy over valid samples/pixels."""
         if target.is_floating_point():

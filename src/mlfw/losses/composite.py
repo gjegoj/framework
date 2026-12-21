@@ -41,6 +41,14 @@ class CompositeLoss(nn.Module):
 
         self.losses = nn.ModuleDict(losses)
         self.weights: dict[str, float] = {name: _validate_weight(name, raw_weights.get(name, 1.0)) for name in losses}
+        if not any(weight > 0.0 for weight in self.weights.values()):
+            raise ConfigError("CompositeLoss requires at least one term with positive weight.")
+
+    def set_weight(self, term: str, value: float) -> None:
+        """Update one named term's nonnegative scalar weight."""
+        if term not in self.losses:
+            raise ConfigError(f"CompositeLoss: unknown loss term '{term}'. Available terms: {list(self.losses)}.")
+        self.weights[term] = _validate_weight(term, value)
 
     def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
         """Compute the weighted sum of all child losses."""
@@ -82,6 +90,6 @@ def _validate_term_name(name: str) -> None:
 
 
 def _validate_weight(name: str, weight: float) -> float:
-    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0.0:
-        raise ConfigError(f"CompositeLoss: weight for '{name}' must be a finite positive number, got {weight!r}.")
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0.0:
+        raise ConfigError(f"CompositeLoss: weight for '{name}' must be a finite nonnegative number, got {weight!r}.")
     return float(weight)

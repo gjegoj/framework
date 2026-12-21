@@ -6,7 +6,7 @@ from mlfw.core import DataError, Sample
 from mlfw.transforms.albumentations import AlbumentationsPipeline
 from mlfw.transforms.augmentations import Rotate90WithTarget
 from mlfw.transforms.batch import BatchOneOf, CutMix, MixUp, Mosaic
-from mlfw.transforms.registry import transform_registry
+from mlfw.transforms.registry import is_sample_only_transform, transform_registry
 
 __all__ = [
     "AlbumentationsPipeline",
@@ -15,6 +15,7 @@ __all__ = [
     "MixUp",
     "Mosaic",
     "Rotate90WithTarget",
+    "is_sample_only_transform",
     "transform_registry",
     "validate_named_images",
 ]

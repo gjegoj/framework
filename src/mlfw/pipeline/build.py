@@ -9,10 +9,20 @@ from typing import Any
 
 import lightning
 import torch
-from lightning.pytorch.callbacks import Callback, LearningRateMonitor
+from lightning.pytorch.callbacks import (
+    Callback,
+    EMAWeightAveraging,
+    LearningRateMonitor,
+    ModelCheckpoint,
+    ModelSummary,
+    ProgressBar,
+    WeightAveraging,
+)
 from torch import nn
 from torch.utils.data import DataLoader
 
+from mlfw.callbacks import Anneal, Freeze
+from mlfw.callbacks._schedule import resolve_epoch_threshold
 from mlfw.config import (
     ComponentConfig,
     ExperimentConfig,
@@ -24,7 +34,10 @@ from mlfw.config import (
     validate_experiment_components,
 )
 from mlfw.core import (
+    BatchTransform,
+    BatchTransformPipeline,
     Category,
+    CheckpointWeights,
     ComponentCatalog,
     ConfigError,
     ExperimentTracker,
@@ -55,7 +68,7 @@ from mlfw.tasks import Task
 from mlfw.tasks.registry import TASK_PARAMS
 from mlfw.training import TrainingData, TrainingModule
 from mlfw.training.registry import OPTIMIZER_PARAMS, SCHEDULER_PARAMS
-from mlfw.transforms import validate_named_images
+from mlfw.transforms import is_sample_only_transform, validate_named_images
 
 # Assembly supplies these arguments even for dotted targets with no registry entries.
 FRAMEWORK_KWARGS: Mapping[str, tuple[str, ...]] = {
@@ -69,14 +82,22 @@ FRAMEWORK_KWARGS: Mapping[str, tuple[str, ...]] = {
 
 
 def _validate_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> None:
-    if config.tracking:
+    explicit_progress_bar = config.training.extra_kwargs().get("enable_progress_bar")
+    if config.tracking and explicit_progress_bar is not False:
         return
     callback_registry = catalog.lookup(Category.CALLBACKS)
     for name, callback in config.callbacks.items():
         callback_target = resolve_callable(callback, callback_registry)
-        if isinstance(callback_target, type) and issubclass(callback_target, LearningRateMonitor):
+        if not isinstance(callback_target, type):
+            continue
+        if not config.tracking and issubclass(callback_target, LearningRateMonitor):
             raise ConfigError(
                 f"callbacks.{name} ({callback.target}) requires tracking. Configure a tracker or remove it."
+            )
+        if explicit_progress_bar is False and issubclass(callback_target, ProgressBar):
+            raise ConfigError(
+                f"callbacks.{name} conflicts with training.enable_progress_bar=False. "
+                "Remove the callback or enable the progress bar.",
             )
 
 
@@ -505,8 +526,226 @@ def _build_trackers(config: ExperimentConfig, catalog: ComponentCatalog) -> dict
     return trackers
 
 
-def _build_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> list[Callback]:
-    return [instantiate(callback, catalog.lookup(Category.CALLBACKS)) for callback in config.callbacks.values()]
+_SINGLETON_CALLBACKS: tuple[tuple[type[Callback], str], ...] = (
+    (WeightAveraging, "weight averaging"),
+    (ModelSummary, "model summary"),
+    (ProgressBar, "progress bar"),
+)
+
+
+def _validate_freeze_overlap(name: str, callback: Freeze, model: Model, frozen_params: dict[int, str]) -> None:
+    for target in callback.resolve_modules(model):
+        for parameter in target.parameters():
+            param_id = id(parameter)
+            if (other := frozen_params.get(param_id)) is not None and other != name:
+                raise ConfigError(f"callbacks.{name} overlaps with callbacks.{other} on shared model parameters.")
+            frozen_params[param_id] = name
+
+
+_MISSING = object()
+
+
+def _require_nonnegative_anneal_range(callback: Anneal) -> None:
+    if callback.start < 0.0 or callback.end < 0.0:
+        raise ConfigError(
+            f"Anneal: '{callback.task}.{callback.parameter}' requires nonnegative start/end, "
+            f"got start={callback.start}, end={callback.end}.",
+        )
+
+
+def _resolve_anneal_target(
+    callback: Anneal,
+    tasks: Mapping[str, Task],
+) -> tuple[Callable[[], float], Callable[[float], None]]:
+    task = tasks.get(callback.task)
+    if task is None:
+        raise ConfigError(f"Anneal: unknown task '{callback.task}'. Available tasks: {sorted(tasks)}.")
+
+    term, sep, attribute = callback.parameter.partition(".")
+    if not sep:
+        term, attribute = "", callback.parameter
+
+    if not term and attribute == "weight":
+        _require_nonnegative_anneal_range(callback)
+        return (lambda: task.weight, task.set_weight)
+
+    loss = task.require_loss()
+    if isinstance(loss, CompositeLoss):
+        if not term:
+            raise ConfigError(
+                f"Anneal: task '{callback.task}' uses a composite loss with terms {list(loss.losses)}; "
+                f"specify '<term>.{attribute}' or '<term>.loss_weight'.",
+            )
+        if term not in loss.losses:
+            raise ConfigError(
+                f"Anneal: unknown loss term '{term}' on task '{callback.task}'. Available terms: {list(loss.losses)}.",
+            )
+        if attribute == "loss_weight":
+            _require_nonnegative_anneal_range(callback)
+            return (lambda: loss.weights[term], lambda value: loss.set_weight(term, value))
+        target: nn.Module = loss.losses[term]
+    else:
+        if term:
+            raise ConfigError(
+                f"Anneal: task '{callback.task}' uses {type(loss).__name__} (not a composite loss), "
+                f"so term '{term}' in '{callback.parameter}' is invalid.",
+            )
+        target = loss
+
+    current = getattr(target, attribute, _MISSING)
+    if current is _MISSING:
+        raise ConfigError(
+            f"Anneal: {type(target).__name__} on task '{callback.task}' has no public float parameter '{attribute}'.",
+        )
+    if type(current) is not float:
+        raise ConfigError(
+            f"Anneal: '{callback.task}.{callback.parameter}' on {type(target).__name__} must be a float attribute, "
+            f"got {type(current).__name__} ({current!r}).",
+        )
+    return (lambda: float(getattr(target, attribute)), lambda value: setattr(target, attribute, value))
+
+
+def _validate_anneal_callback(
+    name: str,
+    callback: Anneal,
+    tasks: Mapping[str, Task],
+    max_epochs: int,
+    annealed_targets: dict[tuple[str, str], str],
+) -> None:
+    key = (callback.task, callback.parameter)
+    if (other := annealed_targets.get(key)) is not None:
+        raise ConfigError(
+            f"callbacks.{name} conflicts with callbacks.{other}: both anneal '{callback.task}.{callback.parameter}'.",
+        )
+    annealed_targets[key] = name
+    callback.attach_target(*_resolve_anneal_target(callback, tasks))
+    callback.resolve_epoch_range(max_epochs)
+
+
+def _validate_averaging_checkpoints(
+    avg: tuple[str, Callback] | None,
+    checkpoints: list[str],
+    weights_only_checkpoints: list[str],
+    *,
+    has_test: bool,
+) -> None:
+    if avg is None:
+        return
+    avg_name, avg_cb = avg
+    is_native_avg = type(avg_cb) in {WeightAveraging, EMAWeightAveraging}
+    if not isinstance(avg_cb, CheckpointWeights) and weights_only_checkpoints:
+        hint = (
+            "Use '_target_: ema' instead."
+            if is_native_avg
+            else "Implement CheckpointWeights or set save_weights_only=False."
+        )
+        raise ConfigError(
+            f"callbacks.{weights_only_checkpoints[0]} with save_weights_only=True skips callbacks.{avg_name} "
+            f"(WeightAveraging.on_save_checkpoint) and would save raw non-averaged weights. {hint}",
+        )
+    if is_native_avg and has_test and checkpoints:
+        raise ConfigError(
+            f"callbacks.{avg_name} ({type(avg_cb).__name__}) overwrites loaded checkpoint weights with "
+            "raw training weights during trainer.test(ckpt_path='best'). "
+            "Use '_target_: ema' for EMA averaging.",
+        )
+
+
+def _build_callbacks(
+    config: ExperimentConfig,
+    catalog: ComponentCatalog,
+    model: Model,
+    tasks: Mapping[str, Task],
+    *,
+    has_test: bool,
+) -> list[Callback]:
+    registry = catalog.lookup(Category.CALLBACKS)
+    built: list[Callback] = []
+    seen_singletons: dict[type[Callback], tuple[str, Callback]] = {}
+    frozen_params: dict[int, str] = {}
+    annealed_targets: dict[tuple[str, str], str] = {}
+    checkpoints: list[str] = []
+    weights_only_checkpoints: list[str] = []
+    explicit_progress_bar = config.training.extra_kwargs().get("enable_progress_bar")
+
+    for name, declared in config.callbacks.items():
+        callback = instantiate(declared, registry)
+        if not isinstance(callback, Callback):
+            raise ConfigError(
+                f"callbacks.{name} ({declared.target}) must build a lightning Callback, got {type(callback).__name__}.",
+            )
+        for base, label in _SINGLETON_CALLBACKS:
+            if isinstance(callback, base):
+                if base in seen_singletons:
+                    other = seen_singletons[base][0]
+                    raise ConfigError(
+                        f"callbacks.{name} conflicts with callbacks.{other}: "
+                        f"only one {label} callback can be configured.",
+                    )
+                seen_singletons[base] = (name, callback)
+        if isinstance(callback, ProgressBar) and explicit_progress_bar is False:
+            raise ConfigError(
+                f"callbacks.{name} conflicts with training.enable_progress_bar=False. "
+                "Remove the callback or enable the progress bar.",
+            )
+        if isinstance(callback, ModelCheckpoint):
+            checkpoints.append(name)
+            if callback.save_weights_only:
+                weights_only_checkpoints.append(name)
+        if isinstance(callback, Freeze):
+            _validate_freeze_overlap(name, callback, model, frozen_params)
+        if isinstance(callback, Anneal):
+            _validate_anneal_callback(name, callback, tasks, config.training.max_epochs, annealed_targets)
+        built.append(callback)
+
+    _validate_averaging_checkpoints(
+        seen_singletons.get(WeightAveraging),
+        checkpoints,
+        weights_only_checkpoints,
+        has_test=has_test,
+    )
+
+    # Run ModelSummary after other on_fit_start hooks (e.g. Freeze) so trainable parameter counts stay accurate.
+    return [cb for cb in built if not isinstance(cb, ModelSummary)] + [
+        cb for cb in built if isinstance(cb, ModelSummary)
+    ]
+
+
+def _build_batch_transform(
+    config: ExperimentConfig,
+    catalog: ComponentCatalog,
+    prepared: PreparedData,
+    tasks: Mapping[str, Task],
+    views: int,
+) -> tuple[BatchTransform | None, int | None]:
+    declared = config.transforms.batch
+    if declared is None:
+        return None, None
+    if config.model.grouped_inputs is not None or views > 1:
+        raise ConfigError("transforms.batch is not supported with grouped or multi-view inputs.")
+
+    transform = instantiate(declared, catalog.lookup(Category.TRANSFORMS))
+    if isinstance(transform, ImageTransformPipeline) or is_sample_only_transform(transform):
+        raise ConfigError(
+            f"transforms.batch ({declared.target}) must be a batch transform, "
+            f"got sample transform {type(transform).__name__}.",
+        )
+    if not callable(transform):
+        raise ConfigError(f"transforms.batch ({declared.target}) must be callable, got {type(transform).__name__}.")
+    if isinstance(transform, BatchTransformPipeline):
+        transform = transform.resolve_targets(prepared.info)
+
+    if getattr(transform, "mixes_targets", False):
+        for task_name, task in tasks.items():
+            for path, term in iter_loss_terms(task.require_loss(), f"tasks.{task_name}.loss"):
+                if getattr(term, "requires_hard_targets", False):
+                    raise ConfigError(
+                        f"transforms.batch ({declared.target}) mixes targets, which is incompatible with "
+                        f"{path} ({type(term).__name__}).",
+                    )
+
+    until_epoch = resolve_epoch_threshold(declared.until, config.training.max_epochs, field="transforms.batch.until")
+    return transform, until_epoch
 
 
 def _validate_head_loss_pairs(model: Model, tasks: Mapping[str, Task]) -> None:
@@ -536,10 +775,13 @@ def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) ->
     trackers = _build_trackers(config, catalog)
     prepared, views = _build_data(config, catalog)
     tasks, task_outputs, metrics = _build_tasks(config, catalog, prepared, views)
+    batch_transform, batch_transform_until_epoch = _build_batch_transform(config, catalog, prepared, tasks, views)
     data = TrainingData(
         prepared.datasets,
         info=prepared.info,
         train_sampler=prepared.train_sampler,
+        batch_transform=batch_transform,
+        batch_transform_until_epoch=batch_transform_until_epoch,
         **config.data.loader.dataloader_kwargs(),
     )
     model = _build_model(config, catalog, data, task_outputs, views)
@@ -553,6 +795,10 @@ def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) ->
         optimizer_factory=optimizer_factory,
         scheduler_factory=scheduler_factory,
     )
+    has_test = prepared.info.split_sizes.get(Stage.TEST, 0) > 0
     return BuiltExperiment(
-        data=data, training_module=training_module, callbacks=_build_callbacks(config, catalog), trackers=trackers
+        data=data,
+        training_module=training_module,
+        callbacks=_build_callbacks(config, catalog, model, tasks, has_test=has_test),
+        trackers=trackers,
     )

@@ -7,7 +7,7 @@ import torch
 from lightning.pytorch.overrides.distributed import UnrepeatedDistributedSampler
 from torch.utils.data import Dataset, SequentialSampler
 
-from mlfw.core import Batch, ConfigError, DatasetInfo, Sample, Stage
+from mlfw.core import Batch, ConfigError, DataError, DatasetInfo, Sample, Stage
 from mlfw.data import single_threaded_cv2
 from mlfw.training import TrainingData
 
@@ -120,3 +120,64 @@ def test_training_data_refuses_missing_split_and_invalid_loader_kwargs() -> None
         data.val_dataloader()
     with pytest.raises(ConfigError, match="Invalid DataLoader option"):
         data.train_dataloader()
+
+
+def test_training_data_applies_batch_transform_only_during_training_until_cutoff(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[int] = []
+
+    def _scale(batch: Batch) -> Batch:
+        calls.append(len(calls))
+        return Batch(
+            inputs={"x": batch.inputs["x"] * 2.0},
+            size=batch.size,
+            targets=batch.targets,
+            meta=batch.meta,
+        )
+
+    data = TrainingData(
+        {Stage.TRAIN: _StubDataset(4)},
+        info=_stub_info({Stage.TRAIN: 4}),
+        batch_transform=_scale,
+        batch_transform_until_epoch=2,
+    )
+    batch = Batch(inputs={"x": torch.tensor([[1.0], [2.0]])}, size=2, targets={"y": torch.tensor([0, 1])})
+
+    # No trainer attached -> untouched.
+    assert data.on_after_batch_transfer(batch, 0) is batch
+
+    # Non-training stage -> untouched.
+    data.trainer = SimpleNamespace(training=False, current_epoch=0)  # type: ignore[assignment]
+    assert data.on_after_batch_transfer(batch, 0) is batch
+    assert calls == []
+
+    # Training epochs 0 and 1 -> applied.
+    with caplog.at_level("INFO"):
+        data.setup("fit")
+        for epoch in (0, 1):
+            data.trainer = SimpleNamespace(training=True, current_epoch=epoch)  # type: ignore[assignment]
+            out = data.on_after_batch_transfer(batch, 0)
+            torch.testing.assert_close(out.inputs["x"], torch.tensor([[2.0], [4.0]]))
+        assert len(calls) == 2
+
+        # Epoch 2+ -> disabled and logged once.
+        data.trainer = SimpleNamespace(training=True, current_epoch=2)  # type: ignore[assignment]
+        assert data.on_after_batch_transfer(batch, 0) is batch
+        assert data.on_after_batch_transfer(batch, 0) is batch
+        assert len(calls) == 2
+
+    stop_messages = [record.message for record in caplog.records if "disabled at epoch 2" in record.message]
+    assert len(stop_messages) == 1
+
+
+def test_training_data_rejects_non_batch_transform_output() -> None:
+    data = TrainingData(
+        {Stage.TRAIN: _StubDataset(2)},
+        info=_stub_info({Stage.TRAIN: 2}),
+        batch_transform=lambda _batch: "not-a-batch",  # type: ignore[arg-type, return-value]
+    )
+    data.trainer = SimpleNamespace(training=True, current_epoch=0)  # type: ignore[assignment]
+    batch = Batch(inputs={"x": torch.tensor([[1.0], [2.0]])}, size=2, targets={"y": torch.tensor([0, 1])})
+    with pytest.raises(DataError, match="Batch transform must return Batch"):
+        data.on_after_batch_transfer(batch, 0)

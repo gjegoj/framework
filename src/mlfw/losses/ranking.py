@@ -65,7 +65,7 @@ class MarginRankingLoss(RankingLoss):
         super().__init__()
         if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin) or margin < 0:
             raise ConfigError(f"MarginRankingLoss.margin must be finite and nonnegative, got {margin!r}.")
-        self.margin = margin
+        self.margin = float(margin)
 
     def validate_layout(self, *, num_scores: int | None, target: TargetInfo) -> None:
         _validate_pair(num_scores, target, allow_probability=False)

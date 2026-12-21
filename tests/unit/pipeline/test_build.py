@@ -1358,3 +1358,338 @@ def test_explicit_schedulers_configure_optimizers_without_attached_trainer(
         configured = built.training_module.configure_optimizers()
         assert "scheduler" in configured["lr_scheduler"]
         trainer_prop.assert_not_called()
+
+
+class _PassthroughBatchTransform:
+    def __call__(self, batch: Any) -> Any:
+        return batch
+
+
+def _image_classification_config(tmp_path: Path, *, max_epochs: int = 10) -> ExperimentConfig:
+    img_path = tmp_path / "img.png"
+    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(img_path)
+    csv_path = tmp_path / "img.csv"
+    pd.DataFrame({"img": ["img.png"] * 4, "label": ["a", "b", "a", "b"]}).to_csv(csv_path, index=False)
+    return ExperimentConfig.model_validate(
+        {
+            "run": {"name": "batch-transform", "seed": 0, "output_dir": tmp_path / "out"},
+            "data": {
+                "source": {"_target_": "table", "path": csv_path},
+                "split": {"_target_": "random", "val_size": 0.5, "seed": 0},
+                "inputs": {"image": {"_target_": "image", "column": "img", "root_dir": tmp_path}},
+                "loader": {"batch_size": 2, "num_workers": 0},
+            },
+            "transforms": {
+                "train": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
+                "val": {
+                    "_target_": "albumentations",
+                    "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+                },
+            },
+            "model": {"_target_": "timm", "model_name": "resnet18", "pretrained": False},
+            "tasks": {
+                "label": {
+                    "_target_": "classification",
+                    "target_encoder": {"_target_": "label", "column": "label", "classes": ["a", "b"]},
+                },
+            },
+            "training": {"optimizer": {"_target_": "SGD", "lr": 0.01}, "max_epochs": max_epochs},
+        },
+    )
+
+
+def test_build_wires_transforms_batch_with_int_and_fraction_until(tmp_path: Path) -> None:
+    from mlfw.config import BatchTransformConfig
+
+    config = _image_classification_config(tmp_path, max_epochs=100)
+    config.transforms.batch = BatchTransformConfig.model_validate(
+        {
+            "_target_": "BatchOneOf",
+            "until": 0.28,
+            "transforms": [
+                {"_target_": "MixUp", "alpha": 0.4},
+                {"_target_": "CutMix", "alpha": 1.0},
+            ],
+        },
+    )
+    built = build_experiment(config)
+    assert built.data._batch_transform is not None
+    # 0.28 * 100 in IEEE-754 is 28.000000000000004; rounding avoids jumping to 29.
+    assert built.data._batch_transform_until_epoch == 28
+
+    config.transforms.batch = BatchTransformConfig(target="MixUp", alpha=0.5, until=3)
+    built_int = build_experiment(config)
+    assert built_int.data._batch_transform_until_epoch == 3
+
+
+def test_build_rejects_incompatible_transforms_batch_configurations(tmp_path: Path) -> None:
+    from mlfw.config import BatchTransformConfig
+
+    # Sample transforms rejected in transforms.batch.
+    sample_cfg = _image_classification_config(tmp_path)
+    sample_cfg.transforms.batch = BatchTransformConfig(
+        target="albumentations",
+        steps=[{"_target_": "HorizontalFlip", "p": 0.5}],
+    )
+    with pytest.raises(ConfigError, match=r"transforms\.batch.*sample transform"):
+        build_experiment(sample_cfg)
+
+    albu_cfg = _image_classification_config(tmp_path)
+    albu_cfg.transforms.batch = BatchTransformConfig(target="HorizontalFlip", p=0.5)
+    with pytest.raises(ConfigError, match=r"transforms\.batch.*sample transform"):
+        build_experiment(albu_cfg)
+
+    # Hard-target loss (CosineArcFaceLoss) rejected with target-mixing batch transform.
+    arcface_cfg = _image_classification_config(tmp_path)
+    arcface_cfg.tasks["label"].head = HeadConfig(target="cosine")
+    arcface_cfg.tasks["label"].loss = ComponentConfig(target="cosine_arcface")
+    arcface_cfg.transforms.batch = BatchTransformConfig(target="MixUp", alpha=0.4)
+    with pytest.raises(ConfigError, match=r"transforms\.batch.*mixes targets.*CosineArcFaceLoss"):
+        build_experiment(arcface_cfg)
+
+    # Non-mixing custom batch transform is still allowed with CosineArcFaceLoss.
+    arcface_cfg.transforms.batch = BatchTransformConfig(target=f"{__name__}._PassthroughBatchTransform")
+    built_custom = build_experiment(arcface_cfg)
+    assert isinstance(built_custom.data._batch_transform, _PassthroughBatchTransform)
+
+    # Multi-view / grouped tasks reject transforms.batch.
+    grouped_cfg = _image_classification_config(tmp_path)
+    grouped_cfg.transforms.train = ComponentConfig(
+        target="albumentations",
+        views=2,
+        steps=[{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+    )
+    grouped_cfg.transforms.val = ComponentConfig(
+        target="albumentations",
+        views=2,
+        steps=[{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
+    )
+    grouped_cfg.transforms.batch = BatchTransformConfig(target="MixUp", alpha=0.4)
+    grouped_cfg.tasks = {
+        "contrast": TaskConfig(
+            target="contrastive",
+            embedding_dim=4,
+            loss=ComponentConfig(target="nt_xent", temperature=0.1),
+        ),
+    }
+    with pytest.raises(ConfigError, match=r"transforms\.batch.*grouped or multi-view"):
+        build_experiment(grouped_cfg)
+
+
+def test_build_validates_callback_types_and_freeze_targets(tmp_path: Path) -> None:
+    # Non-Callback object in callbacks is rejected.
+    bad_cb = _image_classification_config(tmp_path)
+    bad_cb.callbacks["not_a_cb"] = ComponentConfig(target=f"{__name__}._PassthroughBatchTransform")
+    with pytest.raises(ConfigError, match=r"callbacks\.not_a_cb.*must build a lightning Callback"):
+        build_experiment(bad_cb)
+
+    # Unknown module path in Freeze fails fast before training.
+    bad_path = _image_classification_config(tmp_path)
+    bad_path.callbacks["freeze"] = ComponentConfig(target="freeze", modules="nonexistent")
+    with pytest.raises(ConfigError, match=r"Freeze: unknown module path 'nonexistent'"):
+        build_experiment(bad_path)
+
+    # Overlapping Freeze callbacks fail fast.
+    overlap = _image_classification_config(tmp_path)
+    overlap.callbacks["f1"] = ComponentConfig(target="freeze", modules="encoder", until=3)
+    overlap.callbacks["f2"] = ComponentConfig(target="freeze", modules="encoder.layer1", until=1)
+    with pytest.raises(ConfigError, match=r"callbacks\.f2 overlaps with callbacks\.f1"):
+        build_experiment(overlap)
+
+    # Non-overlapping Freeze callbacks (progressive unfreezing) build cleanly.
+    progressive = _image_classification_config(tmp_path)
+    progressive.callbacks["freeze_early"] = ComponentConfig(target="freeze", modules="encoder.layer1", until=3)
+    progressive.callbacks["freeze_late"] = ComponentConfig(target="freeze", modules="encoder.layer4", until=1)
+    built = build_experiment(progressive)
+    assert len(built.callbacks) == 2
+
+
+def test_build_validates_ema_summary_and_progress_callbacks(tmp_path: Path) -> None:
+    # EMA resolves cleanly, allows save_weights_only=True, and rejects duplicate weight averaging callbacks.
+    ema_cfg = _image_classification_config(tmp_path)
+    ema_cfg.callbacks["ema"] = ComponentConfig(target="ema", decay=0.99, after=0.5)
+    ema_cfg.callbacks["ckpt"] = ComponentConfig(target="ModelCheckpoint", save_weights_only=True)
+    built_ema = build_experiment(ema_cfg)
+    assert len(built_ema.callbacks) == 2
+
+    # Native Lightning EMAWeightAveraging + save_weights_only=True fails fast pointing to '_target_: ema'.
+    native_ema_cfg = _image_classification_config(tmp_path)
+    native_ema_cfg.callbacks["ema"] = ComponentConfig(target="EMAWeightAveraging", decay=0.99)
+    native_ema_cfg.callbacks["ckpt"] = ComponentConfig(target="ModelCheckpoint", save_weights_only=True)
+    with pytest.raises(ConfigError, match=r"callbacks\.ckpt.*save_weights_only=True.*_target_: ema"):
+        build_experiment(native_ema_cfg)
+
+    # Native Lightning EMAWeightAveraging + full checkpoint with a test split fails fast (reloads raw weights).
+    native_full_cfg = _image_classification_config(tmp_path)
+    native_full_cfg.data.split = ComponentConfig(target="random", val_size=0.25, test_size=0.25, seed=1)
+    native_full_cfg.callbacks["ema"] = ComponentConfig(target="EMAWeightAveraging", decay=0.99)
+    native_full_cfg.callbacks["ckpt"] = ComponentConfig(target="ModelCheckpoint", save_weights_only=False)
+    with pytest.raises(ConfigError, match=r"overwrites loaded checkpoint weights.*_target_: ema"):
+        build_experiment(native_full_cfg)
+
+    ema_cfg.callbacks["ema2"] = ComponentConfig(target="EMAWeightAveraging", decay=0.99)
+    with pytest.raises(ConfigError, match=r"callbacks\.ema2 conflicts with callbacks\.ema.*only one weight averaging"):
+        build_experiment(ema_cfg)
+
+    # TreeModelSummary resolves by short name, is ordered after Freeze regardless of YAML order, and rejects duplicates.
+    summary_cfg = _image_classification_config(tmp_path)
+    summary_cfg.callbacks["summary"] = ComponentConfig(target="model_summary", max_depth=2)
+    summary_cfg.callbacks["freeze"] = ComponentConfig(target="freeze", modules="encoder", until=1)
+    built_summary = build_experiment(summary_cfg)
+    assert len(built_summary.callbacks) == 2
+    assert type(built_summary.callbacks[0]).__name__ == "Freeze"
+    assert type(built_summary.callbacks[1]).__name__ == "TreeModelSummary"
+
+    summary_cfg.callbacks["summary2"] = ComponentConfig(target="RichModelSummary")
+    with pytest.raises(ConfigError, match=r"callbacks\.summary2 conflicts with callbacks\.summary"):
+        build_experiment(summary_cfg)
+
+    # MetricsProgressBar resolves by short name and rejects duplicate or explicitly disabled progress bars.
+    prog_cfg = _image_classification_config(tmp_path)
+    prog_cfg.callbacks["progress"] = ComponentConfig(target="progress", metric_filters=["loss"])
+    built_prog = build_experiment(prog_cfg)
+    assert len(built_prog.callbacks) == 1
+
+    prog_dup = _image_classification_config(tmp_path)
+    prog_dup.callbacks["p1"] = ComponentConfig(target="progress")
+    prog_dup.callbacks["p2"] = ComponentConfig(target="RichProgressBar")
+    with pytest.raises(ConfigError, match=r"callbacks\.p2 conflicts with callbacks\.p1"):
+        build_experiment(prog_dup)
+
+    # progress + training.enable_progress_bar=False fails early in validate_experiment (before data/model setup).
+    prog_disabled = _image_classification_config(tmp_path)
+    prog_disabled.training = prog_disabled.training.model_validate(
+        {**prog_disabled.training.model_dump(by_alias=True), "enable_progress_bar": False},
+    )
+    prog_disabled.callbacks["progress"] = ComponentConfig(target="progress")
+    with pytest.raises(ConfigError, match=r"callbacks\.progress conflicts with training\.enable_progress_bar=False"):
+        validate_experiment(prog_disabled)
+
+
+def test_build_resolves_anneal_targets_for_single_and_composite_losses(tmp_path: Path) -> None:
+    from mlfw.callbacks import Anneal
+    from mlfw.config import LossTermConfig
+    from mlfw.losses import CrossEntropyLoss, FocalLoss, InfoNCELoss
+    from mlfw.pipeline.build import _resolve_anneal_target
+    from mlfw.tasks import ClassificationTask
+
+    # Single loss (including integer label_smoothing: 0 normalized to float) and task weight resolve cleanly.
+    cfg = _image_classification_config(tmp_path)
+    cfg.training.max_epochs = 4
+    cfg.tasks["label"].loss = ComponentConfig(target="cross_entropy", label_smoothing=0)
+    cfg.callbacks["anneal_ls"] = ComponentConfig(
+        target="anneal",
+        task="label",
+        parameter="label_smoothing",
+        start=0.1,
+        end=0.0,
+        until=0.5,
+    )
+    cfg.callbacks["anneal_weight"] = ComponentConfig(
+        target="anneal",
+        task="label",
+        parameter="weight",
+        start=0.0,
+        end=1.0,
+    )
+    assert len(build_experiment(cfg).callbacks) == 2
+
+    # CompositeLoss resolves both <term>.loss_weight and <term>.<attribute>.
+    comp_cfg = _image_classification_config(tmp_path)
+    comp_cfg.training.max_epochs = 4
+    comp_cfg.tasks["label"].loss = {
+        "ce": LossTermConfig(target="cross_entropy", loss_weight=1.0),
+        "focal": LossTermConfig(target="focal", loss_weight=0.5, gamma=2.0),
+    }
+    comp_cfg.callbacks["a_weight"] = ComponentConfig(
+        target="anneal",
+        task="label",
+        parameter="focal.loss_weight",
+        start=0.0,
+        end=1.0,
+    )
+    comp_cfg.callbacks["a_gamma"] = ComponentConfig(
+        target="anneal",
+        task="label",
+        parameter="focal.gamma",
+        start=0.0,
+        end=3.0,
+    )
+    assert len(build_experiment(comp_cfg).callbacks) == 2
+
+    # Fixed InfoNCELoss and FocalLoss expose mutable float attributes; learnable InfoNCELoss does not.
+    learnable_task = ClassificationTask(TargetInfo("ctr", classes=("a", "b")))
+    learnable_task.loss = InfoNCELoss(temperature=0.1, learnable_temperature=True)
+    with pytest.raises(ConfigError, match=r"has no public float parameter 'temperature'"):
+        _resolve_anneal_target(Anneal("ctr", "temperature", start=0.1, end=0.05), {"ctr": learnable_task})
+
+    fixed_task = ClassificationTask(TargetInfo("ctr", classes=("a", "b")))
+    fixed_task.loss = InfoNCELoss(temperature=0.1, learnable_temperature=False)
+    get_t, set_t = _resolve_anneal_target(Anneal("ctr", "temperature", start=0.1, end=0.05), {"ctr": fixed_task})
+    assert get_t() == pytest.approx(0.1)
+    set_t(0.05)
+    assert get_t() == pytest.approx(0.05)
+
+    focal_task = ClassificationTask(TargetInfo("cls", classes=("a", "b")))
+    focal_task.set_loss(FocalLoss(gamma=2.0))
+    get_g, set_g = _resolve_anneal_target(Anneal("cls", "gamma", start=0.0, end=2.0), {"cls": focal_task})
+    set_g(1.25)
+    assert get_g() == pytest.approx(1.25)
+
+    with pytest.raises(ConfigError, match=r"label_smoothing must be in \[0\.0, 1\.0\]"):
+        CrossEntropyLoss(label_smoothing=1.2)
+    with pytest.raises(ConfigError, match=r"label_smoothing must be in \[0\.0, 1\.0\]"):
+        CrossEntropyLoss(label_smoothing=-0.1)
+
+
+def test_build_rejects_invalid_anneal_targets_bounds_and_duplicates(tmp_path: Path) -> None:
+    from mlfw.config import LossTermConfig
+
+    comp_cfg = _image_classification_config(tmp_path)
+    comp_cfg.training.max_epochs = 4
+    comp_cfg.tasks["label"].loss = {
+        "ce": LossTermConfig(target="cross_entropy", loss_weight=1.0),
+        "focal": LossTermConfig(target="focal", loss_weight=0.5, gamma=2.0),
+    }
+
+    comp_no_term = comp_cfg.model_copy(deep=True)
+    comp_no_term.callbacks["a"] = ComponentConfig(target="anneal", task="label", parameter="gamma", start=0.0, end=1.0)
+    with pytest.raises(ConfigError, match=r"composite loss with terms \['ce', 'focal'\]"):
+        build_experiment(comp_no_term)
+
+    comp_bad_term = comp_cfg.model_copy(deep=True)
+    comp_bad_term.callbacks["a"] = ComponentConfig(
+        target="anneal",
+        task="label",
+        parameter="dice.loss_weight",
+        start=0.0,
+        end=1.0,
+    )
+    with pytest.raises(ConfigError, match=r"unknown loss term 'dice'"):
+        build_experiment(comp_bad_term)
+
+    dup = _image_classification_config(tmp_path)
+    dup.training.max_epochs = 4
+    dup.callbacks["a1"] = ComponentConfig(target="anneal", task="label", parameter="weight", start=0.0, end=1.0)
+    dup.callbacks["a2"] = ComponentConfig(target="anneal", task="label", parameter="weight", start=0.5, end=1.0)
+    with pytest.raises(ConfigError, match=r"callbacks\.a2 conflicts with callbacks\.a1"):
+        build_experiment(dup)
+
+    for kwargs, pattern in (
+        ({"task": "nope", "parameter": "weight", "start": 0.0, "end": 1.0}, r"Anneal: unknown task 'nope'"),
+        ({"task": "label", "parameter": "ignore_index", "start": 0.0, "end": 1.0}, r"must be a float attribute"),
+        ({"task": "label", "parameter": "ce.label_smoothing", "start": 0.0, "end": 0.1}, r"not a composite loss"),
+        ({"task": "label", "parameter": "weight", "start": -0.1, "end": 1.0}, r"requires nonnegative start/end"),
+        (
+            {"task": "label", "parameter": "weight", "start": 0.0, "end": 1.0, "after": 3, "until": 2},
+            r"ramp end epoch \(2\) must be greater than start epoch \(3\)",
+        ),
+    ):
+        cfg = _image_classification_config(tmp_path)
+        cfg.training.max_epochs = 4
+        cfg.callbacks["a"] = ComponentConfig(target="anneal", **kwargs)
+        with pytest.raises(ConfigError, match=pattern):
+            build_experiment(cfg)
