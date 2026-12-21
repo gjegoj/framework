@@ -245,7 +245,10 @@ class TaskConfig(ComponentConfig):
         default=None,
         gt=0.0,
         allow_inf_nan=False,
-        description="Per-task learning rates are unsupported. Set training.optimizer.lr instead.",
+        description=(
+            "Optional per-task learning rate for this task's head and loss parameters "
+            "(optimizer group LR and OneCycleLR peak; shared backbone/decoder/projection keep training.optimizer.lr)."
+        ),
     )
     head: HeadConfig | None = Field(default=None, description="Optional task head override.")
     loss: ComponentConfig | dict[str, LossTermConfig] | None = Field(
@@ -270,12 +273,26 @@ class SchedulerConfig(ComponentConfig):
 
     interval: Literal["epoch", "step"] = Field(
         default="epoch",
-        description="Scheduler step frequency ('epoch' or 'step').",
+        description="Scheduler step interval ('epoch' or 'step').",
+    )
+    frequency: StrictInt = Field(
+        default=1,
+        ge=1,
+        description="How many epochs pass between scheduler steps (must be 1 when interval is 'step').",
     )
     monitor: str | None = Field(
         default=None,
         description="Metric name monitored by plateau schedulers (e.g. 'val/loss').",
     )
+
+    @model_validator(mode="after")
+    def _validate_step_frequency(self) -> Self:
+        if self.interval == "step" and self.frequency != 1:
+            raise ValueError(
+                f"Scheduler 'frequency' must be 1 when interval is 'step' (got {self.frequency}); "
+                "use the scheduler's own step parameters instead."
+            )
+        return self
 
 
 class TrainingConfig(ForwardSection):

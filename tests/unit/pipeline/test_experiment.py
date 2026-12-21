@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from mlfw.config import ComponentConfig, HeadConfig, MetricConfig, format_config_yaml, load_config
+from mlfw.config import ComponentConfig, HeadConfig, MetricConfig, SchedulerConfig, format_config_yaml, load_config
 from mlfw.core import Category, ComponentCatalog, ConfigError, DataError
 from mlfw.models import LinearHead
 from mlfw.pipeline import load_builtin_packages, run_experiment
@@ -111,13 +111,15 @@ def test_failed_retry_preserves_config_and_checkpoint(tmp_path: Path) -> None:
     assert load_config(saved_config).training.optimizer.extra_kwargs()["lr"] == 0.05
 
     config.training.optimizer = ComponentConfig(target="SGD", lr=0.1)
-    config.tasks["label"].lr = 0.1
-    with pytest.raises(ConfigError, match="per-task learning rates"):
+    config.tasks["label"].lr = 0.2
+    config.training.scheduler = SchedulerConfig(target="OneCycleLR", interval="step", max_lr=0.1)
+    with pytest.raises(ConfigError, match=r"training\.scheduler\.max_lr conflicts with tasks\.label\.lr"):
         run_experiment(config)
     assert saved_config.read_bytes() == original
     assert run_log.read_bytes() == original_log
 
     config.tasks["label"].lr = None
+    config.training.scheduler = None
     config.data.source = ComponentConfig(target="table", path=tmp_path / "missing.csv")
     with pytest.raises(DataError, match="does not exist"):
         run_experiment(config)

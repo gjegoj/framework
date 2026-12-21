@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
+from functools import partial
 from typing import Any, cast
 
 import lightning
 from torch import Tensor, nn
-from torch.optim import Optimizer
-from torch.optim.optimizer import ParamsT
 
 from mlfw.core import Batch, ConfigError, ModelOutput, Stage
 from mlfw.tasks import Task
 from mlfw.training.logger import publish_epoch
 from mlfw.training.metrics import TaskMetricGroups, build_stage_metrics
+from mlfw.training.optimization import (
+    OptimizerFactory,
+    SchedulerFactory,
+    build_parameter_groups,
+    training_duration,
+)
 
 
 class TrainingModule(lightning.LightningModule):
@@ -27,8 +32,8 @@ class TrainingModule(lightning.LightningModule):
         *,
         model: nn.Module,
         tasks: Mapping[str, Task],
-        optimizer_factory: Callable[[ParamsT], Optimizer],
-        scheduler_factory: Callable[[Optimizer], Any] | None = None,
+        optimizer_factory: OptimizerFactory,
+        scheduler_factory: SchedulerFactory | None = None,
         metrics: Mapping[str, TaskMetricGroups] | None = None,
     ) -> None:
         super().__init__()
@@ -41,6 +46,9 @@ class TrainingModule(lightning.LightningModule):
             self.tasks = nn.ModuleDict(tasks)
         except KeyError as exc:
             raise ConfigError(f"Invalid task name: {exc}") from exc
+
+        # Validate parameter ownership before training starts; groups are rebuilt live in configure_optimizers.
+        build_parameter_groups(self.model, tasks)
 
         self.metrics = build_stage_metrics(tasks, metrics or {})
         # Keep the flat registration order for persistent TorchMetrics state in checkpoints.
@@ -101,7 +109,11 @@ class TrainingModule(lightning.LightningModule):
         self._log_epoch_metrics(Stage.TEST)
 
     def configure_optimizers(self) -> Any:
-        optimizer = self.optimizer_factory(self.parameters())
+        tasks = {name: cast(Task, module) for name, module in self.tasks.items()}
+        optimizer = self.optimizer_factory(build_parameter_groups(self.model, tasks))
         if self.scheduler_factory is None:
             return optimizer
-        return {"optimizer": optimizer, "lr_scheduler": self.scheduler_factory(optimizer)}
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": self.scheduler_factory(optimizer, partial(training_duration, self._trainer)),
+        }

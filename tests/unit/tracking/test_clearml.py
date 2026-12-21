@@ -172,6 +172,14 @@ def test_scalar_identity_survives_rendering(sdk: Mock, caplog: pytest.LogCapture
     tracker.log_scalar("val/age/mse", 2 / 3, step=6)
     tracker.log_scalar("test/id/verification/threshold", 0.8, step=8)
     tracker.log_scalar("lr-SGD", 0.1, step=0)
+    tracker.log_scalar("lr", 0.05, step=0)
+    tracker.log_scalar("lr/shared", 0.001, step=1)
+    tracker.log_scalar("lr/breed", 0.01, step=1)
+    tracker.log_scalar("lr-AdamW/shared", 0.001, step=2)
+    tracker.log_scalar("lr-AdamW/breed", 0.01, step=2)
+    tracker.log_scalar("lr/shared-momentum", 0.95, step=1)
+    tracker.log_scalar("lr/shared-weight_decay", 0.01, step=1)
+    tracker.log_scalar("custom/key", 3.5, step=1)
     reporter = sdk.init.return_value.get_logger.return_value
     assert reporter.report_scalar.call_args_list == [
         call(title="val/label/f1", series="red", value=1.0, iteration=6),
@@ -179,6 +187,14 @@ def test_scalar_identity_survives_rendering(sdk: Mock, caplog: pytest.LogCapture
         call(title="age/mse", series="val", value=2 / 3, iteration=6),
         call(title="id/verification/threshold", series="test", value=0.8, iteration=8),
         call(title="lr-SGD", series="value", value=0.1, iteration=0),
+        call(title="lr", series="value", value=0.05, iteration=0),
+        call(title="lr", series="shared", value=0.001, iteration=1),
+        call(title="lr", series="breed", value=0.01, iteration=1),
+        call(title="lr-AdamW", series="shared", value=0.001, iteration=2),
+        call(title="lr-AdamW", series="breed", value=0.01, iteration=2),
+        call(title="lr/shared-momentum", series="value", value=0.95, iteration=1),
+        call(title="lr/shared-weight_decay", series="value", value=0.01, iteration=1),
+        call(title="custom/key", series="value", value=3.5, iteration=1),
     ]
     assert all(text in caplog.text for text in ["task-id", "val/age/pearson", "nan", "6"])
 

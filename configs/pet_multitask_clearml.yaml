@@ -146,7 +146,7 @@ tasks:
 
 training:
   optimizer: { _target_: AdamW, lr: "${vars.lr}", weight_decay: 0.01 }
-  scheduler: { _target_: CosineAnnealingLR, T_max: "${vars.epochs}", interval: epoch }
+  scheduler: { _target_: CosineAnnealingLR, interval: epoch }
   max_epochs: "${vars.epochs}"
   accelerator: auto
   devices: auto
@@ -161,7 +161,6 @@ callbacks:
     mode: min
   lr_monitor:
     _target_: LearningRateMonitor
-    logging_interval: epoch
 
 tracking:
   clearml:

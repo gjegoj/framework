@@ -94,6 +94,8 @@ class ClearMLTracker(ExperimentTracker):
             title, series = class_series
         elif separator and stage in Stage:
             title, series = path, stage
+        elif separator and stage.startswith("lr") and not path.endswith(("-momentum", "-weight_decay")):
+            title, series = stage, path
         else:
             title, series = key, "value"
         self._active_task.get_logger().report_scalar(title=title, series=series, value=value, iteration=step)

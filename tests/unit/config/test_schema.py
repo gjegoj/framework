@@ -166,14 +166,48 @@ def test_target_is_a_valid_loss_term_name_and_python_configs_round_trip(write_ya
     assert ExperimentConfig.model_validate(config.model_dump()) == config
 
 
-@pytest.mark.parametrize("interval", ["epoch", "step"])
-def test_scheduler_config_accepts_valid_intervals(interval: str) -> None:
+@pytest.mark.parametrize(("interval", "frequency"), [("epoch", 2), ("step", 1)])
+def test_scheduler_config_accepts_valid_intervals(interval: str, frequency: int) -> None:
     cfg = SchedulerConfig.model_validate(
-        {"_target_": "CosineAnnealingLR", "T_max": 10, "interval": interval, "monitor": "val/loss"},
+        {
+            "_target_": "CosineAnnealingLR",
+            "T_max": 10,
+            "interval": interval,
+            "frequency": frequency,
+            "monitor": "val/loss",
+        },
     )
     assert cfg.interval == interval
+    assert cfg.frequency == frequency
     assert cfg.monitor == "val/loss"
     assert cfg.extra_kwargs() == {"T_max": 10}
+
+
+def test_scheduler_config_defaults_and_training_scheduler_opt_in() -> None:
+    cfg = SchedulerConfig.model_validate({"_target_": "CosineAnnealingLR"})
+    assert cfg.interval == "epoch"
+    assert cfg.frequency == 1
+    assert cfg.monitor is None
+    assert TrainingConfig.model_validate({"optimizer": {"_target_": "AdamW"}}).scheduler is None
+    assert TrainingConfig.model_validate({"optimizer": {"_target_": "AdamW"}, "scheduler": None}).scheduler is None
+
+
+@pytest.mark.parametrize("bad_frequency", [0, -1, True, False, 1.5, "2"])
+def test_scheduler_config_rejects_invalid_frequency(bad_frequency: object) -> None:
+    with pytest.raises(ValidationError, match="frequency"):
+        SchedulerConfig.model_validate({"_target_": "StepLR", "step_size": 1, "frequency": bad_frequency})
+
+
+@pytest.mark.parametrize("bad_lr", [0.0, -0.01, float("nan"), float("inf"), True, False, "0.01"])
+def test_task_config_rejects_invalid_lr(bad_lr: object) -> None:
+    with pytest.raises(ValidationError, match="lr"):
+        TaskConfig.model_validate({"_target_": "classification", "lr": bad_lr})
+
+
+def test_task_config_accepts_positive_lr() -> None:
+    task = TaskConfig.model_validate({"_target_": "classification", "lr": 1e-3})
+    assert task.lr == pytest.approx(1e-3)
+    assert "lr" not in task.extra_kwargs()
 
 
 @pytest.mark.parametrize("bad_interval", ["batch", "invalid", ""])
@@ -432,3 +466,11 @@ def test_model_rejects_removed_input_keys_with_migration_hint(key: str, value: s
         setattr(model, key, value)
     assert model.inputs == "photo"
     assert model.extra_kwargs() == {"model_name": "resnet18"}
+
+
+def test_scheduler_config_rejects_step_frequency_above_one() -> None:
+    epoch_sched = SchedulerConfig.model_validate({"_target_": "StepLR", "interval": "epoch", "frequency": 2})
+    assert epoch_sched.frequency == 2
+
+    with pytest.raises(ValidationError, match="frequency"):
+        SchedulerConfig.model_validate({"_target_": "StepLR", "interval": "step", "frequency": 2})

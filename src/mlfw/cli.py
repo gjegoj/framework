@@ -25,6 +25,7 @@ from mlfw.pipeline import (
     global_rank,
     load_builtin_packages,
     run_experiment,
+    scheduler_param_sources,
     validate_experiment,
 )
 
@@ -94,7 +95,9 @@ def _render_component_list(catalog: ComponentCatalog, category: str | None, cons
 def _render_component_inspect(catalog: ComponentCatalog, category: str, name: str, console: Console) -> None:
     _require_category(catalog, category)
     registry = catalog.lookup(category)
-    summary = inspect_callable(registry.get(name))
+    target = registry.get(name)
+    summary = inspect_callable(target)
+    derived_sources = scheduler_param_sources(target) if category == Category.SCHEDULERS else {}
 
     table = Table(title=f"{category}.{name}", border_style=Palette.MUTED)
     table.add_column("Parameter", style=Palette.ACCENT)
@@ -109,6 +112,8 @@ def _render_component_inspect(catalog: ComponentCatalog, category: str, name: st
             default = repr(TaskConfig.model_fields["weight"].default)
         elif parameter.name in FRAMEWORK_KWARGS.get(category, ()):
             default = "<framework>"
+        elif parameter.name in derived_sources:
+            default = f"<from {derived_sources[parameter.name]}>"
         elif category in (Category.LOSSES, Category.METRICS) and parameter.name in registry.injected_params:
             default = "<from task>" if parameter.required else f"<from task> or {default}"
         table.add_row(parameter.name, escape(parameter.type_repr), escape(default))

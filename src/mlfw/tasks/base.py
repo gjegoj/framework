@@ -48,6 +48,7 @@ class Task(nn.Module, ABC):
         if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
             raise ConfigError(f"{self._context}: weight must be a finite nonnegative number, got {weight!r}.")
         self.weight = weight
+        self.lr: float | None = None
         self.loss: nn.Module | None = None
 
     @property

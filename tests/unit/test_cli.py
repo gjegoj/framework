@@ -85,7 +85,6 @@ def test_cli_validate_rejects_invalid_schema(
 @pytest.mark.parametrize(
     "override",
     [
-        "tasks.label.lr=0.1",
         "training.precision=16-true",
         "training.max_epoch=7",
         "data.loader.num_worker=2",
@@ -184,6 +183,11 @@ def test_cli_inspect_native_albumentations_transform() -> None:
     [
         ("targets", "label", "name", "<framework>"),
         ("optimizers", "SGD", "params", "<framework>"),
+        ("schedulers", "OneCycleLR", "max_lr", "<from optimizer>"),
+        ("schedulers", "OneCycleLR", "total_steps", "<from training>"),
+        ("schedulers", "CosineAnnealingLR", "T_max", "<from training>"),
+        ("schedulers", "warmup_cosine", "T_max", "<from training>"),
+        ("schedulers", "CyclicLR", "max_lr", "<required>"),
         ("metrics", "MulticlassAccuracy", "num_classes", "<from task>"),
         ("heads", "linear", "in_features", "<inferred>"),
         ("tasks", "classification", "weight", "1.0"),
@@ -196,6 +200,14 @@ def test_inspect_distinguishes_framework_arguments_from_user_options(
     assert result.exit_code == 0
     row = next(line for line in result.stdout.splitlines() if line.startswith(f"│ {parameter} "))
     assert source in row
+
+
+def test_inspect_warmup_cosine_explains_warmup_choice() -> None:
+    result = runner.invoke(app, ["inspect", "schedulers", "warmup_cosine"], env={"COLUMNS": "140"})
+    assert result.exit_code == 0
+    assert "warmup_iters" in result.stdout
+    assert "warmup_ratio" in result.stdout
+    assert "choose warmup_iters or warmup_ratio" in result.stdout
 
 
 def test_inspect_preserves_metric_choices_and_optional_types() -> None:
@@ -214,7 +226,7 @@ def test_cli_schema_writes_json_file(isolated_cli: typer.Typer, tmp_path: Path) 
     assert "tasks" in written["properties"]
     assert "training" in written["properties"]
     description = written["$defs"]["TaskConfig"]["properties"]["lr"]["description"]
-    assert "unsupported" in description.lower()
+    assert "per-task learning rate" in description.lower()
     assert "training.optimizer.lr" in description
 
 

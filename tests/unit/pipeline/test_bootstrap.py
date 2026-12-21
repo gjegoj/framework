@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from mlfw.config import ComponentConfig, inspect_callable, instantiate, load_config, validate_experiment_components
+from mlfw.config import ComponentConfig, inspect_callable, instantiate, load_config
 from mlfw.core import Category, ComponentCatalog, Registry, RegistryError
-from mlfw.pipeline.bootstrap import load_builtin_packages
+from mlfw.pipeline import load_builtin_packages, validate_experiment
 
 
 def test_standalone_registry_keeps_its_inputs_after_bootstrap() -> None:
@@ -123,7 +123,7 @@ def test_shipped_configs_load_and_validate_against_builtin_catalog() -> None:
     catalog = ComponentCatalog()
     load_builtin_packages(catalog)
     for config_path in config_files:
-        validate_experiment_components(load_config(config_path), catalog)
+        validate_experiment(load_config(config_path), catalog=catalog)
 
 
 def test_classification_recipe_follows_run_name_and_replaces_optimizer() -> None:

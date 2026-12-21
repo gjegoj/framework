@@ -196,7 +196,7 @@ def test_stage_steps_update_only_their_own_metrics_and_epoch_end_logs_and_resets
 
 
 def test_configure_optimizers_uses_native_optimizer_and_scheduler() -> None:
-    def scheduler_factory(optimizer: torch.optim.Optimizer) -> dict[str, object]:
+    def scheduler_factory(optimizer: torch.optim.Optimizer, _duration: object) -> dict[str, object]:
         return {
             "scheduler": torch.optim.lr_scheduler.StepLR(optimizer, step_size=1),
             "interval": "step",

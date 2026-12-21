@@ -5,14 +5,12 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Mapping, Sequence, Sized
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import lightning
 import torch
-from lightning.pytorch.callbacks import Callback
+from lightning.pytorch.callbacks import Callback, LearningRateMonitor
 from torch import nn
-from torch.optim import Optimizer
-from torch.optim.optimizer import ParamsT
 from torch.utils.data import DataLoader
 
 from mlfw.config import (
@@ -22,6 +20,7 @@ from mlfw.config import (
     MetricConfig,
     TaskConfig,
     instantiate,
+    resolve_callable,
     validate_experiment_components,
 )
 from mlfw.core import (
@@ -46,6 +45,12 @@ from mlfw.metrics.results import is_native_plot, validate_curve_options
 from mlfw.models import FeatureKey, Head, ImageModel, Model
 from mlfw.models.registry import HEAD_PARAMS, PROJECTION_PARAMS
 from mlfw.pipeline.bootstrap import load_builtin_packages
+from mlfw.pipeline.optimization import (
+    build_optimization,
+    missing_scheduler_params,
+    resolve_scheduler,
+    validate_scheduler,
+)
 from mlfw.tasks import Task
 from mlfw.tasks.registry import TASK_PARAMS
 from mlfw.training import TrainingData, TrainingModule
@@ -63,6 +68,18 @@ FRAMEWORK_KWARGS: Mapping[str, tuple[str, ...]] = {
 }
 
 
+def _validate_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> None:
+    if config.tracking:
+        return
+    callback_registry = catalog.lookup(Category.CALLBACKS)
+    for name, callback in config.callbacks.items():
+        callback_target = resolve_callable(callback, callback_registry)
+        if isinstance(callback_target, type) and issubclass(callback_target, LearningRateMonitor):
+            raise ConfigError(
+                f"callbacks.{name} ({callback.target}) requires tracking. Configure a tracker or remove it."
+            )
+
+
 @dataclass(slots=True)
 class BuiltExperiment:
     """Concrete objects assembled for one experiment run."""
@@ -74,9 +91,6 @@ class BuiltExperiment:
 
 
 def _reject_unsupported(config: ExperimentConfig) -> None:
-    for name, task in config.tasks.items():
-        if task.lr is not None:
-            raise ConfigError(f"tasks.{name}.lr: per-task learning rates are not supported. Use training.optimizer.")
     precision = config.training.extra_kwargs().get("precision")
     if not isinstance(precision, bool) and precision in {"16-true", "bf16-true", "64-true", "64", 64}:
         raise ConfigError(
@@ -95,7 +109,18 @@ def validate_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog |
     _reject_unsupported(config)
     if catalog is None:
         catalog = load_builtin_packages()
-    validate_experiment_components(config, catalog, injected_by_category=FRAMEWORK_KWARGS)
+    scheduler_target = (
+        resolve_scheduler(config.training.scheduler, catalog) if config.training.scheduler is not None else None
+    )
+    injected = dict(FRAMEWORK_KWARGS)
+    if config.training.scheduler is not None and scheduler_target is not None:
+        derived = missing_scheduler_params(scheduler_target, config.training.scheduler.extra_kwargs())
+        if derived:
+            injected[Category.SCHEDULERS] = (*SCHEDULER_PARAMS, *derived)
+    validate_experiment_components(config, catalog, injected_by_category=injected)
+    _validate_callbacks(config, catalog)
+    if scheduler_target is not None:
+        validate_scheduler(config, scheduler_target)
     for section, constructor, options in (
         ("data.loader", DataLoader, config.data.loader.dataloader_kwargs()),
         ("training", lightning.Trainer, config.training.trainer_kwargs()),
@@ -340,6 +365,7 @@ def _build_tasks(
         if task_config.loss is not None:
             loss = _build_task_loss(task_config.loss, catalog, task_name=task_name, loss_kwargs=task.loss_kwargs())
         task.set_loss(loss)
+        task.lr = task_config.lr
         if getattr(task.loss, "uses_in_batch_negatives", False):
             _validate_in_batch_negatives(config, prepared)
         tasks[task_name] = task
@@ -465,32 +491,6 @@ def _build_model(
     return model
 
 
-def _build_optimization(
-    config: ExperimentConfig,
-    catalog: ComponentCatalog,
-) -> tuple[Callable[[ParamsT], Optimizer], Callable[[Optimizer], Any] | None]:
-    def optimizer_factory(params: ParamsT) -> Optimizer:
-        return cast(
-            Optimizer,
-            instantiate(config.training.optimizer, catalog.lookup(Category.OPTIMIZERS), params=params),
-        )
-
-    scheduler_config = config.training.scheduler
-    if scheduler_config is None:
-        return optimizer_factory, None
-
-    def scheduler_factory(optimizer: Optimizer) -> dict[str, Any]:
-        policy: dict[str, Any] = {
-            "scheduler": instantiate(scheduler_config, catalog.lookup(Category.SCHEDULERS), optimizer=optimizer),
-            "interval": scheduler_config.interval,
-        }
-        if scheduler_config.monitor is not None:
-            policy["monitor"] = scheduler_config.monitor
-        return policy
-
-    return optimizer_factory, scheduler_factory
-
-
 def _build_trackers(config: ExperimentConfig, catalog: ComponentCatalog) -> dict[str, ExperimentTracker]:
     trackers = {}
     registry = catalog.lookup(Category.TRACKING)
@@ -544,7 +544,7 @@ def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) ->
     )
     model = _build_model(config, catalog, data, task_outputs, views)
     _validate_head_loss_pairs(model, tasks)
-    optimizer_factory, scheduler_factory = _build_optimization(config, catalog)
+    optimizer_factory, scheduler_factory = build_optimization(config, catalog)
 
     training_module = TrainingModule(
         model=model,

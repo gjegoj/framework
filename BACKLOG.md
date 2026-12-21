@@ -142,3 +142,17 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 ### ClearML Reporting for Losses and Metrics (DONE)
 - Report loss and metric series once. Use the original epoch results before reset for labeled confusion
   matrices and ROC and precision-recall curves. Keep scalar monitor keys independent of display names.
+
+## 2026-12-18
+
+### Module-Path Learning Rate Overrides (`decoder`, `projection`, Arbitrary Submodules)
+- **Why:** `tasks.<name>.lr` applies to `model.heads[name]` and `tasks[name].parameters()`, leaving shared modules such as `SmpModel.decoder` or `Model.projection` in the `"shared"` parameter group. When fine-tuning a pretrained encoder with a randomly initialized decoder or projection and a parameterless head, users may need a separate learning rate for those shared submodules.
+- **What's needed:** Design an explicit submodule LR override contract (validated against `model.named_modules()` without silently falling back on typos) once a concrete training workload requires it.
+
+### Automatic `no_weight_decay` Parameter Splitting
+- **Why:** Separating biases, 1D normalization weights, and positional embeddings into `weight_decay=0.0` groups is standard for ViT/ConvNeXt training, while keeping `LearningRateMonitor` charts clean instead of duplicating every LR curve for decayed vs. non-decayed groups.
+- **What's needed:** Add opt-in decay exclusion rules aligned with `timm` conventions and verify interaction with per-task LR groups and `LearningRateMonitor` naming.
+
+### Layer-Wise Learning Rate Decay (LLRD)
+- **Why:** Fine-tuning deep Vision Transformers and ConvNeXt backbones benefits from decaying the learning rate exponentially by layer depth.
+- **What's needed:** Design depth-based parameter grouping per encoder family with explicit decay factor configuration once a concrete fine-tuning experiment needs it.

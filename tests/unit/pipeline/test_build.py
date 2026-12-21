@@ -17,6 +17,7 @@ from mlfw.config import (
     HeadConfig,
     MetricConfig,
     ModelConfig,
+    SchedulerConfig,
     TaskConfig,
     validate_experiment_components,
 )
@@ -37,7 +38,7 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.data import LabelEncoder, TableDataset
-from mlfw.models import LinearHead, Model
+from mlfw.models import Head, LinearHead, Model
 from mlfw.pipeline import bootstrap, load_builtin_packages, validate_experiment
 from mlfw.pipeline.build import build_experiment
 from mlfw.tasks import ClassificationTask
@@ -146,13 +147,10 @@ def test_explicit_arcface_and_default_initialize_the_same_prototypes_and_head(tm
         torch.testing.assert_close(explicit[key], default[key], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("unsupported", ["task_lr", "tracking", "export"])
+@pytest.mark.parametrize("unsupported", ["tracking", "export"])
 def test_build_rejects_unsupported_features_before_fitting(tmp_path: Path, unsupported: str) -> None:
     config = make_config(tmp_path)
-    if unsupported == "task_lr":
-        config.tasks["label"].lr = 0.01
-        match = "per-task learning rates"
-    elif unsupported == "tracking":
+    if unsupported == "tracking":
         config.tracking["backend"] = config.training.optimizer
         match = "tracking"
     else:
@@ -1124,3 +1122,239 @@ def test_micro_mask_curves_reject_broken_threshold_grid(tmp_path: Path, metric: 
     task.metrics["curve"] = MetricConfig(target=metric, average="micro", thresholds=thresholds)
     with pytest.raises(ConfigError, match=r"tasks\.seg\.metrics\.curve.*micro.*thresholds.*macro"):
         build_experiment(config)
+
+
+class _ZeroParamHead(Head):
+    def __init__(self, in_features: int, out_features: int) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+
+    def forward(self, features: Tensor) -> Tensor:
+        return features
+
+
+class _CustomScheduler(torch.optim.lr_scheduler.LRScheduler):
+    def __init__(self, optimizer: torch.optim.Optimizer, total_iters: int = 5, last_epoch: int = -1) -> None:
+        self.total_iters = total_iters
+        super().__init__(optimizer, last_epoch=last_epoch)
+
+    def get_lr(self) -> list[float | Tensor]:
+        return list(self.base_lrs)
+
+
+def test_validate_experiment_derives_supported_schedulers_including_empty_catalog(tmp_path: Path) -> None:
+    for scheduler_dict in (
+        {"_target_": "OneCycleLR", "interval": "step"},
+        {"_target_": "CosineAnnealingLR", "interval": "epoch"},
+        {"_target_": "warmup_cosine", "interval": "step", "warmup_ratio": 0.1},
+    ):
+        config = make_config(tmp_path)
+        config.training.scheduler = SchedulerConfig.model_validate(scheduler_dict)
+        validate_experiment(config)
+
+    # Dotted targets work identically with an empty ComponentCatalog.
+    for dotted_scheduler in (
+        {"_target_": "torch.optim.lr_scheduler.OneCycleLR", "interval": "step"},
+        {"_target_": "torch.optim.lr_scheduler.CosineAnnealingLR", "interval": "epoch"},
+        {"_target_": "mlfw.training.WarmupCosineLR", "interval": "epoch", "warmup_iters": 1},
+    ):
+        config = make_config(tmp_path)
+        config.data.source.target = "mlfw.data.TableSource"
+        config.data.split = ComponentConfig(target="mlfw.data.RandomSplit", val_size=0.25)
+        config.tasks["label"].target = "mlfw.tasks.ClassificationTask"
+        config.tasks["label"].metrics = {}
+        assert config.tasks["label"].target_encoder is not None
+        config.tasks["label"].target_encoder.target = "mlfw.data.LabelEncoder"
+        config.training.optimizer.target = "torch.optim.SGD"
+        config.training.scheduler = SchedulerConfig.model_validate(dotted_scheduler)
+        validate_experiment(config, catalog=ComponentCatalog())
+
+
+def test_validate_experiment_keeps_cyclic_step_and_custom_scheduler_contracts(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.training.scheduler = SchedulerConfig.model_validate({"_target_": "CyclicLR", "base_lr": 1e-4})
+    with pytest.raises(ConfigError, match="max_lr"):
+        validate_experiment(config)
+
+    config.training.scheduler = SchedulerConfig.model_validate({"_target_": "StepLR"})
+    with pytest.raises(ConfigError, match="step_size"):
+        validate_experiment(config)
+
+    # Custom scheduler defaults remain untouched.
+    config.training.scheduler = SchedulerConfig.model_validate({"_target_": f"{__name__}._CustomScheduler"})
+    built = build_experiment(config)
+    configured = built.training_module.configure_optimizers()
+    assert configured["lr_scheduler"]["scheduler"].total_iters == 5
+    assert configured["lr_scheduler"]["name"] == "lr"
+    assert configured["lr_scheduler"]["frequency"] == 1
+
+
+@pytest.mark.parametrize(
+    ("scheduler_dict", "task_lr", "extra_training", "match"),
+    [
+        ({"_target_": "ReduceLROnPlateau"}, None, {}, "nonblank 'monitor'"),
+        ({"_target_": "ReduceLROnPlateau", "monitor": "   "}, None, {}, "nonblank 'monitor'"),
+        ({"_target_": "ReduceLROnPlateau", "monitor": "val/loss", "interval": "step"}, None, {}, "interval: epoch"),
+        (
+            {"_target_": "ReduceLROnPlateau", "monitor": "val/loss"},
+            None,
+            {"limit_val_batches": 0},
+            "validation is disabled",
+        ),
+        (
+            {"_target_": "ReduceLROnPlateau", "monitor": "val/loss"},
+            None,
+            {"limit_val_batches": 0.0},
+            "validation is disabled",
+        ),
+        (
+            {"_target_": "ReduceLROnPlateau", "monitor": "val/loss", "frequency": 1},
+            None,
+            {"check_val_every_n_epoch": 2},
+            "multiple of training.check_val_every_n_epoch=2",
+        ),
+        (
+            {"_target_": "ReduceLROnPlateau", "monitor": "val/loss", "frequency": 3},
+            None,
+            {"check_val_every_n_epoch": 2},
+            "multiple of training.check_val_every_n_epoch=2",
+        ),
+        ({"_target_": "StepLR", "step_size": 1, "monitor": "val/loss"}, None, {}, "does not support 'monitor'"),
+        ({"_target_": "OneCycleLR", "interval": "epoch"}, None, {}, "interval: step"),
+        (
+            {"_target_": "OneCycleLR", "interval": "step", "epochs": 2},
+            None,
+            {},
+            "total_steps, both epochs and steps_per_epoch",
+        ),
+        (
+            {"_target_": "OneCycleLR", "interval": "step", "steps_per_epoch": 5},
+            None,
+            {},
+            "total_steps, both epochs and steps_per_epoch",
+        ),
+        (
+            {"_target_": "OneCycleLR", "interval": "step", "total_steps": 100, "epochs": 2, "steps_per_epoch": 5},
+            None,
+            {},
+            "total_steps, both epochs and steps_per_epoch",
+        ),
+        (
+            {"_target_": "OneCycleLR", "interval": "step", "max_lr": 0.1},
+            0.2,
+            {},
+            r"training\.scheduler\.max_lr conflicts with tasks\.label\.lr",
+        ),
+        (
+            {"_target_": "OneCycleLR", "interval": "step", "max_lr": [0.1, 0.2]},
+            0.2,
+            {},
+            r"training\.scheduler\.max_lr conflicts with tasks\.label\.lr",
+        ),
+        (
+            {"_target_": "CosineAnnealingLR", "interval": "epoch", "frequency": 2},
+            None,
+            {},
+            "requires frequency=1",
+        ),
+        (
+            {"_target_": "warmup_cosine", "interval": "epoch", "warmup_ratio": 0.1, "frequency": 2},
+            None,
+            {},
+            "requires frequency=1",
+        ),
+    ],
+)
+def test_validate_experiment_rejects_invalid_scheduler_policies(
+    tmp_path: Path,
+    scheduler_dict: dict[str, Any],
+    task_lr: float | None,
+    extra_training: dict[str, Any],
+    match: str,
+) -> None:
+    config = make_config(tmp_path)
+    if extra_training:
+        config.training = config.training.model_validate(
+            {**config.training.model_dump(by_alias=True), **extra_training}
+        )
+    config.training.scheduler = SchedulerConfig.model_validate(scheduler_dict)
+    config.tasks["label"].lr = task_lr
+    with pytest.raises(ConfigError, match=match):
+        validate_experiment(config)
+
+
+def test_validate_experiment_accepts_valid_plateau_onecycle_and_explicit_cosine(tmp_path: Path) -> None:
+    for extra_training, scheduler_dict in (
+        ({"check_val_every_n_epoch": 2}, {"_target_": "ReduceLROnPlateau", "monitor": "val/loss", "frequency": 2}),
+        ({"check_val_every_n_epoch": 2}, {"_target_": "ReduceLROnPlateau", "monitor": "val/loss", "frequency": 4}),
+        ({"limit_val_batches": 0}, {"_target_": "ReduceLROnPlateau", "monitor": "train/loss", "frequency": 1}),
+        ({}, {"_target_": "OneCycleLR", "interval": "step"}),
+        ({}, {"_target_": "OneCycleLR", "interval": "step", "total_steps": 10}),
+        ({}, {"_target_": "OneCycleLR", "interval": "step", "epochs": 2, "steps_per_epoch": 5}),
+        ({}, {"_target_": "CosineAnnealingLR", "T_max": 4, "frequency": 2}),
+    ):
+        config = make_config(tmp_path)
+        if extra_training:
+            config.training = config.training.model_validate(
+                {**config.training.model_dump(by_alias=True), **extra_training}
+            )
+        config.training.scheduler = SchedulerConfig.model_validate(scheduler_dict)
+        validate_experiment(config)
+
+
+def test_validate_experiment_rejects_lr_monitor_without_tracking(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.callbacks["lr"] = ComponentConfig(target="LearningRateMonitor")
+    with pytest.raises(ConfigError, match=r"callbacks\.lr.*requires tracking"):
+        validate_experiment(config)
+
+
+def test_build_fails_fast_on_zero_param_task_lr_and_wraps_optimizer_scheduler_errors(tmp_path: Path) -> None:
+    # 0-param task with task.lr fails fast inside build_experiment while shared projection remains trainable
+    config = make_config(tmp_path)
+    config.model.projection = ComponentConfig(target="linear", out_features=2)
+    config.tasks["label"].head = HeadConfig(target=f"{__name__}._ZeroParamHead")
+    config.tasks["label"].lr = 0.01
+    with pytest.raises(ConfigError, match=r"tasks\.label\.lr.*owns no parameters"):
+        build_experiment(config)
+
+    # Adagrad + OneCycleLR wraps raw ValueError as ConfigError
+    opt_config = make_config(tmp_path)
+    opt_config.training.optimizer = ComponentConfig(target="Adagrad", lr=0.01)
+    opt_config.training.scheduler = SchedulerConfig(target="OneCycleLR", interval="step", total_steps=4)
+    built = build_experiment(opt_config)
+    with pytest.raises(ConfigError, match=r"training\.scheduler \(OneCycleLR\)"):
+        built.training_module.configure_optimizers()
+
+    # Negative optimizer lr wraps raw ValueError as ConfigError
+    bad_opt = make_config(tmp_path)
+    bad_opt.training.optimizer = ComponentConfig(target="SGD", lr=-0.1)
+    built_bad = build_experiment(bad_opt)
+    with pytest.raises(ConfigError, match=r"training\.optimizer \(SGD\)"):
+        built_bad.training_module.configure_optimizers()
+
+
+@pytest.mark.parametrize(
+    "scheduler_dict",
+    [
+        {"_target_": "StepLR", "step_size": 2},
+        {"_target_": "ReduceLROnPlateau", "monitor": "val/loss"},
+        {"_target_": "CosineAnnealingLR", "T_max": 10},
+    ],
+)
+def test_explicit_schedulers_configure_optimizers_without_attached_trainer(
+    tmp_path: Path,
+    scheduler_dict: dict[str, Any],
+) -> None:
+    from unittest.mock import PropertyMock, patch
+
+    from mlfw.training import TrainingModule
+
+    config = make_config(tmp_path)
+    config.training.scheduler = SchedulerConfig.model_validate(scheduler_dict)
+    built = build_experiment(config)
+    with patch.object(TrainingModule, "trainer", new_callable=PropertyMock) as trainer_prop:
+        configured = built.training_module.configure_optimizers()
+        assert "scheduler" in configured["lr_scheduler"]
+        trainer_prop.assert_not_called()

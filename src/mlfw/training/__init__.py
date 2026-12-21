@@ -5,12 +5,14 @@ from mlfw.training.logger import TrackerLogger
 from mlfw.training.metrics import TaskMetricGroups
 from mlfw.training.module import TrainingModule
 from mlfw.training.registry import optimizer_registry, scheduler_registry
+from mlfw.training.schedulers import WarmupCosineLR
 
 __all__ = [
     "TaskMetricGroups",
     "TrackerLogger",
     "TrainingData",
     "TrainingModule",
+    "WarmupCosineLR",
     "optimizer_registry",
     "scheduler_registry",
 ]
