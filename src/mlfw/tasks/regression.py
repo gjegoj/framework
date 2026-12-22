@@ -20,6 +20,7 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.losses import BinnedRegressionLoss, HLGaussLoss, as_bin_centers, expected_bin_value, iter_loss_terms
+from mlfw.tasks._export import BinnedExpected, BinnedSoftmax
 from mlfw.tasks.base import Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
@@ -32,6 +33,8 @@ class RegressionTask(Task):
         target_info (TargetInfo): Target metadata from ``ContinuousEncoder``.
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
+
+    export_modes: ClassVar[tuple[str, ...]] = ("raw",)
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
@@ -52,6 +55,10 @@ class RegressionTask(Task):
     def predict(self, output: Tensor) -> Tensor:
         """Return raw continuous predictions ``(B, num_outputs)`` unchanged."""
         return output
+
+    def _export_metadata(self, mode: str) -> dict[str, Any]:
+        del mode
+        return {"semantics": "regression"}
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide ``num_outputs`` to regression TorchMetrics that accept it."""
@@ -94,6 +101,7 @@ class BinnedRegressionTask(Task):
     """
 
     metric_views: ClassVar[tuple[str, ...]] = ("bins",)
+    export_modes: ClassVar[tuple[str, ...]] = ("expected", "softmax", "raw")
     bin_centers: Tensor
 
     def __init__(self, target_info: TargetInfo, num_bins: int, *, weight: float = 1.0) -> None:
@@ -135,6 +143,24 @@ class BinnedRegressionTask(Task):
         self._validate_logits(output)
         logits = output.unflatten(1, (self.num_outputs, self.num_bins))
         return expected_bin_value(logits, self.bin_centers)
+
+    def _export_postprocess(self, mode: str) -> nn.Module | None:
+        if mode == "expected":
+            return BinnedExpected(self.bin_centers, self.num_outputs, self.num_bins)
+        if mode == "softmax":
+            return BinnedSoftmax(self.num_outputs, self.num_bins)
+        return super()._export_postprocess(mode)
+
+    def _export_metadata(self, mode: str) -> dict[str, Any]:
+        if mode == "expected":
+            return {"semantics": "regression"}
+        meta: dict[str, Any] = {
+            "semantics": "binned_regression",
+            "bin_centers": [float(v) for v in self.bin_centers.tolist()],
+        }
+        if mode == "raw" and self.num_outputs > 1:
+            meta["num_outputs"] = self.num_outputs
+        return meta
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide ``num_outputs`` for default regression metrics or ``num_classes`` for ``view='bins'``."""

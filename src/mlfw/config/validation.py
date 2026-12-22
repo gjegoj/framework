@@ -74,13 +74,17 @@ def validate_experiment_components(
     catalog: ComponentCatalog = CATALOG,
     *,
     injected_by_category: Mapping[str, Collection[str]] | None = None,
+    categories: Collection[Category] | None = None,
 ) -> None:
     """Check component signatures using catalog hints and any keywords the caller always passes.
 
     Use `mlfw.pipeline.validate_experiment` for the same checks as the CLI.
     """
     injected_by_category = injected_by_category or {}
+    allowed_categories = set(categories) if categories is not None else None
     for section, category, component in _iter_components(config):
+        if allowed_categories is not None and category not in allowed_categories:
+            continue
         registry = catalog.lookup(category)
         framework_kwargs = injected_by_category.get(category, ())
         for key in component.extra_kwargs():

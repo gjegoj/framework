@@ -14,8 +14,9 @@ from mlfw.core.entities import (
     normalize_input_names,
     normalize_value_range,
 )
-from mlfw.core.errors import ConfigError, DataError, FrameworkError, ModelError, RegistryError
+from mlfw.core.errors import ConfigError, DataError, ExportError, FrameworkError, ModelError, RegistryError
 from mlfw.core.ports import (
+    ArtifactTracker,
     BatchTransform,
     BatchTransformPipeline,
     CheckpointWeights,
@@ -29,10 +30,12 @@ from mlfw.core.ports import (
     TargetEncoder,
 )
 from mlfw.core.registry import CATALOG, ComponentCatalog, Registry, TypeCoercer
-from mlfw.core.taxonomy import Category, Geometry, Layout, Modality, Stage
+from mlfw.core.taxonomy import ArtifactKind, Category, Geometry, Layout, Modality, Stage
 
 __all__ = [
     "CATALOG",
+    "ArtifactKind",
+    "ArtifactTracker",
     "Batch",
     "BatchTransform",
     "BatchTransformPipeline",
@@ -45,6 +48,7 @@ __all__ = [
     "DataSource",
     "DatasetInfo",
     "ExperimentTracker",
+    "ExportError",
     "FrameworkError",
     "Geometry",
     "ImageAligned",

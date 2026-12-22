@@ -19,6 +19,7 @@ _CAPABILITY_PACKAGES: tuple[str, ...] = (
     "mlfw.training",
     "mlfw.tracking",
     "mlfw.callbacks",
+    "mlfw.export",
 )
 
 

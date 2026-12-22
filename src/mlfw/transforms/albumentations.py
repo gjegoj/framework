@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 import torch
-from albumentations import BaseCompose, BasicTransform, Compose
+from albumentations import BaseCompose, BasicTransform, Compose, Normalize, ReplayCompose, Sequential
 from albumentations.core.type_definitions import Targets
 
 from mlfw.core import (
@@ -327,3 +327,59 @@ class AlbumentationsPipeline(ImageTransformPipeline):
         for key, alias in aux_masks:
             aux[key] = transformed[alias]
         return Sample(inputs=inputs, targets=targets, meta=base.meta, aux=aux)
+
+
+_UNCONDITIONAL_COMPOSES = (Compose, Sequential, ReplayCompose)
+
+
+def _collect_normalizations(
+    steps: Sequence[BasicTransform | BaseCompose],
+    *,
+    unconditional: bool,
+) -> list[tuple[Normalize, bool]]:
+    found: list[tuple[Normalize, bool]] = []
+    for step in steps:
+        if isinstance(step, BaseCompose):
+            child_unconditional = (
+                unconditional and type(step) in _UNCONDITIONAL_COMPOSES and float(getattr(step, "p", 1.0)) >= 1.0
+            )
+            found.extend(_collect_normalizations(step.transforms, unconditional=child_unconditional))
+        elif isinstance(step, Normalize):
+            step_unconditional = unconditional and float(getattr(step, "p", 1.0)) >= 1.0
+            found.append((step, step_unconditional))
+    return found
+
+
+def extract_normalization(transforms: Sequence[Any]) -> dict[str, dict[str, Any]]:
+    """Extract per-input standard ``A.Normalize`` stats from resolved evaluation transforms."""
+    found_by_input: dict[str, list[tuple[Normalize, bool]]] = {}
+    for transform in transforms:
+        if not isinstance(transform, AlbumentationsPipeline) or transform.inputs is None:
+            continue
+        found = _collect_normalizations(transform.steps, unconditional=float(transform._compose.p) >= 1.0)
+        if not found:
+            continue
+        for input_name in transform.inputs:
+            found_by_input.setdefault(input_name, []).extend(found)
+
+    result: dict[str, dict[str, Any]] = {}
+    for input_name, entries in found_by_input.items():
+        if len(entries) > 1:
+            log.warning(
+                "Input '%s' has multiple normalization transforms; omitting normalization from manifest.",
+                input_name,
+            )
+            continue
+        step, is_unconditional = entries[0]
+        if (
+            not is_unconditional
+            or getattr(step, "normalization", "standard") != "standard"
+            or step.mean is None
+            or step.std is None
+            or step.max_pixel_value is None
+        ):
+            continue
+        mean = [float(step.mean)] if isinstance(step.mean, (int, float)) else [float(v) for v in step.mean]
+        std = [float(step.std)] if isinstance(step.std, (int, float)) else [float(v) for v in step.std]
+        result[input_name] = {"mean": mean, "std": std, "max_pixel_value": float(step.max_pixel_value)}
+    return result

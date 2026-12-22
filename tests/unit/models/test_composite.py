@@ -634,3 +634,43 @@ def test_named_fp16_inputs_keep_dtype_when_stacked_under_bfloat16_autocast() -> 
     with torch.autocast("cpu", dtype=torch.bfloat16):
         predictions = model(inputs).outputs["task"]
     torch.testing.assert_close(predictions, torch.tensor([[[1.0], [0.0]], [[1.0], [0.0]]], dtype=torch.bfloat16))
+
+
+def test_image_model_forward_images_preserves_grouping_and_runs_projection_and_hooks() -> None:
+    class _HookedImageModel(ImageModel):
+        feature_info: Mapping[str, TensorInfo] = {"pooled": TensorInfo(Layout.GLOBAL, 2)}
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.scale = nn.Linear(2, 2)
+
+        def encode_images(self, images: Tensor) -> dict[str, Tensor]:
+            return {"pooled": self.scale(images.mean(dim=(-2, -1)))}
+
+    model = _HookedImageModel().eval()
+    projection = nn.Linear(2, 3)
+    model.configure_features({"scaled": "scale"}, projection=projection)
+    model.add_head("emb", "embedding", LinearHead(3, 4))
+    model.add_head("aux", "scaled", LinearHead(2, 1))
+    model.resolve_inputs(_images("anchor", "positive"), inputs=("anchor", "positive"))
+
+    images = torch.randn(2, 2, 4, 4)
+    selected = model.forward_images(images, heads=["emb"])
+    assert list(selected) == ["emb"]
+    assert selected["emb"].shape == (2, 4)
+    assert model.inputs == ("anchor", "positive")
+    assert model.views == 1
+
+    single = _HookedImageModel().eval()
+    single.load_state_dict(model.state_dict(), strict=False)
+    single.configure_features({"scaled": "scale"}, projection=projection)
+    single.add_head("emb", "embedding", LinearHead(3, 4))
+    single.add_head("aux", "scaled", LinearHead(2, 1))
+    single.heads.load_state_dict(model.heads.state_dict())
+    expected = single({"image": images}).outputs
+    actual = model.forward_images(images)
+    for key in ("emb", "aux"):
+        torch.testing.assert_close(actual[key], expected[key])
+
+    with pytest.raises(ModelError, match=r"\[B, C, H, W\]"):
+        model.forward_images(torch.randn(2, 2, 2, 4, 4))

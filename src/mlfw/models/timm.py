@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import timm
 from timm.layers import SelectAdaptivePool2d
@@ -14,7 +14,7 @@ from torch import Tensor
 from mlfw.core import ConfigError, Layout, ModelError, TensorInfo
 from mlfw.models.base import FeatureKey, ImageModel
 from mlfw.models.registry import model_registry
-from mlfw.models.weights import load_backbone_weights
+from mlfw.models.weights import load_weights
 
 
 def _has_spatial_unpooled(encoder: Any) -> bool:
@@ -49,6 +49,11 @@ def _classifier_prefixes(encoder: Any) -> tuple[str, ...]:
 class TimmModel(ImageModel):
     """Expose the native timm feature tensor and its headless pooled prediction."""
 
+    initial_weight_overrides: ClassVar[Mapping[str, Any]] = {
+        "pretrained": False,
+        "checkpoint_path": None,
+    }
+
     def __init__(
         self,
         model_name: str,
@@ -77,7 +82,7 @@ class TimmModel(ImageModel):
         if not isinstance(channels, int) or channels < 1:
             raise ConfigError(f"timm model '{model_name}' must expose a positive integer num_features.")
         if checkpoint_path is not None:
-            load_backbone_weights(
+            load_weights(
                 self.encoder,
                 checkpoint_path,
                 strip_prefixes=("encoder.",),

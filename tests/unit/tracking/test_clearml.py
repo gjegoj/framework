@@ -3,6 +3,7 @@
 import math
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -277,3 +278,176 @@ def test_clearml_renders_supplied_axes_and_preserves_rows(sdk: Mock) -> None:
         step=3,
     )
     assert reporter.report_confusion_matrix.call_args.kwargs["extra_layout"] is None
+
+
+def test_clearml_validates_artifact_options_and_forwards_output_uri(sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLTracker
+
+    invalid_cases: tuple[dict[str, Any], ...] = (
+        {"upload_exports": "yes"},
+        {"upload_checkpoints": 1},
+        {"output_uri": "   "},
+        {"output_uri": 123},
+    )
+    for kwargs in invalid_cases:
+        with pytest.raises(ConfigError):
+            ClearMLTracker("colors", "trial", **kwargs)
+
+    tracker = ClearMLTracker("colors", "trial", output_uri="s3://bucket/runs")
+    tracker.start({"lr": 0.1})
+    assert sdk.init.call_args.kwargs["output_uri"] == "s3://bucket/runs"
+    tracker.finish(failed=False)
+
+
+def test_clearml_log_artifact_respects_flags_sidecars_and_upload_failures(tmp_path: Path, sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLTracker
+
+    task = sdk.init.return_value
+    task.upload_artifact.return_value = True
+
+    cfg = tmp_path / "config.yaml"
+    ckpt = tmp_path / "best.ckpt"
+    onnx_file = tmp_path / "model.onnx"
+    sidecar = tmp_path / "model.onnx.data"
+    for path in (cfg, ckpt, onnx_file, sidecar):
+        path.write_text("x", encoding="utf-8")
+
+    # Defaults: config + exports uploaded, checkpoints skipped.
+    tracker = ClearMLTracker("colors", "trial")
+    tracker.start({"lr": 0.1})
+    tracker.log_artifact(cfg, kind="config")
+    tracker.log_artifact(ckpt, kind="checkpoint")
+    tracker.log_artifact(onnx_file, sidecars=(sidecar,), kind="export")
+    task.connect_configuration.assert_called_once_with(cfg, name="config.yaml", ignore_remote_overrides=True)
+    assert task.upload_artifact.call_args_list == [
+        call(name="config.yaml", artifact_object=cfg, wait_on_upload=True),
+        call(name="model.onnx", artifact_object=onnx_file, wait_on_upload=True),
+        call(name="model.onnx.data", artifact_object=sidecar, wait_on_upload=True),
+    ]
+    tracker.finish(failed=False)
+
+    # Disabling upload_exports and enabling upload_checkpoints flips which files upload.
+    task.reset_mock()
+    sdk.current_task.return_value = None
+    tracker2 = ClearMLTracker("colors", "trial", upload_exports=False, upload_checkpoints=True)
+    tracker2.start({"lr": 0.1})
+    tracker2.log_artifact(ckpt, kind="checkpoint")
+    tracker2.log_artifact(onnx_file, sidecars=(sidecar,), kind="export")
+    assert task.upload_artifact.call_args_list == [
+        call(name="best.ckpt", artifact_object=ckpt, wait_on_upload=True),
+    ]
+
+    # Declined or raising uploads surface errors so TrackerLogger can isolate and mark the destination failed.
+    task.upload_artifact.reset_mock()
+    task.upload_artifact.return_value = False
+    with pytest.raises(FrameworkError, match="declined upload"):
+        tracker2.log_artifact(onnx_file, sidecars=(sidecar,), kind="config")
+    assert task.upload_artifact.call_count == 1
+
+    task.upload_artifact.reset_mock()
+    task.upload_artifact.side_effect = RuntimeError("network down")
+    with pytest.raises(RuntimeError, match="network down"):
+        tracker2.log_artifact(onnx_file, sidecars=(sidecar,), kind="config")
+    assert task.upload_artifact.call_count == 1
+    tracker2.finish(failed=True)
+
+
+def test_run_experiment_uploads_config_manifest_and_exported_files_to_clearml(tmp_path: Path, sdk: Mock) -> None:
+    task = sdk.init.return_value
+    task.upload_artifact.return_value = True
+
+    config = make_config(tmp_path)
+    config.callbacks["checkpoint"] = ComponentConfig(
+        target="ModelCheckpoint",
+        dirpath=str(config.run.output_dir / "checkpoints"),
+        filename="best",
+        monitor="val/loss",
+    )
+    config.tracking["clearml"] = ComponentConfig(
+        target="clearml",
+        project_name="colors",
+        task_name="export-run",
+        upload_checkpoints=True,
+    )
+    config.export["onnx"] = ComponentConfig(target="onnx", opset=18, external_data=True)
+
+    run_experiment(config)
+    uploaded_names = [entry.kwargs["name"] for entry in task.upload_artifact.call_args_list]
+    assert uploaded_names == ["config.yaml", "best.ckpt", "model.onnx", "model.onnx.data", "model.json"]
+    # All artifact uploads must happen before finish() flushes and closes the task.
+    call_names = [entry[0] for entry in task.method_calls]
+    last_upload = max(idx for idx, name in enumerate(call_names) if name == "upload_artifact")
+    first_flush = next(idx for idx, name in enumerate(call_names) if name == "flush")
+    assert last_upload < first_flush
+
+
+def test_run_experiment_isolates_artifact_upload_failure_and_keeps_local_exports(
+    tmp_path: Path,
+    sdk: Mock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    task = sdk.init.return_value
+
+    def fail_on_sidecar(*, name: str, artifact_object: Any, wait_on_upload: bool) -> bool:
+        del artifact_object, wait_on_upload
+        if name == "model.onnx.data":
+            raise RuntimeError("storage quota exceeded")
+        return True
+
+    task.upload_artifact.side_effect = fail_on_sidecar
+
+    config = make_config(tmp_path)
+    config.tracking["clearml"] = ComponentConfig(
+        target="clearml",
+        project_name="colors",
+        task_name="failing-upload",
+    )
+    config.export["onnx"] = ComponentConfig(target="onnx", opset=18, external_data=True)
+
+    with caplog.at_level("WARNING", logger="mlfw.training.logger"):
+        result = run_experiment(config)
+
+    assert "onnx" in result.exported
+    assert "storage quota exceeded" in caplog.text
+
+    # Local export bundle must stay completely intact, while ClearML skips manifest upload and completes.
+    export_dir = config.run.output_dir / "export"
+    assert (export_dir / "model.onnx").is_file()
+    assert (export_dir / "model.onnx.data").is_file()
+    assert (export_dir / "model.json").is_file()
+
+    uploaded_names = [entry.kwargs["name"] for entry in task.upload_artifact.call_args_list]
+    assert "model.json" not in uploaded_names
+    task.mark_failed.assert_not_called()
+    task.mark_completed.assert_called_once()
+
+
+def test_failed_config_upload_warns_without_silencing_metrics(
+    tmp_path: Path,
+    sdk: Mock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    task = sdk.init.return_value
+
+    def fail_on_config(*, name: str, artifact_object: Any, wait_on_upload: bool) -> bool:
+        del artifact_object, wait_on_upload
+        if name == "config.yaml":
+            raise RuntimeError("config upload rejected")
+        return True
+
+    task.upload_artifact.side_effect = fail_on_config
+
+    config = make_config(tmp_path)
+    config.tracking["clearml"] = ComponentConfig(
+        target="clearml",
+        project_name="colors",
+        task_name="config-upload-warn",
+    )
+
+    with caplog.at_level("WARNING", logger="mlfw.training.logger"):
+        run_experiment(config)
+
+    assert "config upload rejected" in caplog.text
+    assert task.get_logger.return_value.report_scalar.call_count > 0
+    task.mark_failed.assert_not_called()
+    task.mark_completed.assert_called_once()

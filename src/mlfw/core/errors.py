@@ -31,3 +31,9 @@ class ModelError(FrameworkError, RuntimeError):
     """Raised on model assembly or forward tensor contract violations."""
 
     label: ClassVar[str] = "Model error"
+
+
+class ExportError(FrameworkError, RuntimeError):
+    """Raised when model export or numerical parity verification fails."""
+
+    label: ClassVar[str] = "Export error"

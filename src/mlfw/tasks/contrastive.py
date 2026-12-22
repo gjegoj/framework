@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Any, ClassVar
+
 import torch
 from torch import Tensor, nn
 
 from mlfw.core import Batch, ConfigError, DataError, Layout, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.losses import ContrastiveLoss
+from mlfw.tasks._export import L2Normalize
 from mlfw.tasks.base import Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
@@ -21,6 +24,7 @@ class ContrastiveTask(Task):
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
+    export_modes: ClassVar[tuple[str, ...]] = ("raw", "normalize")
     loss: ContrastiveLoss | None
 
     def __init__(self, target_info: TargetInfo, embedding_dim: int, *, weight: float = 1.0) -> None:
@@ -67,6 +71,15 @@ class ContrastiveTask(Task):
     def predict(self, output: Tensor) -> Tensor:
         """Preserve magnitude for distance-based retrieval."""
         return output
+
+    def _export_postprocess(self, mode: str) -> nn.Module | None:
+        if mode == "normalize":
+            return L2Normalize(dim=-1)
+        return super()._export_postprocess(mode)
+
+    def _export_metadata(self, mode: str) -> dict[str, Any]:
+        del mode
+        return {"semantics": "embedding"}
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None

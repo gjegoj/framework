@@ -59,14 +59,12 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 
 ## 2026-12-10
 
-### Configurable Export Output Modes Across All Task Families
+### Configurable Export Output Modes Across All Task Families (DONE)
 - **Why:** Different deployment consumers need different graph outputs from the same trained model — this applies globally across tasks, not only to `BinnedRegressionTask`:
   - `classification` / `segmentation`: raw logits vs. probabilities (`softmax`/`sigmoid`) vs. `argmax` predictions.
   - `metric_learning`: L2-normalized embeddings vs. raw head outputs / class cosines.
   - `binned_regression`: expected scalar value (`predict()`), full bin probability distribution (`softmax`), raw bin logits, or uncertainty-aware `(mean, std)` (computed from `softmax(bin_logits)` and `bin_centers`).
-- **What's needed:**
-  - Design a uniform, global export-output selection contract when building `src/mlfw/export/` (covering all task families and export backends — ONNX, TorchScript, TensorRT, NCNN, PT2) rather than adding speculative per-task export flags before `export/` exists.
-  - Keep `Model` emitting raw head tensors and `Task` exposing clean tensor post-processing helpers (e.g., `expected_value`, `bin_centers` buffer) so export adapters can trace any chosen output mode without modifying training code.
+- **Done:** Implemented `tasks.<name>.export` (`raw`, `softmax`, `sigmoid`, `expected`, `normalize`, plus `predict` for custom tasks) owned directly by `Task` (`export_modes`, `export_postprocess`, `export_metadata`), wired into `DeployableModel`'s registered `nn.ModuleDict` postprocessors across ONNX, PT2, TorchScript, and MNN backends with `CosineHead` defaulting to `raw`.
 
 ### Optional Histogram Padding for `HLGaussLoss` / `BinnedRegressionTask`
 - **Why:** Without support padding beyond `[min_value, max_value]`, truncated Gaussian tails near the endpoints shift the HL-Gauss target expectation slightly inward (e.g., ~`0.37 * bin_width` right at `min_value`/`max_value`, as analyzed in Imani et al., *Investigating the Histogram Loss in Regression*, JMLR 2024). When training pure `hl_gauss` without `expectation` on edge-heavy datasets or coarse grids (`num_bins <= 15`), explicit padding bins can remove that boundary bias.
@@ -167,3 +165,23 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 ### Scheduled Loss Parameter Annealing (`Anneal`) (DONE)
 - **Why:** Useful for ramping task weights, composite term weights, or scalar loss hyperparameters (e.g. focal `gamma`, ArcFace `margin`, `label_smoothing`) across epochs.
 - **Done:** Implemented `Anneal` (`_target_: anneal`) with train-only application (eval/test hold base YAML values), `after`/`until` epoch bounds, pipeline-owned target wiring via `Task.set_weight` and `CompositeLoss.set_weight`, build-time validation and duplicate target detection, stateless checkpoint resume, and `schedule/<task>/<parameter>` logging.
+
+### TensorRT and NCNN Export Backends
+- **Why:** Support hardware-specific NVIDIA GPU engines (`.engine`) and NCNN mobile graphs (`.param` + `.bin`) once target deployment hardware is available to verify parity empirically.
+- **What's needed:** Implement `TensorRtExporter` (compiled from intermediate ONNX with explicit `min/opt/max` batch optimization profiles on CUDA) and `NcnnExporter` (via `pnnx` on supported platforms) implementing `mlfw.export.Exporter`.
+
+### Optional Dependency Groups (`[project.optional-dependencies]`)
+- **Why:** Keep the core installation lightweight and resilient across platforms/Docker images when `mlfw` is installed as a library, avoiding mandatory installs of native/heavy optional integrations (`onnx`, `onnxscript`, `onnxruntime`, `mnn`, `clearml`, and future `tensorrt`).
+- **What's needed:**
+  - Move optional export and tracking packages into `[project.optional-dependencies]` (`onnx`, `mnn`, `clearml`, `export`) in `pyproject.toml`, keeping `make install` synced via `uv sync --all-extras` for local dev and CI.
+  - Ensure lazy imports with clear `ConfigError` install hints in `OnnxExporter` (matching `MnnExporter` and `ClearMLTracker`) and guard optional-backend tests with `pytest.importorskip` when running without extras.
+
+### ClearML Agent Remote Overrides & HPO Support
+- **Why:** Enable ClearML `HyperParameterOptimizer` and UI-cloned remote runs on ClearML Agents to override experiment hyperparameters without changing the YAML schema.
+- **What's needed:** When `not Task.running_locally()`, read remote overrides from ClearML (`connect_configuration(..., ignore_remote_overrides=False)` or `task.connect(...)`) before `ExperimentConfig.model_validate` and `validate_experiment`, keeping local runs strictly deterministic.
+
+## 2026-12-22
+
+### Self-Contained Run Configuration & Dataset-Free Checkpoint Export
+- **Why:** Today `mlfw export` still reads the configured dataset (to obtain fitted target vocabularies and real input examples), and a saved `config.yaml` pointing to an external `classes.txt` can drift if that file is later edited on disk.
+- **What's needed:** Snapshot resolved class vocabularies into the saved run configuration (or persist minimal inference metadata alongside checkpoints) and support dataset-free export from an explicit input shape/dtype when training data is no longer present.

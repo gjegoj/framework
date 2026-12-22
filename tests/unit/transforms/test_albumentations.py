@@ -11,7 +11,7 @@ from albumentations.core.type_definitions import Targets
 
 from mlfw.config import ComponentConfig, instantiate
 from mlfw.core import ConfigError, DataError, ImageTransformPipeline, Sample, SampleTransform
-from mlfw.transforms import AlbumentationsPipeline, Rotate90WithTarget, transform_registry
+from mlfw.transforms import AlbumentationsPipeline, Rotate90WithTarget, extract_normalization, transform_registry
 
 
 def test_albumentations_pipeline_applies_nested_containers_and_multiple_masks() -> None:
@@ -610,3 +610,54 @@ def test_joint_shape_mismatch_identifies_dataset_inputs() -> None:
         pipeline(sample)
     assert isinstance(error.value.__cause__, ValueError)
     assert "is_check_shapes" in str(error.value)
+
+
+def test_extract_normalization_handles_nesting_probabilities_and_conflicts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    norm_a = albumentations.Normalize(mean=(0.5, 0.5, 0.5), std=(0.25, 0.25, 0.25))
+    norm_b = albumentations.Normalize(mean=(0.1, 0.2, 0.3), std=(0.4, 0.5, 0.6))
+    expected_a = {"mean": [0.5, 0.5, 0.5], "std": [0.25, 0.25, 0.25], "max_pixel_value": 255.0}
+
+    # Nested Sequential with p=1.0 is extracted.
+    nested = AlbumentationsPipeline([albumentations.Sequential([norm_a], p=1.0)]).resolve_targets(("image",))
+    assert extract_normalization([nested]) == {"image": expected_a}
+
+    # Container p < 1.0, OneOf, OneOrOther, SelectiveChannelTransform, or min_max -> omitted.
+    stochastic_compose = AlbumentationsPipeline([norm_a], p=0.5).resolve_targets(("image",))
+    assert extract_normalization([stochastic_compose]) == {}
+
+    one_of = AlbumentationsPipeline([albumentations.OneOf([norm_a], p=1.0)]).resolve_targets(("image",))
+    assert extract_normalization([one_of]) == {}
+
+    one_or_other = AlbumentationsPipeline(
+        [albumentations.OneOrOther(norm_a, albumentations.NoOp(), p=1.0)]
+    ).resolve_targets(("image",))
+    assert extract_normalization([one_or_other]) == {}
+
+    selective = AlbumentationsPipeline(
+        [albumentations.SelectiveChannelTransform([norm_a], channels=[0], p=1.0)]
+    ).resolve_targets(("image",))
+    assert extract_normalization([selective]) == {}
+
+    min_max = AlbumentationsPipeline([albumentations.Normalize(normalization="min_max")]).resolve_targets(("image",))
+    assert extract_normalization([min_max]) == {}
+
+    # Any two Normalize transforms targeting the same input (even identical) omit manifest stats with a warning.
+    first = AlbumentationsPipeline([norm_a]).resolve_targets(("image",))
+    same = AlbumentationsPipeline([norm_a]).resolve_targets(("image",))
+    with caplog.at_level("WARNING", logger="mlfw.transforms.albumentations"):
+        assert extract_normalization([first, same]) == {}
+    assert "multiple normalization" in caplog.text
+
+    different = AlbumentationsPipeline([norm_b]).resolve_targets(("image",))
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="mlfw.transforms.albumentations"):
+        assert extract_normalization([first, different]) == {}
+    assert "multiple normalization" in caplog.text
+
+    conditional = AlbumentationsPipeline([albumentations.Normalize(p=0.5)]).resolve_targets(("image",))
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="mlfw.transforms.albumentations"):
+        assert extract_normalization([first, conditional]) == {}
+    assert "multiple normalization" in caplog.text

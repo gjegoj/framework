@@ -277,6 +277,23 @@ class TaskConfig(ComponentConfig):
         default_factory=dict,
         description="Named metric components evaluated for this task.",
     )
+    export: str | None = Field(
+        default=None,
+        description=(
+            "Optional export output mode override (e.g. 'raw', 'softmax', 'sigmoid', 'expected', 'normalize'; "
+            "run 'mlfw inspect tasks <name>' for supported modes)."
+        ),
+    )
+
+    @field_validator("export")
+    @classmethod
+    def _validate_export(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Task 'export' cannot be empty or whitespace.")
+        return cleaned
 
     @field_validator("loss", mode="before")
     @classmethod

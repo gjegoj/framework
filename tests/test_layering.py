@@ -61,6 +61,9 @@ THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
     "sklearn": {"data"},
     "cv2": {"data"},
     "lightning": {"training", "callbacks", "pipeline"},
+    "onnx": {"export"},
+    "onnxruntime": {"export"},
+    "MNN": {"export"},
 }
 
 

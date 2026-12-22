@@ -3,7 +3,7 @@
 from torch import Tensor
 
 from mlfw.core import DataError, Sample
-from mlfw.transforms.albumentations import AlbumentationsPipeline
+from mlfw.transforms.albumentations import AlbumentationsPipeline, extract_normalization
 from mlfw.transforms.augmentations import Rotate90WithTarget
 from mlfw.transforms.batch import BatchOneOf, CutMix, MixUp, Mosaic
 from mlfw.transforms.registry import is_sample_only_transform, transform_registry
@@ -15,6 +15,7 @@ __all__ = [
     "MixUp",
     "Mosaic",
     "Rotate90WithTarget",
+    "extract_normalization",
     "is_sample_only_transform",
     "transform_registry",
     "validate_named_images",

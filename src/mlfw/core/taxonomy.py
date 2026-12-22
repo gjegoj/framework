@@ -57,3 +57,12 @@ class Category(StrEnum):
     CALLBACKS = "callbacks"
     TRACKING = "tracking"
     EXPORT = "export"
+
+
+class ArtifactKind(StrEnum):
+    """Semantic category of a run file delivered to an artifact tracker."""
+
+    CONFIG = "config"
+    CHECKPOINT = "checkpoint"
+    EXPORT = "export"
+    ARTIFACT = "artifact"

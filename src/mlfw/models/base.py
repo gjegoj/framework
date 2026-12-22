@@ -1,10 +1,10 @@
 """Model extension point and routing of public features to independent heads."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from torch import Tensor, nn
@@ -54,6 +54,9 @@ class Model(nn.Module, ABC):
     Subclasses implement `feature_info` and `extract_features`. Everything else — shared projection
     (`pooled -> embedding`), optional forward hooks, and multi-head routing — is handled here.
     """
+
+    initial_weight_overrides: ClassVar[Mapping[str, Any]] = {}
+    """Constructor kwargs applied when building the architecture before strict checkpoint loading."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -179,12 +182,20 @@ class Model(nn.Module, ABC):
             head_features=head_features,
         )
 
+    def forward_heads(self, inputs: Mapping[str, Any], heads: Sequence[str]) -> dict[str, Tensor]:
+        """Run feature extraction and only the requested task heads."""
+        features = self.forward_features(inputs)
+        return {name: self._forward_head(name, self.heads[name], features)[0] for name in heads}
+
     def forward_features(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
         """Run feature extraction, shared projection, and model hooks without running heads."""
+        return self._run_feature_pipeline(lambda: self.extract_features(inputs))
+
+    def _run_feature_pipeline(self, extract: Callable[[], dict[str, Tensor]]) -> dict[str, Tensor]:
         if self._model_hooks is None:
-            return self._extract_and_project(inputs)
+            return self._project_features(extract())
         with self._model_hooks.collect() as intermediate_features:
-            features = self._extract_and_project(inputs)
+            features = self._project_features(extract())
         if overlap := intermediate_features.keys() & features.keys():
             raise ModelError(f"Hooked features collide with extracted features: {sorted(overlap)}.")
         return {**features, **intermediate_features}
@@ -200,8 +211,7 @@ class Model(nn.Module, ABC):
             projection.validate_layout(pooled, TensorInfo(Layout.GLOBAL, out_features or pooled.channels))
         return out_features
 
-    def _extract_and_project(self, inputs: Mapping[str, Any]) -> dict[str, Tensor]:
-        features = self.extract_features(inputs)
+    def _project_features(self, features: dict[str, Tensor]) -> dict[str, Tensor]:
         if missing := self.feature_info.keys() - features.keys():
             raise ModelError(f"Model omitted declared features {sorted(missing)}.")
         if FeatureKey.POOLED not in features:
@@ -348,16 +358,14 @@ class ImageModel(Model):
             images = images.flatten(0, 1)
         return self.encode_images(images)
 
-    def forward(self, inputs: Mapping[str, Any]) -> ModelOutput:
-        """Restore dataset rows after the heads, leaving intermediate activations per image."""
-        result = super().forward(inputs)
+    def _unflatten_outputs(self, inputs: Mapping[str, Any], outputs: Mapping[str, Tensor]) -> dict[str, Tensor]:
         count = len(self.inputs) * self.views
         if count == 1:
-            return result
+            return dict(outputs)
 
         rows = inputs[self.inputs[0]].shape[0]
-        grouped = {}
-        for name, output in result.outputs.items():
+        grouped: dict[str, Tensor] = {}
+        for name, output in outputs.items():
             if (
                 not isinstance(output, Tensor)
                 or not output.is_floating_point()
@@ -368,4 +376,33 @@ class ImageModel(Model):
                     f"Head '{name}' must return floating-point [{rows * count}, D] for {rows} groups of {count}."
                 )
             grouped[name] = output.unflatten(0, (rows, count))
-        return replace(result, outputs=grouped)
+        return grouped
+
+    def forward_images(
+        self,
+        images: Tensor,
+        *,
+        heads: Sequence[str] | None = None,
+    ) -> dict[str, Tensor]:
+        """Run the shared encoder, projection, hooks, and selected heads on a single ``[B, C, H, W]`` batch.
+
+        Bypasses training-time view/group batching without mutating ``self.views`` or ``self.inputs``.
+        """
+        if not isinstance(images, Tensor) or images.ndim != 4 or not images.is_floating_point():
+            shape = tuple(images.shape) if isinstance(images, Tensor) else type(images).__name__
+            dtype = f" ({images.dtype})" if isinstance(images, Tensor) else ""
+            raise ModelError(f"Expected floating-point [B, C, H, W] image batch, got {shape}{dtype}.")
+        features = self._run_feature_pipeline(lambda: self.encode_images(images))
+        selected = self.heads.keys() if heads is None else heads
+        return {name: self._forward_head(name, self.heads[name], features)[0] for name in selected}
+
+    def forward_heads(self, inputs: Mapping[str, Any], heads: Sequence[str]) -> dict[str, Tensor]:
+        """Run the shared encoder and only the requested task heads, preserving group layout."""
+        return self._unflatten_outputs(inputs, super().forward_heads(inputs, heads))
+
+    def forward(self, inputs: Mapping[str, Any]) -> ModelOutput:
+        """Restore dataset rows after the heads, leaving intermediate activations per image."""
+        result = super().forward(inputs)
+        if len(self.inputs) * self.views == 1:
+            return result
+        return replace(result, outputs=self._unflatten_outputs(inputs, result.outputs))

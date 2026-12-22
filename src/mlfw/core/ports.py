@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from mlfw.core.entities import Batch, Curve, DatasetInfo, InputInfo, Matrix, Sample, TargetInfo
-from mlfw.core.taxonomy import Geometry
+from mlfw.core.taxonomy import ArtifactKind, Geometry
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -174,3 +175,16 @@ class ExperimentTracker(ABC):
     @abstractmethod
     def finish(self, *, failed: bool) -> None:
         """Flush and close the run, including after a partial start. Safe to repeat."""
+
+
+@runtime_checkable
+class ArtifactTracker(Protocol):
+    """Tracker destination capable of storing run files (configs, exports, checkpoints)."""
+
+    def log_artifact(
+        self,
+        path: Path,
+        *,
+        sidecars: Sequence[Path] = (),
+        kind: ArtifactKind | str = ArtifactKind.ARTIFACT,
+    ) -> None: ...

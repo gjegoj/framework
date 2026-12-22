@@ -5,6 +5,7 @@ from mlfw.models.heads import ConvHead, CosineHead, Head, LinearHead, MLPHead, P
 from mlfw.models.registry import head_registry, model_registry, projection_registry
 from mlfw.models.smp import SmpModel
 from mlfw.models.timm import TimmModel
+from mlfw.models.weights import load_weights
 
 __all__ = [
     "ConvHead",
@@ -19,6 +20,7 @@ __all__ = [
     "SmpModel",
     "TimmModel",
     "head_registry",
+    "load_weights",
     "model_registry",
     "projection_registry",
 ]

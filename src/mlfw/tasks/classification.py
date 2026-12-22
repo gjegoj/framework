@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from torch import Tensor, nn
@@ -20,6 +20,7 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, validate_supervised_loss
+from mlfw.tasks._export import Sigmoid, Softmax
 from mlfw.tasks.base import Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
@@ -32,6 +33,8 @@ class ClassificationTask(Task):
         target_info (TargetInfo): Target metadata from ``LabelEncoder``.
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
+
+    export_modes: ClassVar[tuple[str, ...]] = ("softmax", "raw")
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
@@ -65,6 +68,18 @@ class ClassificationTask(Task):
     def predict(self, output: Tensor) -> Tensor:
         """Convert raw class logits to class probabilities via softmax."""
         return output.softmax(dim=1, dtype=torch.float32)
+
+    def _export_postprocess(self, mode: str) -> nn.Module | None:
+        if mode == "softmax":
+            return Softmax(dim=1)
+        return super()._export_postprocess(mode)
+
+    def _export_metadata(self, mode: str) -> dict[str, Any]:
+        del mode
+        meta: dict[str, Any] = {"semantics": "multiclass"}
+        if self.target_info.classes is not None:
+            meta["classes"] = list(self.target_info.classes)
+        return meta
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide ``num_classes`` and optional ``ignore_index`` to TorchMetrics."""
@@ -113,6 +128,8 @@ class BinaryClassificationTask(Task):
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
+    export_modes: ClassVar[tuple[str, ...]] = ("sigmoid", "raw")
+
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
         if target_info.geometry is not Geometry.NONE:
@@ -145,6 +162,18 @@ class BinaryClassificationTask(Task):
     def predict(self, output: Tensor) -> Tensor:
         """Return positive-class probabilities in FP32."""
         return output.float().sigmoid()
+
+    def _export_postprocess(self, mode: str) -> nn.Module | None:
+        if mode == "sigmoid":
+            return Sigmoid()
+        return super()._export_postprocess(mode)
+
+    def _export_metadata(self, mode: str) -> dict[str, Any]:
+        del mode
+        meta: dict[str, Any] = {"semantics": "binary"}
+        if self.target_info.classes is not None:
+            meta["classes"] = list(self.target_info.classes)
+        return meta
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide optional ``ignore_index`` without ``num_classes`` for binary TorchMetrics."""
@@ -196,6 +225,8 @@ class MultilabelTask(Task):
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
+    export_modes: ClassVar[tuple[str, ...]] = ("sigmoid", "raw")
+
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
         if target_info.geometry is not Geometry.NONE:
@@ -231,6 +262,18 @@ class MultilabelTask(Task):
     def predict(self, output: Tensor) -> Tensor:
         """Return independent label probabilities in FP32."""
         return output.float().sigmoid()
+
+    def _export_postprocess(self, mode: str) -> nn.Module | None:
+        if mode == "sigmoid":
+            return Sigmoid()
+        return super()._export_postprocess(mode)
+
+    def _export_metadata(self, mode: str) -> dict[str, Any]:
+        del mode
+        meta: dict[str, Any] = {"semantics": "multilabel"}
+        if self.target_info.classes is not None:
+            meta["classes"] = list(self.target_info.classes)
+        return meta
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide the number of independent labels to TorchMetrics."""

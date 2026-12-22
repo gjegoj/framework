@@ -1,20 +1,27 @@
 """Experiment pipeline orchestration and process logging."""
 
+from mlfw.export import ExportManifest
 from mlfw.pipeline.bootstrap import load_builtin_packages
-from mlfw.pipeline.build import FRAMEWORK_KWARGS, validate_experiment
-from mlfw.pipeline.experiment import run_experiment
+from mlfw.pipeline.build import FRAMEWORK_KWARGS, validate_experiment, validate_export
+from mlfw.pipeline.experiment import export_checkpoint, run_experiment
+from mlfw.pipeline.export import export_manifest_path, resolve_task_export
 from mlfw.pipeline.logging import YAML_THEME, Palette, configure_logging, global_rank, reset_logging
 from mlfw.pipeline.optimization import scheduler_param_sources
 
 __all__ = [
     "FRAMEWORK_KWARGS",
     "YAML_THEME",
+    "ExportManifest",
     "Palette",
     "configure_logging",
+    "export_checkpoint",
+    "export_manifest_path",
     "global_rank",
     "load_builtin_packages",
     "reset_logging",
+    "resolve_task_export",
     "run_experiment",
     "scheduler_param_sources",
     "validate_experiment",
+    "validate_export",
 ]

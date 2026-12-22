@@ -21,7 +21,10 @@ from mlfw.core import Category, ComponentCatalog, FrameworkError, RegistryError
 from mlfw.pipeline import (
     FRAMEWORK_KWARGS,
     YAML_THEME,
+    ExportManifest,
     Palette,
+    export_checkpoint,
+    export_manifest_path,
     global_rank,
     load_builtin_packages,
     run_experiment,
@@ -121,6 +124,33 @@ def _render_component_inspect(catalog: ComponentCatalog, category: str, name: st
     if summary.description:
         console.print(summary.description, markup=False)
     console.print(table)
+    if category == Category.TASKS and callable(get_modes := getattr(target, "allowed_export_modes", None)):
+        modes = tuple(get_modes())
+        if modes:
+            formatted = ", ".join(f"{mode} (default)" if idx == 0 else mode for idx, mode in enumerate(modes))
+            console.print(f"[{Palette.ACCENT}]Export modes:[/{Palette.ACCENT}] {formatted}")
+
+
+def _render_export_table(manifest: ExportManifest) -> Table:
+    """Build a compact Rich summary table of exported artifacts and verification parity."""
+    table = Table(title="Exported", border_style=Palette.MUTED)
+    table.add_column("Target", style=Palette.ACCENT)
+    table.add_column("File", style=Palette.SUCCESS)
+    table.add_column("Sidecars")
+    table.add_column("Batches", justify="right")
+    table.add_column("Max diff", justify="right")
+    table.add_column("Tol. used", justify="right")
+
+    for record in manifest.artifacts:
+        sidecars = ", ".join(record.sidecars) or "-"
+        if record.parity is None:
+            batches, max_diff, tolerance = "unverified", "-", "-"
+        else:
+            batches = ", ".join(str(size) for size in record.parity.batches)
+            max_diff = f"{record.parity.max_diff:.2e}"
+            tolerance = f"{record.parity.allowance_used:.1%}"
+        table.add_row(record.name, record.file, sidecars, batches, max_diff, tolerance)
+    return table
 
 
 def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
@@ -184,17 +214,37 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
             experiment_config = load_config(config, overrides=overrides)
             if global_rank() == 0:
                 _show_config(experiment_config, console)
-            run_experiment(experiment_config, catalog=catalog)
+            result = run_experiment(experiment_config, catalog=catalog)
+            if global_rank() == 0 and result.exported:
+                manifest_path = export_manifest_path(result.run_dir)
+                if manifest_path.is_file():
+                    console.print(_render_export_table(ExportManifest.load(manifest_path)))
 
     @cli.command()
     def export(
-        checkpoint: Annotated[Path, typer.Option("--checkpoint", help="Path to trained checkpoint.")],
+        checkpoint: Annotated[Path, typer.Option("--checkpoint", "-c", help="Path to trained checkpoint.")],
         config: Annotated[Path, typer.Option("--config", help="Path to experiment YAML configuration.")],
+        output_dir: Annotated[
+            Path | None,
+            typer.Option(
+                "--output-dir",
+                "-o",
+                help="Directory for exported artifacts (defaults to run.output_dir/export).",
+            ),
+        ] = None,
+        overrides: Annotated[list[str] | None, typer.Argument(help="Dotlist overrides.")] = None,
     ) -> None:
-        """Export a trained checkpoint (not yet implemented)."""
-        del checkpoint, config
-        get_console().print(f"[{Palette.WARNING}]`mlfw export` is not implemented yet.[/{Palette.WARNING}]")
-        raise typer.Exit(code=2)
+        """Export a trained checkpoint using the configured export targets."""
+        console = get_console()
+        with _exit_on_error(console):
+            experiment_config = load_config(config, overrides=overrides)
+            manifest = export_checkpoint(
+                experiment_config,
+                checkpoint=checkpoint,
+                output_dir=output_dir,
+                catalog=catalog,
+            )
+            console.print(_render_export_table(manifest))
 
     return cli
 

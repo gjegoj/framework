@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
 
-from mlfw.core import ConfigError, Curve, ExperimentTracker, FrameworkError, Matrix, Stage
+from mlfw.core import ArtifactKind, ConfigError, Curve, ExperimentTracker, FrameworkError, Matrix, Stage
 from mlfw.tracking.registry import tracker_registry
 
 if TYPE_CHECKING:
@@ -26,9 +27,22 @@ class ClearMLTracker(ExperimentTracker):
         project_name (str): Destination project in ClearML.
         task_name (str): Display name for the run.
         tags (Sequence[str]): Optional labels for filtering experiments.
+        upload_exports (bool): Upload ``model.json`` and exported model artifacts. Defaults to ``True``.
+        upload_checkpoints (bool): Upload the best training checkpoint (``best.ckpt``). Defaults to ``False``.
+        output_uri (str | bool | None): Optional ClearML storage URI (e.g. ``"s3://..."`` or ``True`` for fileserver).
+            ``None`` uses the default configured in ``clearml.conf``.
     """
 
-    def __init__(self, project_name: str, task_name: str, tags: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        project_name: str,
+        task_name: str,
+        tags: Sequence[str] = (),
+        *,
+        upload_exports: bool = True,
+        upload_checkpoints: bool = False,
+        output_uri: str | bool | None = None,
+    ) -> None:
         for key, value in (("project_name", project_name), ("task_name", task_name)):
             if not isinstance(value, str) or not value.strip():
                 raise ConfigError(f"ClearML {key} must be a nonblank string, got {value!r}.")
@@ -38,9 +52,24 @@ class ClearMLTracker(ExperimentTracker):
             or any(not isinstance(tag, str) or not tag.strip() for tag in tags)
         ):
             raise ConfigError(f"ClearML tags must be a sequence of nonblank strings, got {tags!r}.")
+        if not isinstance(upload_exports, bool):
+            raise ConfigError(f"ClearML upload_exports must be a bool, got {upload_exports!r}.")
+        if not isinstance(upload_checkpoints, bool):
+            raise ConfigError(f"ClearML upload_checkpoints must be a bool, got {upload_checkpoints!r}.")
+        if (
+            output_uri is not None
+            and not isinstance(output_uri, bool)
+            and (not isinstance(output_uri, str) or not output_uri.strip())
+        ):
+            raise ConfigError(
+                f"ClearML output_uri must be a nonblank URI string, bool, or None, got {output_uri!r}.",
+            )
         self.project_name = project_name
         self.task_name = task_name
         self.tags = list(tags)
+        self.upload_exports = upload_exports
+        self.upload_checkpoints = upload_checkpoints
+        self.output_uri = output_uri
         self._task: Task | None = None
 
     def start(self, config: Mapping[str, Any]) -> None:
@@ -55,16 +84,19 @@ class ClearMLTracker(ExperimentTracker):
                 "ClearML already has an active task in this process; only one ClearML destination can run at a time."
             )
         Task.set_random_seed(None)
-        task: Task = Task.init(
-            project_name=self.project_name,
-            task_name=self.task_name,
-            tags=self.tags or None,
-            reuse_last_task_id=False,
-            auto_connect_frameworks=False,
-            auto_connect_arg_parser=False,
-            auto_resource_monitoring=True,
-            auto_connect_streams=True,
-        )
+        init_kwargs: dict[str, Any] = {
+            "project_name": self.project_name,
+            "task_name": self.task_name,
+            "tags": self.tags or None,
+            "reuse_last_task_id": False,
+            "auto_connect_frameworks": False,
+            "auto_connect_arg_parser": False,
+            "auto_resource_monitoring": True,
+            "auto_connect_streams": True,
+        }
+        if self.output_uri is not None:
+            init_kwargs["output_uri"] = self.output_uri
+        task: Task = Task.init(**init_kwargs)
         self._task = task
         task.set_parameters_as_dict(dict(config))
         if not Task.is_offline():
@@ -133,6 +165,30 @@ class ClearMLTracker(ExperimentTracker):
             ylabels=list(matrix.ylabels) if matrix.ylabels else None,
             extra_layout=extra_layout,
         )
+
+    def log_artifact(
+        self,
+        path: Path,
+        *,
+        sidecars: Sequence[Path] = (),
+        kind: ArtifactKind | str = ArtifactKind.ARTIFACT,
+    ) -> None:
+        """Upload a run file and its sidecars as ClearML task artifacts.
+
+        Disabled kinds are skipped. Failed uploads raise so the caller can warn and keep local files intact.
+        """
+        if kind == ArtifactKind.EXPORT and not self.upload_exports:
+            return
+        if kind == ArtifactKind.CHECKPOINT and not self.upload_checkpoints:
+            return
+
+        task = self._active_task
+        if kind == ArtifactKind.CONFIG:
+            task.connect_configuration(path, name=path.name, ignore_remote_overrides=True)
+        for file_path in (path, *sidecars):
+            if not task.upload_artifact(name=file_path.name, artifact_object=file_path, wait_on_upload=True):
+                raise FrameworkError(f"ClearML task {task.id} declined upload of '{file_path.name}'.")
+            log.info("Uploaded '%s' to ClearML task %s.", file_path.name, task.id)
 
     def finish(self, *, failed: bool) -> None:
         """Drain outstanding events and close even if a status update fails."""

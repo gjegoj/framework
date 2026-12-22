@@ -43,6 +43,7 @@ from mlfw.core import (
     ExperimentTracker,
     FrameworkError,
     ImageTransformPipeline,
+    InputInfo,
     Layout,
     Modality,
     Registry,
@@ -51,13 +52,15 @@ from mlfw.core import (
     TargetInfo,
     TensorInfo,
 )
-from mlfw.data import PreparedData, prepare_table_data
+from mlfw.data import PreparedData, TableDataset, collate_batch, prepare_table_data
 from mlfw.data.registry import TARGET_PARAMS
+from mlfw.export import Exporter
 from mlfw.losses import CompositeLoss, iter_loss_terms
 from mlfw.metrics.results import is_native_plot, validate_curve_options
 from mlfw.models import FeatureKey, Head, ImageModel, Model
 from mlfw.models.registry import HEAD_PARAMS, PROJECTION_PARAMS
 from mlfw.pipeline.bootstrap import load_builtin_packages
+from mlfw.pipeline.export import build_exporters, resolve_task_export, select_eval_dataset, validate_exports
 from mlfw.pipeline.optimization import (
     build_optimization,
     missing_scheduler_params,
@@ -109,6 +112,18 @@ class BuiltExperiment:
     training_module: TrainingModule
     callbacks: list[Callback]
     trackers: dict[str, ExperimentTracker]
+    exporters: dict[str, Exporter]
+    prepared: PreparedData
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltExport:
+    """Minimal inference assembly needed to load a checkpoint and run exporters."""
+
+    model: Model
+    tasks: dict[str, Task]
+    prepared: PreparedData
+    exporters: dict[str, Exporter]
 
 
 def _reject_unsupported(config: ExperimentConfig) -> None:
@@ -118,8 +133,6 @@ def _reject_unsupported(config: ExperimentConfig) -> None:
             f"training.precision={precision!r} is not supported; "
             "use mixed precision ('16-mixed' or 'bf16-mixed') or '32-true'.",
         )
-    if config.export:
-        raise ConfigError("Model export is not supported in this pipeline yet.")
 
 
 def validate_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> ComponentCatalog:
@@ -140,6 +153,7 @@ def validate_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog |
             injected[Category.SCHEDULERS] = (*SCHEDULER_PARAMS, *derived)
     validate_experiment_components(config, catalog, injected_by_category=injected)
     _validate_callbacks(config, catalog)
+    validate_exports(config, catalog)
     if scheduler_target is not None:
         validate_scheduler(config, scheduler_target)
     for section, constructor, options in (
@@ -196,7 +210,12 @@ def _resolve_image_views(prepared: PreparedData, grouped_inputs: Sequence[str] |
     return views or 1
 
 
-def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[PreparedData, int]:
+def _build_data(
+    config: ExperimentConfig,
+    catalog: ComponentCatalog,
+    *,
+    for_training: bool = True,
+) -> tuple[PreparedData, int]:
     source = instantiate(config.data.source, catalog.lookup(Category.SOURCES))
     input_registry = catalog.lookup(Category.INPUTS)
     inputs = {name: instantiate(encoder, input_registry) for name, encoder in config.data.inputs.items()}
@@ -209,7 +228,7 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[Pr
     split = instantiate(config.data.split, catalog.lookup(Category.SPLITS)) if config.data.split is not None else None
     sampler = (
         instantiate(config.data.loader.sampler, catalog.lookup(Category.SAMPLERS))
-        if config.data.loader.sampler is not None
+        if for_training and config.data.loader.sampler is not None
         else None
     )
 
@@ -235,11 +254,14 @@ def _build_data(config: ExperimentConfig, catalog: ComponentCatalog) -> tuple[Pr
             raise ConfigError("Repeated views require one image input. Use model.inputs for named images.")
         if len(config.tasks) != 1:
             raise ConfigError("Grouped image experiments require exactly one task.")
-        loader = config.data.loader
-        draws = prepared.train_sampler if prepared.train_sampler is not None else prepared.datasets[Stage.TRAIN]
-        minimum = loader.batch_size if loader.drop_last else 1
-        if isinstance(draws, Sized) and len(draws) < minimum:
-            raise ConfigError(f"Training loader is empty with {len(draws)} draws and batch_size={loader.batch_size}.")
+        if for_training:
+            loader = config.data.loader
+            draws = prepared.train_sampler if prepared.train_sampler is not None else prepared.datasets[Stage.TRAIN]
+            minimum = loader.batch_size if loader.drop_last else 1
+            if isinstance(draws, Sized) and len(draws) < minimum:
+                raise ConfigError(
+                    f"Training loader is empty with {len(draws)} draws and batch_size={loader.batch_size}."
+                )
     return prepared, views
 
 
@@ -354,6 +376,24 @@ def _instantiate_task(task_config: TaskConfig, catalog: ComponentCatalog, target
     return task
 
 
+def _build_task_shell(
+    task_name: str,
+    task_config: TaskConfig,
+    catalog: ComponentCatalog,
+    prepared: PreparedData,
+    *,
+    group_size: int,
+    named: bool,
+) -> Task:
+    target_info = prepared.info.targets.get(task_name) or TargetInfo(task_name, has_target=False)
+    task = _instantiate_task(task_config, catalog, target_info)
+    if task_config.export is not None:
+        # Factory targets are only known after construction; validate_exports covers classes earlier.
+        resolve_task_export(task, task_config.export)
+    task.resolve_inputs(group_size=group_size, named=named)
+    return task
+
+
 def _build_tasks(
     config: ExperimentConfig,
     catalog: ComponentCatalog,
@@ -367,11 +407,9 @@ def _build_tasks(
     group_size = len(names) if names is not None else views
 
     for task_name, task_config in config.tasks.items():
-        target_info = prepared.info.targets.get(task_name)
-        if target_info is None:
-            target_info = TargetInfo(task_name, has_target=False)
-        task = _instantiate_task(task_config, catalog, target_info)
-        task.resolve_inputs(group_size=group_size, named=names is not None)
+        task = _build_task_shell(
+            task_name, task_config, catalog, prepared, group_size=group_size, named=names is not None
+        )
         if group_size > 1:
             if task_config.metrics:
                 raise ConfigError(f"Task '{task_name}' does not support metrics. Monitor loss instead.")
@@ -425,7 +463,7 @@ def _attach_heads(
     model: Model,
     config: ExperimentConfig,
     catalog: ComponentCatalog,
-    data: TrainingData,
+    example_inputs: Callable[[], Mapping[str, Any]],
     task_outputs: Mapping[str, TensorInfo],
 ) -> None:
     known: dict[str, TensorInfo | None] = dict(model.available_features)
@@ -444,7 +482,7 @@ def _attach_heads(
         head_plans.append((task_name, output_info, head_config, source, provided))
 
     if sources_to_probe:
-        known.update(_probe_feature_info(model, data.example_inputs, sources_to_probe))
+        known.update(_probe_feature_info(model, example_inputs, sources_to_probe))
 
     for task_name, output_info, head_config, source, provided in head_plans:
         feature = known[source]
@@ -483,14 +521,27 @@ def _attach_heads(
 def _build_model(
     config: ExperimentConfig,
     catalog: ComponentCatalog,
-    data: TrainingData,
+    *,
+    available_inputs: Mapping[str, InputInfo],
+    example_inputs: Callable[[], Mapping[str, Any]],
     task_outputs: Mapping[str, TensorInfo],
     views: int,
+    load_initial_weights: bool = True,
 ) -> Model:
-    model: Model = instantiate(config.model, catalog.lookup(Category.MODELS))
+    model_registry = catalog.lookup(Category.MODELS)
+    model_config: ComponentConfig = config.model
+    if not load_initial_weights:
+        target = resolve_callable(config.model, model_registry)
+        overrides = getattr(target, "initial_weight_overrides", None)
+        if isinstance(overrides, Mapping) and overrides:
+            filtered = _filter_accepted_kwargs(target, overrides)
+            if filtered:
+                model_config = ComponentConfig.model_validate(
+                    {"_target_": config.model.target, **config.model.extra_kwargs(), **filtered}
+                )
+    model: Model = instantiate(model_config, model_registry)
     if not isinstance(model, Model):
         raise ConfigError(f"model '{config.model.target}' must build an mlfw.models.Model.")
-    available_inputs = data.dataset_info.inputs
     if config.model.grouped_inputs is not None or views > 1:
         if not isinstance(model, ImageModel):
             raise ConfigError("Grouped inputs require an ImageModel.")
@@ -508,7 +559,7 @@ def _build_model(
             raise ConfigError("model.projection.out_features must be a positive integer.")
         projection = instantiate(declared, catalog.lookup(Category.PROJECTIONS), in_features=pooled.channels)
     model.configure_features(config.model.features, projection)
-    _attach_heads(model, config, catalog, data, task_outputs)
+    _attach_heads(model, config, catalog, example_inputs, task_outputs)
     return model
 
 
@@ -761,6 +812,85 @@ def _validate_head_loss_pairs(model: Model, tasks: Mapping[str, Task]) -> None:
                 )
 
 
+_EXPORT_CATEGORIES = frozenset(
+    {
+        Category.SOURCES,
+        Category.SPLITS,
+        Category.INPUTS,
+        Category.TARGETS,
+        Category.TRANSFORMS,
+        Category.MODELS,
+        Category.PROJECTIONS,
+        Category.HEADS,
+        Category.TASKS,
+        Category.EXPORT,
+    }
+)
+
+
+def _filter_accepted_kwargs(target: Callable[..., Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        parameters = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return dict(overrides)
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+        return dict(overrides)
+    accepted = {
+        name
+        for name, param in parameters.items()
+        if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return {key: value for key, value in overrides.items() if key in accepted}
+
+
+def validate_export(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> ComponentCatalog:
+    """Validate only the components needed for standalone checkpoint export."""
+    if catalog is None:
+        catalog = load_builtin_packages()
+    validate_experiment_components(
+        config,
+        catalog,
+        injected_by_category=FRAMEWORK_KWARGS,
+        categories=_EXPORT_CATEGORIES,
+    )
+    validate_exports(config, catalog)
+    return catalog
+
+
+def _probe_inputs_from_datasets(datasets: Mapping[str, TableDataset]) -> Mapping[str, Any]:
+    return collate_batch([select_eval_dataset(datasets)[0]]).inputs
+
+
+def build_export(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> BuiltExport:
+    """Assemble only the model, tasks, data, and exporters needed for standalone checkpoint export.
+
+    Skips training-only components (trackers, losses, metrics, optimizers, callbacks) and bypasses
+    backbone warm-start weights because the complete model state is about to be restored strictly.
+    """
+    catalog = validate_export(config, catalog=catalog)
+    exporters = build_exporters(config, catalog)
+    prepared, views = _build_data(config, catalog, for_training=False)
+    names = config.model.grouped_inputs
+    group_size = len(names) if names is not None else views
+    tasks = {
+        task_name: _build_task_shell(
+            task_name, task_config, catalog, prepared, group_size=group_size, named=names is not None
+        )
+        for task_name, task_config in config.tasks.items()
+    }
+    task_outputs = {name: task.output_info for name, task in tasks.items()}
+    model = _build_model(
+        config,
+        catalog,
+        available_inputs=prepared.info.inputs,
+        example_inputs=lambda: _probe_inputs_from_datasets(prepared.datasets),
+        task_outputs=task_outputs,
+        views=views,
+        load_initial_weights=False,
+    )
+    return BuiltExport(model=model, tasks=tasks, prepared=prepared, exporters=exporters)
+
+
 def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> BuiltExperiment:
     """Assemble an experiment using the supplied catalog or the process defaults.
 
@@ -773,6 +903,7 @@ def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | No
 def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> BuiltExperiment:
     """Build the components after declaration checks and any run-specific seeding."""
     trackers = _build_trackers(config, catalog)
+    exporters = build_exporters(config, catalog)
     prepared, views = _build_data(config, catalog)
     tasks, task_outputs, metrics = _build_tasks(config, catalog, prepared, views)
     batch_transform, batch_transform_until_epoch = _build_batch_transform(config, catalog, prepared, tasks, views)
@@ -784,7 +915,14 @@ def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) ->
         batch_transform_until_epoch=batch_transform_until_epoch,
         **config.data.loader.dataloader_kwargs(),
     )
-    model = _build_model(config, catalog, data, task_outputs, views)
+    model = _build_model(
+        config,
+        catalog,
+        available_inputs=data.dataset_info.inputs,
+        example_inputs=data.example_inputs,
+        task_outputs=task_outputs,
+        views=views,
+    )
     _validate_head_loss_pairs(model, tasks)
     optimizer_factory, scheduler_factory = build_optimization(config, catalog)
 
@@ -801,4 +939,6 @@ def _assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) ->
         training_module=training_module,
         callbacks=_build_callbacks(config, catalog, model, tasks, has_test=has_test),
         trackers=trackers,
+        exporters=exporters,
+        prepared=prepared,
     )

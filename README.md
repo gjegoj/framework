@@ -1,0 +1,97 @@
+# mlfw
+
+`mlfw` is a config-driven PyTorch and Lightning framework for computer-vision and multi-task model training, evaluation, and deployment export. It is built for ML engineers and data scientists who define experiments in YAML and extend tasks, models, losses, callbacks, or export backends in Python.
+
+## Quick start
+
+Before you begin, install Python 3.12 or later and [uv](https://docs.astral.sh/uv/).
+
+1. Sync project dependencies:
+
+   ```bash
+   make install
+   ```
+
+2. Generate synthetic mock data (or point `data.source.path` at your CSV):
+
+   ```bash
+   uv run python scripts/make_mock_data.py
+   ```
+
+3. Validate an experiment configuration without loading data or constructing a model:
+
+   ```bash
+   uv run mlfw validate configs/classification.yaml
+   ```
+
+4. Run training and optional evaluation, passing dotlist overrides when needed:
+
+   ```bash
+   uv run mlfw train configs/classification.yaml training.max_epochs=3
+   ```
+
+5. Optional: export a trained checkpoint to deployment formats (ONNX, PT2, TorchScript, or MNN):
+
+   ```bash
+   uv run mlfw export --checkpoint CHECKPOINT_PATH --config CONFIG_PATH 'export.onnx={_target_: onnx}'
+   ```
+
+   Replace `CHECKPOINT_PATH` with a `.ckpt` or weight file and `CONFIG_PATH` with the experiment YAML file (omit the `export.onnx=...` override if `export:` is already configured in YAML, and pass `--output-dir OUTPUT_DIR` to override the default `run.output_dir/export`).
+
+6. Optional: discover registered components, inspect constructor signatures, or generate JSON Schema for IDE completion:
+
+   ```bash
+   uv run mlfw list
+   uv run mlfw inspect losses focal
+   uv run mlfw schema --output schema.json
+   ```
+
+## Repository layout
+
+The repository separates framework source code, example YAML configurations, tests, helper scripts, and working docs:
+
+| Path | Purpose |
+| --- | --- |
+| `src/mlfw/` | Framework source packages and the `mlfw` CLI |
+| `configs/` | Example experiment YAML configurations for classification and multi-task runs |
+| `tests/unit/` | Fast, isolated unit tests per package |
+| `tests/e2e/` | End-to-end training, checkpoint resume, and export integration tests |
+| `tests/test_layering.py` | Automated architectural gate enforcing package dependencies and third-party quarantine |
+| `scripts/` | Dataset preparation utilities (for example, synthetic mock data and Oxford-IIIT Pet setup) |
+| `docs/` | Code reviews and design notes |
+| `AGENTS.md` | Engineering principles, ownership rules, and verification requirements |
+| `BACKLOG.md` | Deferred features and completed roadmap milestones |
+| `Makefile` | Shared commands for installation, testing, typechecking, and pre-commit hooks |
+
+## Package architecture
+
+Dependencies inside `src/mlfw/` point inward toward `core/`, which has no third-party runtime imports. The automated tests in [tests/test_layering.py](tests/test_layering.py) enforce package boundaries and quarantine third-party libraries to their owning adapters:
+
+| Package | Responsibility |
+| --- | --- |
+| `core/` | Domain types (`Batch`, `Sample`, `ModelOutput`, `TargetInfo`, `TensorInfo`), protocols (`ExperimentTracker`, `ArtifactTracker`, `CheckpointWeights`), `ComponentCatalog`, and framework errors |
+| `config/` | YAML loading with `extends` inheritance and OmegaConf interpolation, Pydantic schema (`ExperimentConfig`), recursive `_target_` instantiation, and signature introspection; independent of ML libraries |
+| `data/` | Tabular data sources, split strategies (`random`, `stratified`, `group`, `column`), input and target encoders (`image`, `label`, `mask`, `continuous`, `multilabel`, `identity`, `text`, `raw`), `TableDataset`, collation, and samplers |
+| `transforms/` | Sample-level image pipelines (`albumentations` with multi-view and multi-input routing, plus normalization extraction) and GPU batch transforms (`MixUp`, `CutMix`) |
+| `models/` | `Model` and `ImageModel` base classes, `timm` and `segmentation-models-pytorch` adapters, prediction heads (`linear`, `mlp`, `cosine`, `conv`), projections, feature hooks, and strict weight loading (`load_weights`) |
+| `losses/` | Supervised, segmentation, binned regression (`HLGaussLoss`, `ExpectationLoss`), metric learning (`ArcFaceLoss`), contrastive (`InfoNCELoss`, `TripletMarginLoss`), ranking, and weighted `CompositeLoss` objectives |
+| `metrics/` | TorchMetrics registry, gallery retrieval metrics (`RecallAtK`, `MeanAveragePrecision`, `Verification`), and curve or matrix preparation |
+| `tasks/` | Task contracts (`classification`, `binary_classification`, `multilabel`, `segmentation`, `binary_segmentation`, `regression`, `binned_regression`, `metric_learning`, `contrastive`, `ranking`) defining head outputs, loss wiring, `predict()`, and metric views |
+| `training/` | `TrainingModule` (Lightning orchestration), `TrainingData` (`LightningDataModule`), `TrackerLogger`, and optimizer or scheduler factories (`warmup_cosine`, per-task learning-rate groups) |
+| `callbacks/` | Lightning callbacks (`Freeze`, `EMA`, `Anneal`, `TreeModelSummary`, `MetricsProgressBar`) |
+| `tracking/` | Experiment tracker adapters (`ClearMLTracker` for scalars, curves, confusion matrices, config, and artifact uploads) |
+| `export/` | `DeployableModel` positional tensor wrapper, `Exporter` contract, multi-batch numerical parity verification (`verify_artifact`), `model.json` manifest, and `backends/` (`onnx`, `pt2`, `torchscript`, `mnn`) |
+| `pipeline/` | Composition root (`validate_experiment`, `validate_export`, `run_experiment`, `export_checkpoint`) that wires components, checks cross-component constraints, and configures logging |
+| `cli.py` | Typer CLI entry point exposing `validate`, `train`, `export`, `list`, `inspect`, and `schema` |
+
+## Development
+
+To verify lint, formatting, strict mypy typechecking, and the full pytest suite, run the following commands:
+
+```bash
+.venv/bin/ruff check
+.venv/bin/ruff format --check
+make check
+```
+
+To run all pre-commit hooks across tracked files, run `make pre-commit`. For design principles and working agreements, see [AGENTS.md](AGENTS.md). For planned and deferred work, see [BACKLOG.md](BACKLOG.md).

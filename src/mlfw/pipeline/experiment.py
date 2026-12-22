@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import lightning
 from lightning.pytorch.callbacks import ModelCheckpoint, ProgressBar
 from torch import Tensor
 
 from mlfw.config import ExperimentConfig, format_config_yaml
-from mlfw.core import ComponentCatalog, ConfigError, FrameworkError, RunResult, Stage
-from mlfw.pipeline.build import _assemble_experiment, validate_experiment
+from mlfw.core import (
+    ArtifactKind,
+    ComponentCatalog,
+    ConfigError,
+    FrameworkError,
+    RunResult,
+    Stage,
+)
+from mlfw.export import MANIFEST_SUFFIX, Exporter, ExportManifest, append_suffix
+from mlfw.models import load_weights
+from mlfw.pipeline.build import BuiltExperiment, _assemble_experiment, build_export, validate_experiment
+from mlfw.pipeline.export import EXPORT_DIRNAME, EXPORT_STEM, export_assembled_model
 from mlfw.pipeline.logging import configure_logging, global_rank, log_file_only, reset_logging
+from mlfw.tasks import Task
 from mlfw.training import TrackerLogger
 
 log = logging.getLogger(__name__)
@@ -62,6 +73,39 @@ def _tracking(config: ExperimentConfig, loggers: list[TrackerLogger]) -> Iterato
         raise error
 
 
+def _run_post_fit_export(
+    config: ExperimentConfig,
+    built: BuiltExperiment,
+    loggers: Sequence[TrackerLogger],
+    best_checkpoint: str,
+) -> dict[str, Path]:
+    if not built.exporters or global_rank() != 0:
+        return {}
+    if best_checkpoint:
+        load_weights(built.training_module.model, best_checkpoint)
+    export_dir = config.run.output_dir / EXPORT_DIRNAME
+    destination = export_dir / EXPORT_STEM
+    tasks = {name: cast(Task, module) for name, module in built.training_module.tasks.items()}
+    manifest = export_assembled_model(
+        config,
+        model=built.training_module.model,
+        tasks=tasks,
+        prepared=built.prepared,
+        exporters=built.exporters,
+        destination=destination,
+    )
+    # Upload the manifest last so a remote copy never describes artifacts that failed to arrive.
+    for logger in loggers:
+        all_uploaded = True
+        for record in manifest.artifacts:
+            sidecars = tuple(export_dir / sidecar for sidecar in record.sidecars)
+            if not logger.log_artifact(export_dir / record.file, sidecars=sidecars, kind=ArtifactKind.EXPORT):
+                all_uploaded = False
+        if all_uploaded:
+            logger.log_artifact(append_suffix(destination, MANIFEST_SUFFIX), kind=ArtifactKind.EXPORT)
+    return {record.name: export_dir / record.file for record in manifest.artifacts}
+
+
 def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> RunResult:
     """Run fit and optional test with a complete custom catalog or the process defaults."""
     catalog = validate_experiment(config, catalog=catalog)
@@ -92,8 +136,11 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
             if global_rank() == 0:
                 rendered_config = format_config_yaml(config)
                 config.run.output_dir.mkdir(parents=True, exist_ok=True)
-                (config.run.output_dir / "config.yaml").write_text(rendered_config, encoding="utf-8")
+                config_path = config.run.output_dir / "config.yaml"
+                config_path.write_text(rendered_config, encoding="utf-8")
                 log_file_only(log, f"Resolved config:\n{rendered_config.rstrip()}")
+                for logger in loggers:
+                    logger.log_artifact(config_path, kind=ArtifactKind.CONFIG)
 
             trainer.fit(built.training_module, datamodule=built.data)
             metrics = _extract_scalar_metrics(trainer.callback_metrics)
@@ -120,10 +167,59 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
                 log_file_only(log, f"Final metrics:\n{summary}")
             if best_checkpoint:
                 log.info("Best checkpoint: %s", best_checkpoint)
+                if global_rank() == 0:
+                    for logger in loggers:
+                        logger.log_artifact(Path(best_checkpoint), kind=ArtifactKind.CHECKPOINT)
+
+            exported = _run_post_fit_export(config, built, loggers, best_checkpoint)
+
             return RunResult(
                 run_dir=config.run.output_dir,
                 best_checkpoint=Path(best_checkpoint) if best_checkpoint else None,
                 metrics=metrics,
+                exported=exported,
             )
     finally:
         reset_logging()
+
+
+def _check_checkpoint_collision(checkpoint: Path, exporters: Mapping[str, Exporter], destination: Path) -> None:
+    source = checkpoint.resolve()
+    if append_suffix(destination, MANIFEST_SUFFIX).resolve() == source:
+        raise ConfigError(
+            f"Export manifest would overwrite the input checkpoint '{checkpoint}'. Choose another --output-dir.",
+        )
+    for name, exporter in exporters.items():
+        artifact = exporter.artifact_path(destination)
+        protected = (artifact, *exporter.sidecar_files(artifact))
+        if any(path.resolve() == source for path in protected):
+            raise ConfigError(
+                f"export.{name} would overwrite the input checkpoint '{checkpoint}'. Choose another --output-dir.",
+            )
+
+
+def export_checkpoint(
+    config: ExperimentConfig,
+    *,
+    checkpoint: Path,
+    output_dir: Path | None = None,
+    catalog: ComponentCatalog | None = None,
+) -> ExportManifest:
+    """Build the model from ``config``, strictly load ``checkpoint``, and run configured exporters."""
+    if not config.export:
+        raise ConfigError("No export targets configured. Add entries under 'export' or pass CLI overrides.")
+    if not Path(checkpoint).is_file():
+        raise ConfigError(f"Checkpoint file not found: '{checkpoint}'.")
+    built = build_export(config, catalog=catalog)
+    target_dir = output_dir if output_dir is not None else config.run.output_dir / EXPORT_DIRNAME
+    destination = target_dir / EXPORT_STEM
+    _check_checkpoint_collision(checkpoint, built.exporters, destination)
+    load_weights(built.model, checkpoint)
+    return export_assembled_model(
+        config,
+        model=built.model,
+        tasks=built.tasks,
+        prepared=built.prepared,
+        exporters=built.exporters,
+        destination=destination,
+    )

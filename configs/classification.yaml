@@ -61,6 +61,7 @@ tasks:
     target_encoder: { _target_: label, column: "${vars.target_column}", classes: [red, green, blue] }
     # A project factory can accept (in_features, out_features) and return a Head.
     # head: { _target_: project_heads.bias_free }
+    # export: softmax  # Optional per-task export mode override ('softmax' or 'raw').
     metrics:
       accuracy: { _target_: MulticlassAccuracy, average: macro }
       f1: { _target_: MulticlassF1Score, average: macro }
@@ -75,3 +76,10 @@ training:
 callbacks:
   checkpoint: { _target_: ModelCheckpoint, dirpath: "${run.output_dir}/checkpoints", filename: best, monitor: val/loss, mode: min }
   progress: { _target_: progress }
+
+# Optional post-fit export targets (also used by `mlfw export`):
+# export:
+#   onnx: { _target_: onnx, opset: 18, optimize: true, external_data: false, generic_names: false }
+#   pt2: { _target_: pt2 }
+#   torchscript: { _target_: torchscript }
+#   mnn: { _target_: mnn, fp16: false, generic_names: false }

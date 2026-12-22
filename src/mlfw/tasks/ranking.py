@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from torch import Tensor, nn
@@ -33,6 +33,7 @@ class RankingTask(Task):
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
+    export_modes: ClassVar[tuple[str, ...]] = ("raw",)
     loss: RankingLoss | None
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
@@ -82,6 +83,10 @@ class RankingTask(Task):
     def predict(self, output: Tensor) -> Tensor:
         """Return per-image scores of shape (B, 1) or (B, N, 1) for a group of N images."""
         return output
+
+    def _export_metadata(self, mode: str) -> dict[str, Any]:
+        del mode
+        return {"semantics": "score"}
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None

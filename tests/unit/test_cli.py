@@ -230,12 +230,113 @@ def test_cli_schema_writes_json_file(isolated_cli: typer.Typer, tmp_path: Path) 
     assert "training.optimizer.lr" in description
 
 
-def test_cli_unimplemented_export_exits_with_code_2(isolated_cli: typer.Typer, tmp_path: Path) -> None:
-    args = [
+def test_cli_export_fails_cleanly_without_targets_or_config(
+    isolated_cli: typer.Typer,
+    write_yaml: Callable[[str, str], Path],
+    tmp_path: Path,
+) -> None:
+    missing_args = [
         "export",
         "--checkpoint",
         str(tmp_path / "best.ckpt"),
         "--config",
-        str(tmp_path / "exp.yaml"),
+        str(tmp_path / "missing.yaml"),
     ]
-    assert runner.invoke(isolated_cli, args).exit_code == 2
+    res = runner.invoke(isolated_cli, missing_args)
+    assert res.exit_code == 1
+    assert "Config error:" in res.output
+
+    no_export_cfg = write_yaml(
+        "no_export.yaml",
+        """
+data:
+  source: { _target_: table, path: train.csv }
+  split: { _target_: random }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, name: resnet18 }
+tasks:
+  y:
+    _target_: classification
+    target_encoder: { _target_: label, column: label, classes: [cat, dog] }
+training:
+  optimizer: { _target_: AdamW, lr: 0.001 }
+""",
+    )
+    res_no_targets = runner.invoke(
+        isolated_cli,
+        ["export", "--checkpoint", str(tmp_path / "best.ckpt"), "--config", str(no_export_cfg)],
+    )
+    assert res_no_targets.exit_code == 1
+    assert "No export targets configured" in res_no_targets.output
+
+
+def test_cli_list_and_inspect_export_and_task_modes() -> None:
+    listed = runner.invoke(app, ["list", "export"])
+    assert listed.exit_code == 0
+    for backend in ("onnx", "pt2", "torchscript", "mnn"):
+        assert backend in listed.stdout
+
+    inspected_onnx = runner.invoke(app, ["inspect", "export", "onnx"], env={"COLUMNS": "140"})
+    assert inspected_onnx.exit_code == 0
+    assert "opset" in inspected_onnx.stdout
+    assert "external_data" in inspected_onnx.stdout
+
+    inspected_task = runner.invoke(app, ["inspect", "tasks", "classification"], env={"COLUMNS": "140"})
+    assert inspected_task.exit_code == 0
+    assert "Export modes:" in inspected_task.stdout
+    assert "softmax (default), raw" in inspected_task.stdout
+
+
+def test_cli_train_prints_export_table_when_exports_present(
+    isolated_cli: typer.Typer,
+    write_yaml: Callable[[str, str], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlfw.core import RunResult
+    from mlfw.export import ArtifactRecord, ExportManifest, InputRecord, OutputRecord
+    from mlfw.export.verify import Parity
+
+    run_dir = tmp_path / "run"
+    export_dir = run_dir / "export"
+    manifest = ExportManifest(
+        inputs=(InputRecord(name="image", shape=(3, 16, 16), dtype="float32"),),
+        outputs=(OutputRecord(name="y", mode="softmax", shape=(2,), dtype="float32"),),
+        artifacts=(
+            ArtifactRecord(
+                name="onnx",
+                file="model.onnx",
+                sidecars=(),
+                exporter="OnnxExporter",
+                metadata={},
+                parity=Parity(batches=(2, 1), max_diff=1e-6, allowance_used=0.01, atol=1e-4, rtol=1e-3),
+            ),
+        ),
+    )
+    manifest.save(export_dir / "model.json")
+    exp_path = write_yaml(
+        "train_export.yaml",
+        f"""
+run: {{ output_dir: {run_dir} }}
+data:
+  source: {{ _target_: table, path: train.csv }}
+  split: {{ _target_: random }}
+  inputs: {{ image: {{ _target_: image, column: path }} }}
+model: {{ _target_: timm, name: resnet18 }}
+tasks:
+  y:
+    _target_: classification
+    target_encoder: {{ _target_: label, column: label, classes: [cat, dog] }}
+training:
+  optimizer: {{ _target_: AdamW, lr: 0.001 }}
+""",
+    )
+    monkeypatch.setattr(
+        "mlfw.cli.run_experiment",
+        lambda config, catalog=None: RunResult(run_dir=run_dir, exported={"onnx": export_dir / "model.onnx"}),
+    )
+    res = runner.invoke(isolated_cli, ["train", str(exp_path)])
+    assert res.exit_code == 0, res.output
+    assert "Exported" in res.output
+    assert "Tol. used" in res.output
+    assert "model.onnx" in res.output

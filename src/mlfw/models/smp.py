@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from functools import cached_property, partial
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import segmentation_models_pytorch as smp
 from segmentation_models_pytorch.base.heads import SegmentationHead
@@ -17,7 +17,7 @@ from mlfw.core import ConfigError, Layout, ModelError, TensorInfo
 from mlfw.models.base import FeatureKey, ImageModel
 from mlfw.models.heads import Head
 from mlfw.models.registry import model_registry
-from mlfw.models.weights import load_backbone_weights
+from mlfw.models.weights import load_weights
 
 _SMP_IGNORED_HEAD_PREFIXES = ("segmentation_head.", "classification_head.", "heads.", "projection.")
 
@@ -50,6 +50,11 @@ class SmpModel(ImageModel):
     Earlier v3 checkpoints trained on unnormalized stages have the same weight keys
     but can produce different predictions.
     """
+
+    initial_weight_overrides: ClassVar[Mapping[str, Any]] = {
+        "encoder_weights": None,
+        "checkpoint_path": None,
+    }
 
     def __init__(
         self,
@@ -86,7 +91,7 @@ class SmpModel(ImageModel):
 
         self._decoder_channels, self._new_head = _build_native_head_factory(native)
         if checkpoint_path is not None:
-            load_backbone_weights(self, checkpoint_path, ignored_prefixes=_SMP_IGNORED_HEAD_PREFIXES)
+            load_weights(self, checkpoint_path, ignored_prefixes=_SMP_IGNORED_HEAD_PREFIXES)
 
     @cached_property
     def feature_info(self) -> Mapping[str, TensorInfo]:

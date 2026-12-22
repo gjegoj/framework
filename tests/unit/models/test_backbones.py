@@ -238,7 +238,7 @@ def test_checkpoint_path_rejects_invalid_mismatched_and_conflicting_configs(tmp_
 def test_weights_loader_handles_composite_timm_head_and_nested_encoder_prefix(tmp_path: Path) -> None:
     from torch import nn
 
-    from mlfw.models.weights import load_backbone_weights
+    from mlfw.models.weights import load_weights
 
     # Native timm model whose num_classes=0 drops both head.bn and head.linear.
     torch.manual_seed(31)
@@ -264,5 +264,5 @@ def test_weights_loader_handles_composite_timm_head_and_nested_encoder_prefix(tm
     target = _NestedEncoder()
     with torch.no_grad():
         target.encoder.weight.zero_()
-    load_backbone_weights(target, wrapped_path, strip_prefixes=("encoder.",))
+    load_weights(target, wrapped_path, strip_prefixes=("encoder.",))
     torch.testing.assert_close(target.encoder.weight, source.encoder.weight)

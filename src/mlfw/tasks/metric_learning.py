@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -21,6 +21,7 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.losses import ArcFaceLoss
+from mlfw.tasks._export import L2Normalize
 from mlfw.tasks.base import Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
@@ -38,6 +39,8 @@ class MetricLearningTask(Task):
         embedding_dim (int): Output embedding dimensionality shared with the head and default ``ArcFaceLoss``.
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
+
+    export_modes: ClassVar[tuple[str, ...]] = ("normalize", "raw")
 
     def __init__(self, target_info: TargetInfo, embedding_dim: int, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
@@ -81,6 +84,15 @@ class MetricLearningTask(Task):
     def predict(self, output: Tensor) -> Tensor:
         """Return unit-length L2-normalized embedding directions (float32-safe for fp16 inputs)."""
         return F.normalize(output.float(), dim=1).to(dtype=output.dtype)
+
+    def _export_postprocess(self, mode: str) -> nn.Module | None:
+        if mode == "normalize":
+            return L2Normalize(dim=-1)
+        return super()._export_postprocess(mode)
+
+    def _export_metadata(self, mode: str) -> dict[str, Any]:
+        del mode
+        return {"semantics": "embedding"}
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None

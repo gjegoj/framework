@@ -11,6 +11,7 @@ from torch import Tensor, nn
 
 from mlfw.core import Batch, ConfigError, DataError, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.losses import CompositeLoss, validate_supervised_loss
+from mlfw.tasks._export import TaskPredict
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +32,8 @@ class Task(nn.Module, ABC):
 
     The builder passes ``target_info`` and supplies ``weight`` when explicitly named in the constructor
     or factory. In Python, call ``set_loss()`` for the default or ``set_loss(module)`` before training.
+    To customize export behavior, declare ``export_modes`` (first entry is the default) and override
+    ``_export_postprocess`` and ``_export_metadata``.
 
     Args:
         target_info (TargetInfo): Task name and metadata for the corresponding batch target, if present.
@@ -39,6 +42,24 @@ class Task(nn.Module, ABC):
 
     metric_views: ClassVar[tuple[str, ...]] = ()
     """Additional metric views selectable by name; omitting ``view`` uses the task default."""
+
+    export_modes: ClassVar[tuple[str, ...]] = ("predict", "raw")
+    """Supported ``tasks.<name>.export`` modes; the first entry is the default."""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "export_modes" in cls.__dict__:
+            modes = cls.__dict__["export_modes"]
+            if (
+                not isinstance(modes, tuple)
+                or not modes
+                or not all(isinstance(mode, str) and mode.strip() for mode in modes)
+                or len(set(modes)) != len(modes)
+            ):
+                raise ConfigError(
+                    f"{cls.__name__}.export_modes must be a non-empty tuple of unique non-blank strings, "
+                    f"got {modes!r}.",
+                )
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__()
@@ -66,6 +87,50 @@ class Task(nn.Module, ABC):
     @abstractmethod
     def predict(self, output: Tensor) -> Tensor:
         """Convert raw head outputs into user-facing predictions (probabilities, values, or embeddings)."""
+
+    @classmethod
+    def allowed_export_modes(cls) -> tuple[str, ...]:
+        """Return valid export modes for ``cls``, putting ``'predict'`` first if a subclass overrides ``predict``."""
+        owner = next(base for base in cls.__mro__ if issubclass(base, Task) and "export_modes" in base.__dict__)
+        modes = owner.export_modes
+        if cls.predict is not owner.predict and "predict" not in modes:
+            return ("predict", *modes)
+        return modes
+
+    def resolve_export_mode(self, mode: str | None = None) -> str:
+        """Validate ``mode`` against ``allowed_export_modes()`` or return the default."""
+        allowed = type(self).allowed_export_modes()
+        resolved = allowed[0] if mode is None else mode
+        if resolved not in allowed:
+            raise ConfigError(
+                f"tasks.{self.name}.export: {type(self).__name__} supports {list(allowed)}, got {resolved!r}."
+            )
+        return resolved
+
+    def export_postprocess(self, mode: str | None = None) -> nn.Module | None:
+        """Return an ``nn.Module`` postprocessor for ``mode``, or ``None`` for raw head outputs."""
+        resolved = self.resolve_export_mode(mode)
+        if resolved == "raw":
+            return None
+        if resolved == "predict":
+            return TaskPredict(self)
+        return self._export_postprocess(resolved)
+
+    def _export_postprocess(self, mode: str) -> nn.Module | None:
+        """Override to supply built-in postprocessors for custom declared ``export_modes``."""
+        raise ConfigError(f"tasks.{self.name}.export: {type(self).__name__} has no postprocessor for mode {mode!r}.")
+
+    def export_metadata(self, mode: str | None = None) -> dict[str, Any]:
+        """Return JSON-serializable manifest metadata describing the exported output for ``mode``."""
+        resolved = self.resolve_export_mode(mode)
+        return self._export_metadata(resolved)
+
+    def _export_metadata(self, mode: str) -> dict[str, Any]:
+        """Override to customize semantics or omit training-only metadata from ``model.json``."""
+        del mode
+        if self.target_info.classes is not None:
+            return {"classes": list(self.target_info.classes)}
+        return {}
 
     def default_loss(self) -> nn.Module:
         """Build a fresh default loss when the task has one."""

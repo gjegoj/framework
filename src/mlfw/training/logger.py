@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +11,16 @@ from lightning import LightningModule
 from lightning.pytorch.loggers import Logger
 from lightning.pytorch.utilities.rank_zero import rank_zero_only
 
-from mlfw.core import ConfigError, Curve, ExperimentTracker, FrameworkError, Matrix, Stage
+from mlfw.core import (
+    ArtifactKind,
+    ArtifactTracker,
+    ConfigError,
+    Curve,
+    ExperimentTracker,
+    FrameworkError,
+    Matrix,
+    Stage,
+)
 from mlfw.metrics.results import MetricResults
 
 log = logging.getLogger(__name__)
@@ -61,6 +70,24 @@ class TrackerLogger(Logger):
     def log_matrix(self, title: str, matrix: Matrix, *, step: int) -> None:
         """Deliver one prepared matrix at the given model step."""
         self._write(self.tracker.log_matrix, title, matrix, step=step)
+
+    def log_artifact(
+        self,
+        path: Path,
+        *,
+        sidecars: Sequence[Path] = (),
+        kind: ArtifactKind | str = ArtifactKind.ARTIFACT,
+    ) -> bool:
+        """Deliver one run file without interrupting training or silencing subsequent metrics."""
+        rank = int(getattr(rank_zero_only, "rank", 0) or 0)
+        if not isinstance(self.tracker, ArtifactTracker) or rank != 0 or self.module.global_rank != 0:
+            return True
+        try:
+            self.tracker.log_artifact(path, sidecars=sidecars, kind=kind)
+        except Exception as exc:
+            log.warning("tracking.%s failed to upload %s '%s': %s", self.destination, kind, path.name, exc)
+            return False
+        return True
 
     @rank_zero_only
     def _write(self, send: Callable[..., None], key: str, *args: Any, **kwargs: Any) -> None:
