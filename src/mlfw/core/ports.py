@@ -64,7 +64,19 @@ class TargetEncoder(ABC):
     Return that name in ``TargetInfo``. For masks, set ``geometry=Geometry.MASK``
     there so image transforms and the task share the same spatial contract.
     With multiple images, expose ``image_input`` to identify the matching image.
+    For schema-only carry-over heads without a dataset column, return ``has_column=False``
+    and implement ``describe()`` returning ``TargetInfo(..., has_target=False)``;
+    ``fit``, ``validate``, ``load``, and ``encode`` must not be called when ``has_column`` is ``False``.
     """
+
+    @property
+    def has_column(self) -> bool:
+        """Whether this encoder reads target values from dataset columns."""
+        return True
+
+    def describe(self) -> TargetInfo:
+        """Return target metadata without reading dataset rows (used for schema-only carry-over heads)."""
+        raise NotImplementedError(f"{type(self).__name__} does not support schema-only describe() without a column.")
 
     @abstractmethod
     def fit(self, train_frame: Any) -> TargetInfo:

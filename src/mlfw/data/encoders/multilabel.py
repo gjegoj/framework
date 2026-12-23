@@ -45,16 +45,17 @@ class MultilabelEncoder(TargetEncoder):
 
     Args:
         name (str): Task key supplied by the experiment builder.
-        column (str | Sequence[str]): Delimited label column or sequence of binary indicator columns.
-        classes (ClassVocabulary | None): Explicit class vocabulary (required for a single delimited column; optional
-            renaming for indicator columns).
+        column (str | Sequence[str] | None): Delimited label column, sequence of binary indicator columns, or ``None``
+            for schema-only carry-over heads.
+        classes (ClassVocabulary | None): Explicit class vocabulary (required for a single delimited column or when
+            ``column`` is ``None``; optional renaming for indicator columns).
         delimiter (str): Separator for delimited string cells. Defaults to ``','``.
     """
 
     def __init__(
         self,
         name: str,
-        column: str | Sequence[str],
+        column: str | Sequence[str] | None,
         *,
         classes: ClassVocabulary | None = None,
         delimiter: str = ",",
@@ -65,8 +66,13 @@ class MultilabelEncoder(TargetEncoder):
             raise ConfigError(f"{self._context}: 'delimiter' cannot be empty.")
         self.delimiter = delimiter
 
-        if isinstance(column, str):
-            self.column: str | tuple[str, ...] = validate_column(column, context=self._context)
+        if column is None:
+            if classes is None:
+                raise ConfigError(f"{self._context}: explicit 'classes' is required when column is None.")
+            self.column: str | tuple[str, ...] | None = None
+            self.classes = resolve_classes(classes, context=self._context)
+        elif isinstance(column, str):
+            self.column = validate_column(column, context=self._context)
             if classes is None:
                 raise ConfigError(f"{self._context}: explicit 'classes' is required for a single delimited column.")
             self.classes = resolve_classes(classes, context=self._context)
@@ -80,6 +86,19 @@ class MultilabelEncoder(TargetEncoder):
                 )
 
         self._lookup = {label: index for index, label in enumerate(self.classes)}
+
+    @property
+    def has_column(self) -> bool:
+        return self.column is not None
+
+    def describe(self) -> TargetInfo:
+        """Return ``TargetInfo`` for the declared vocabulary."""
+        return TargetInfo(
+            name=self.name,
+            classes=self.classes,
+            num_outputs=len(self.classes),
+            has_target=self.has_column,
+        )
 
     def _parse_labels(self, raw: Any) -> list[str]:
         if isinstance(raw, str):
@@ -96,15 +115,15 @@ class MultilabelEncoder(TargetEncoder):
 
     def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
         """Validate ``train_frame`` and return ``TargetInfo`` for the declared vocabulary."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         self.validate(train_frame)
-        return TargetInfo(
-            name=self.name,
-            classes=self.classes,
-            num_outputs=len(self.classes),
-        )
+        return self.describe()
 
     def validate(self, frame: pd.DataFrame) -> None:
         """Verify columns and every row's labels or numeric indicator values."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         if isinstance(self.column, str):
             require_columns(frame, (self.column,), context=self._context)
             unknown = {
@@ -124,6 +143,8 @@ class MultilabelEncoder(TargetEncoder):
 
     def load(self, row: Mapping[str, Any]) -> list[str]:
         """Read active label names from ``row``."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         if isinstance(self.column, str):
             return self._parse_labels(read_cell(row, self.column, context=self._context))
 
@@ -135,6 +156,8 @@ class MultilabelEncoder(TargetEncoder):
 
     def encode(self, value: Any) -> torch.Tensor:
         """Encode active label names into a ``float32`` multi-hot vector."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         vector = torch.zeros(len(self.classes), dtype=torch.float32)
         for label in value:
             idx = lookup_class(label, self._lookup, context=self._context)

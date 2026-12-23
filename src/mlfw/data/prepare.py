@@ -74,9 +74,10 @@ def prepare_table_data(
     _validate_inputs(frames, aux, role="aux")
 
     input_infos = {name: encoder.describe(name) for name, encoder in inputs.items()}
+    active_targets = {name: encoder for name, encoder in targets.items() if encoder.has_column}
     target_infos = _fit_targets(frames[Stage.TRAIN], targets)
-    stage_transforms = _resolve_transforms(transforms, inputs, targets, target_infos, aux)
-    _validate_eval_targets(frames, targets)
+    stage_transforms = _resolve_transforms(transforms, inputs, active_targets, target_infos, aux)
+    _validate_eval_targets(frames, active_targets)
 
     train_sampler = None
     if sampler is not None:
@@ -91,7 +92,7 @@ def prepare_table_data(
         datasets[stage] = TableDataset(
             frame,
             inputs=inputs,
-            targets=targets,
+            targets=active_targets,
             aux=aux,
             transforms=stage_transforms.get(stage, ()),
             meta_columns=columns,
@@ -141,9 +142,17 @@ def _fit_targets(train_frame: pd.DataFrame, targets: Mapping[str, TargetEncoder]
     target_infos = {}
     for name, encoder in targets.items():
         with _encoder_context(Stage.TRAIN, "target", name):
-            info = encoder.fit(train_frame)
-            if not isinstance(info, TargetInfo) or info.name != name or not info.has_target:
-                raise ConfigError("Expected TargetInfo with the same name and has_target=True.")
+            if encoder.has_column:
+                info = encoder.fit(train_frame)
+                if not isinstance(info, TargetInfo) or info.name != name or not info.has_target:
+                    raise ConfigError("Expected TargetInfo with the same name and has_target=True.")
+            else:
+                try:
+                    info = encoder.describe()
+                except NotImplementedError as exc:
+                    raise ConfigError(str(exc)) from exc
+                if not isinstance(info, TargetInfo) or info.name != name or info.has_target:
+                    raise ConfigError("Expected TargetInfo with the same name and has_target=False.")
         target_infos[name] = info
     return target_infos
 

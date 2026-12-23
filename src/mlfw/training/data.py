@@ -12,6 +12,7 @@ import lightning
 import torch
 from lightning.fabric.utilities.seed import pl_worker_init_function
 from lightning.pytorch.overrides.distributed import UnrepeatedDistributedSampler
+from lightning.pytorch.trainer.states import TrainerFn
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from mlfw.core import Batch, BatchTransform, ConfigError, DataError, DatasetInfo, Sample, Stage
@@ -61,7 +62,7 @@ class TrainingData(lightning.LightningDataModule):
 
     def setup(self, stage: str) -> None:
         """Reset per-fit logging state and announce any configured training batch transform."""
-        if stage != "fit" or self._batch_transform is None:
+        if stage != TrainerFn.FITTING or self._batch_transform is None:
             return
         self._logged_batch_transform_stop = False
         name = getattr(self._batch_transform, "__name__", type(self._batch_transform).__name__)

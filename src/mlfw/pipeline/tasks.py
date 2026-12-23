@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from torch import nn
 
 from mlfw.config import ComponentConfig, ExperimentConfig, LossTermConfig, MetricConfig, TaskConfig, instantiate
-from mlfw.core import Category, ComponentCatalog, ConfigError, FrameworkError, Registry, TargetInfo, TensorInfo
+from mlfw.core import Category, ComponentCatalog, ConfigError, FrameworkError, Registry, Stage, TargetInfo, TensorInfo
 from mlfw.data import PreparedData
 from mlfw.losses import CompositeLoss, iter_loss_terms
 from mlfw.metrics.results import is_native_plot, validate_curve_options
@@ -18,21 +19,38 @@ from mlfw.pipeline.export import resolve_task_export
 from mlfw.tasks import Task
 
 
+@dataclass(frozen=True, slots=True)
+class BuiltTasks:
+    """Assembled tasks split explicitly into all model heads vs. actively trained tasks."""
+
+    tasks: dict[str, Task]
+    trained_tasks: dict[str, Task]
+    outputs: dict[str, TensorInfo]
+    metrics: dict[str, dict[str | None, dict[str, Any]]]
+
+
 def build_tasks(
     config: ExperimentConfig,
     catalog: ComponentCatalog,
     *,
     prepared: PreparedData,
     grouping: InputGrouping,
-) -> tuple[dict[str, Task], dict[str, TensorInfo], dict[str, dict[str | None, dict[str, Any]]]]:
+    active_stages: Collection[Stage] = tuple(Stage),
+) -> BuiltTasks:
     """Construct all configured tasks together with their losses, output info, and metrics."""
     tasks: dict[str, Task] = {}
+    trained_tasks: dict[str, Task] = {}
     task_outputs: dict[str, TensorInfo] = {}
     metrics: dict[str, dict[str | None, dict[str, Any]]] = {}
     has_projection = config.model.projection is not None
 
     for task_name, task_config in config.tasks.items():
         task = build_task_shell(task_name, task_config, catalog, prepared=prepared, grouping=grouping)
+        if not task.target_info.has_target and task_config.target_encoder is not None:
+            _validate_carryover_task(task_name, task_config)
+            task_outputs[task_name] = task.output_info
+            tasks[task_name] = task
+            continue
         if grouping.is_grouped:
             _validate_grouped_task(task_name, task_config, has_projection=has_projection)
 
@@ -43,14 +61,15 @@ def build_tasks(
         task.set_loss(loss)
         task.lr = task_config.lr
         if getattr(task.loss, "uses_in_batch_negatives", False):
-            validate_in_batch_negatives(config, prepared)
+            validate_in_batch_negatives(config, prepared, stages=active_stages)
         tasks[task_name] = task
+        trained_tasks[task_name] = task
         if task_config.metrics:
             metrics[task_name] = _build_task_metrics(
                 task_config.metrics, catalog, task=task, has_tracking=bool(config.tracking)
             )
 
-    return tasks, task_outputs, metrics
+    return BuiltTasks(tasks=tasks, trained_tasks=trained_tasks, outputs=task_outputs, metrics=metrics)
 
 
 def build_task_shell(
@@ -100,6 +119,27 @@ def _instantiate_task(task_config: TaskConfig, catalog: ComponentCatalog, target
     if task.weight != task_config.weight:
         raise ConfigError(f"Task '{task_name}' expected weight {task_config.weight}, got {task.weight}.")
     return task
+
+
+def _validate_carryover_task(task_name: str, task_config: TaskConfig) -> None:
+    issues: list[str] = []
+    if task_config.weight != 0.0:
+        issues.append("set weight=0.0")
+    forbidden = [
+        label
+        for label, present in (
+            ("loss", task_config.loss is not None),
+            ("metrics", bool(task_config.metrics)),
+            ("lr", task_config.lr is not None),
+        )
+        if present
+    ]
+    if forbidden:
+        issues.append(f"remove {', '.join(forbidden)}")
+    if issues:
+        raise ConfigError(
+            f"tasks.{task_name} has target_encoder with column=None; {'; '.join(issues)}.",
+        )
 
 
 def _validate_grouped_task(task_name: str, task_config: TaskConfig, *, has_projection: bool) -> None:

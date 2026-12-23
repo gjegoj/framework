@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from lightning.pytorch.callbacks import (
@@ -57,6 +57,7 @@ def build_callbacks(
     model: Model,
     tasks: Mapping[str, Task],
     has_test: bool,
+    carryover_tasks: Sequence[str] = (),
 ) -> list[Callback]:
     """Instantiate, validate, wire, and order configured Lightning callbacks."""
     registry = catalog.lookup(Category.CALLBACKS)
@@ -67,6 +68,8 @@ def build_callbacks(
     checkpoints: list[str] = []
     weights_only_checkpoints: list[str] = []
     explicit_progress_bar = config.training.extra_kwargs().get("enable_progress_bar")
+    carryover_task_set = frozenset(carryover_tasks)
+    carryover_heads = tuple(f"heads.{name}" for name in carryover_tasks)
 
     for name, callback_config in config.callbacks.items():
         callback = instantiate(callback_config, registry)
@@ -90,7 +93,14 @@ def build_callbacks(
         if isinstance(callback, Freeze):
             _validate_freeze_overlap(name, callback, model, frozen_parameters)
         if isinstance(callback, Anneal):
-            _validate_anneal_callback(name, callback, tasks, config.training.max_epochs, annealed_targets)
+            _validate_anneal_callback(
+                name,
+                callback,
+                tasks,
+                config.training.max_epochs,
+                annealed_targets,
+                carryover_tasks=carryover_task_set,
+            )
         callbacks.append(callback)
 
     _validate_averaging_checkpoints(
@@ -99,6 +109,8 @@ def build_callbacks(
         weights_only_checkpoints,
         has_test=has_test,
     )
+    if carryover_heads:
+        callbacks.extend(_build_carryover_freezes(config, callbacks, model, carryover_heads))
 
     # Run ModelSummary after other on_fit_start hooks (e.g. Freeze) so trainable parameter counts stay accurate.
     return [callback for callback in callbacks if not isinstance(callback, ModelSummary)] + [
@@ -139,13 +151,53 @@ def _register_singleton_callback(
         seen_singletons[base] = (name, callback)
 
 
+def _iter_freeze_parameters(targets: Sequence[nn.Module | nn.Parameter]) -> Iterator[nn.Parameter]:
+    for target in targets:
+        if isinstance(target, nn.Parameter):
+            yield target
+        else:
+            yield from target.parameters()
+
+
+def _build_carryover_freezes(
+    config: ExperimentConfig,
+    callbacks: Sequence[Callback],
+    model: Model,
+    carryover_heads: Sequence[str],
+) -> list[Freeze]:
+    user_freezes = [
+        (name, callback)
+        for name, callback in zip(config.callbacks, callbacks, strict=True)
+        if isinstance(callback, Freeze)
+    ]
+    covered_permanent: set[str] = set()
+    for head_path in carryover_heads:
+        head_module = model.get_submodule(head_path)
+        head_param_ids = {id(param) for param in head_module.parameters()}
+        for freeze_name, freeze_callback in user_freezes:
+            targets = freeze_callback.resolve_targets(model)
+            target_modules = {mod for target in targets if isinstance(target, nn.Module) for mod in target.modules()}
+            target_param_ids = {id(param) for param in _iter_freeze_parameters(targets)}
+            overlaps = head_module in target_modules or bool(head_param_ids & target_param_ids)
+            if not overlaps:
+                continue
+            if freeze_callback.until is not None or freeze_callback.train_bn:
+                raise ConfigError(
+                    f"callbacks.{freeze_name} cannot temporarily freeze or train BatchNorm on carry-over head "
+                    f"'{head_path}'. Use a permanent Freeze with train_bn=False or omit it.",
+                )
+            if head_module in target_modules or (head_param_ids and head_param_ids <= target_param_ids):
+                covered_permanent.add(head_path)
+    uncovered = [head_path for head_path in carryover_heads if head_path not in covered_permanent]
+    return [Freeze(modules=uncovered, until=None, train_bn=False)] if uncovered else []
+
+
 def _validate_freeze_overlap(name: str, callback: Freeze, model: Model, frozen_parameters: dict[int, str]) -> None:
-    for target in callback.resolve_modules(model):
-        for parameter in target.parameters():
-            parameter_id = id(parameter)
-            if (other := frozen_parameters.get(parameter_id)) is not None and other != name:
-                raise ConfigError(f"callbacks.{name} overlaps with callbacks.{other} on shared model parameters.")
-            frozen_parameters[parameter_id] = name
+    for parameter in _iter_freeze_parameters(callback.resolve_targets(model)):
+        parameter_id = id(parameter)
+        if (other := frozen_parameters.get(parameter_id)) is not None and other != name:
+            raise ConfigError(f"callbacks.{name} overlaps with callbacks.{other} on shared model parameters.")
+        frozen_parameters[parameter_id] = name
 
 
 def _validate_anneal_callback(
@@ -154,6 +206,8 @@ def _validate_anneal_callback(
     tasks: Mapping[str, Task],
     max_epochs: int,
     annealed_targets: dict[tuple[str, str], str],
+    *,
+    carryover_tasks: frozenset[str] = frozenset(),
 ) -> None:
     key = (callback.task, callback.parameter)
     if (other := annealed_targets.get(key)) is not None:
@@ -161,17 +215,21 @@ def _validate_anneal_callback(
             f"callbacks.{name} conflicts with callbacks.{other}: both anneal '{callback.task}.{callback.parameter}'.",
         )
     annealed_targets[key] = name
-    callback.attach_target(*_resolve_anneal_target(callback, tasks))
+    callback.attach_target(*_resolve_anneal_target(callback, tasks, carryover_tasks=carryover_tasks))
     callback.resolve_epoch_range(max_epochs)
 
 
 def _resolve_anneal_target(
     callback: Anneal,
     tasks: Mapping[str, Task],
+    *,
+    carryover_tasks: frozenset[str] = frozenset(),
 ) -> tuple[Callable[[], float], Callable[[float], None]]:
     task = tasks.get(callback.task)
     if task is None:
         raise ConfigError(f"Anneal: unknown task '{callback.task}'. Available tasks: {sorted(tasks)}.")
+    if callback.task in carryover_tasks or task.loss is None:
+        raise ConfigError(f"Anneal: task '{callback.task}' has no loss and cannot be annealed.")
 
     term, separator, attribute = callback.parameter.partition(".")
     if not separator:

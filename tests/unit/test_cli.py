@@ -340,3 +340,78 @@ training:
     assert "Exported" in res.output
     assert "Tol. used" in res.output
     assert "model.onnx" in res.output
+
+
+def test_cli_test_fails_cleanly_on_missing_checkpoint_or_config(
+    isolated_cli: typer.Typer,
+    write_yaml: Callable[[str, str], Path],
+    tmp_path: Path,
+) -> None:
+    missing_cfg = runner.invoke(
+        isolated_cli,
+        ["test", "--checkpoint", str(tmp_path / "best.ckpt"), "--config", str(tmp_path / "missing.yaml")],
+    )
+    assert missing_cfg.exit_code == 1
+    assert "Config error:" in missing_cfg.output
+
+    cfg = write_yaml(
+        "test_cfg.yaml",
+        """
+data:
+  source: { _target_: table, path: train.csv }
+  split: { _target_: random }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, name: resnet18 }
+tasks:
+  y:
+    _target_: classification
+    target_encoder: { _target_: label, column: label, classes: [cat, dog] }
+training:
+  optimizer: { _target_: AdamW, lr: 0.001 }
+""",
+    )
+    missing_ckpt = runner.invoke(
+        isolated_cli,
+        ["test", "--checkpoint", str(tmp_path / "missing.ckpt"), "--config", str(cfg)],
+    )
+    assert missing_ckpt.exit_code == 1
+    assert "Config error:" in missing_ckpt.output
+
+
+def test_cli_test_prints_sorted_metrics_table(
+    isolated_cli: typer.Typer,
+    write_yaml: Callable[[str, str], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exp_path = write_yaml(
+        "test_ok.yaml",
+        """
+data:
+  source: { _target_: table, path: train.csv }
+  split: { _target_: random }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, name: resnet18 }
+tasks:
+  y:
+    _target_: classification
+    target_encoder: { _target_: label, column: label, classes: [cat, dog] }
+training:
+  optimizer: { _target_: AdamW, lr: 0.001 }
+""",
+    )
+    monkeypatch.setattr(
+        "mlfw.cli.evaluate_checkpoint",
+        lambda config, checkpoint, catalog=None: {"test/loss": 0.25, "test/y/acc": 0.9},
+    )
+    res = runner.invoke(
+        isolated_cli,
+        ["test", "--checkpoint", str(tmp_path / "best.ckpt"), "--config", str(exp_path)],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Test Metrics" in res.output
+    assert "test/loss" in res.output
+    assert "0.250000" in res.output
+    assert "test/y/acc" in res.output
+    assert "0.900000" in res.output
+    assert res.output.index("test/loss") < res.output.index("test/y/acc")

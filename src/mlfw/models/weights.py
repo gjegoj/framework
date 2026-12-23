@@ -14,7 +14,7 @@ from mlfw.core import ConfigError
 log = logging.getLogger(__name__)
 
 
-def _read_state_dict(path: Path) -> dict[str, Tensor]:
+def read_state_dict(path: Path) -> dict[str, Tensor]:
     if not path.is_file():
         raise ConfigError(f"Checkpoint file not found: '{path}'.")
     try:
@@ -30,38 +30,55 @@ def _read_state_dict(path: Path) -> dict[str, Tensor]:
     return {str(key): value for key, value in payload.items()}
 
 
+def _matches_prefix(key: str, prefixes: tuple[str, ...]) -> bool:
+    return any(
+        key.startswith(prefix) if prefix.endswith(".") else (key == prefix or key.startswith(f"{prefix}."))
+        for prefix in prefixes
+    )
+
+
 def load_weights(
     module: nn.Module,
     checkpoint_path: str | Path,
     *,
     strip_prefixes: Sequence[str] = (),
     ignored_prefixes: Sequence[str] = (),
+    allow_missing_prefixes: Sequence[str] = (),
+    root_prefix: str = "model.",
 ) -> None:
     """Strictly load weights from ``checkpoint_path`` into ``module``, dropping only declared prefixes.
 
-    Extracts the ``model.`` subtree from Lightning checkpoints (ignoring task losses and metrics)
-    or loads a direct ``state_dict`` checkpoint.
+    Extracts the ``root_prefix`` subtree from Lightning checkpoints (default ``'model.'``, ignoring task
+    losses and metrics) or loads a direct ``state_dict`` checkpoint.
 
     Args:
         module (nn.Module): Target module whose full ``state_dict`` must be satisfied.
         checkpoint_path (str | Path): Path to a raw ``state_dict`` or wrapped (``state_dict`` / ``model``) checkpoint.
-        strip_prefixes (Sequence[str]): Optional wrapper prefixes (after ``"model."``) to strip when aligning keys.
+        strip_prefixes (Sequence[str]): Optional wrapper prefixes (after ``root_prefix``) to strip when aligning keys.
         ignored_prefixes (Sequence[str]): Known head/auxiliary key prefixes allowed to be discarded.
+        allow_missing_prefixes (Sequence[str]): Submodule prefixes permitted to be absent from ``checkpoint_path``.
+        root_prefix (str): Primary subtree prefix in Lightning checkpoints (defaults to ``'model.'``).
     """
     path = Path(checkpoint_path)
-    state = _read_state_dict(path)
+    state = read_state_dict(path)
     wanted = set(module.state_dict())
 
-    for prefix in ("model.", *strip_prefixes):
-        if wanted <= state.keys():
+    allowed_missing = tuple(allow_missing_prefixes)
+    required = {key for key in wanted if not (allowed_missing and _matches_prefix(key, allowed_missing))}
+
+    candidate_prefixes = ((root_prefix,) if root_prefix else ()) + tuple(strip_prefixes)
+    for prefix in candidate_prefixes:
+        if required and required <= state.keys():
             break
         if matched := {key.removeprefix(prefix): value for key, value in state.items() if key.startswith(prefix)}:
             state = matched
 
     ignored = tuple(ignored_prefixes)
-    filtered = {key: value for key, value in state.items() if not (ignored and key.startswith(ignored))}
+    filtered = {key: value for key, value in state.items() if not (ignored and _matches_prefix(key, ignored))}
 
-    missing = sorted(wanted - filtered.keys())
+    all_missing = wanted - filtered.keys()
+    missing = sorted(key for key in all_missing if not (allowed_missing and _matches_prefix(key, allowed_missing)))
+    kept_missing_count = len(all_missing) - len(missing)
     unexpected = sorted(filtered.keys() - wanted)
     if missing or unexpected:
         details: list[str] = []
@@ -72,12 +89,16 @@ def load_weights(
         raise ConfigError(f"Checkpoint '{path}' does not match {type(module).__name__}: {'; '.join(details)}.")
 
     try:
-        module.load_state_dict(filtered, strict=True)
+        module.load_state_dict(filtered, strict=not allowed_missing)
     except RuntimeError as exc:
         raise ConfigError(
             f"Checkpoint '{path}' has incompatible tensor shapes for {type(module).__name__}: {exc}",
         ) from exc
 
-    ignored_count = len(state) - len(filtered)
-    suffix = f" (ignored {ignored_count} head/aux tensors)" if ignored_count else ""
+    notes: list[str] = []
+    if ignored_count := len(state) - len(filtered):
+        notes.append(f"ignored {ignored_count} head/aux tensors")
+    if kept_missing_count:
+        notes.append(f"left {kept_missing_count} new tensors initialized")
+    suffix = f" ({'; '.join(notes)})" if notes else ""
     log.info("Loaded %d tensors into %s from '%s'%s.", len(filtered), type(module).__name__, path, suffix)

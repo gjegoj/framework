@@ -76,7 +76,8 @@ class TargetInfo:
 
     Attributes:
         name (str): Task key shared by model outputs and encoded targets.
-        has_target (bool): Whether the batch supplies a target for this task. Encoders always return True.
+        has_target (bool): Whether the batch supplies a target for this task. Schema-only encoders return False
+            from ``describe()``; fitted encoders return True from ``fit()``.
         classes (tuple[str, ...] | None): Ordered class vocabulary for categorical or identity targets.
         num_outputs (int | None): Component count of a vector target (``1`` for scalar continuous targets).
         ignore_index (int | None): Sentinel class index excluded from loss and metrics.
@@ -97,15 +98,8 @@ class TargetInfo:
     def __post_init__(self) -> None:
         if not isinstance(self.has_target, bool):
             raise ConfigError(f"TargetInfo '{self.name}': has_target must be a boolean.")
-        if not self.has_target and (
-            self.classes is not None
-            or self.num_outputs is not None
-            or self.ignore_index is not None
-            or self.geometry is not Geometry.NONE
-            or self.open_set
-            or self.value_range is not None
-        ):
-            raise ConfigError(f"TargetInfo '{self.name}': has_target=False excludes encoder metadata.")
+        if not self.has_target and (self.ignore_index is not None or self.open_set):
+            raise ConfigError(f"TargetInfo '{self.name}': has_target=False excludes ignore_index and open_set.")
         if self.num_outputs is not None and (type(self.num_outputs) is not int or self.num_outputs < 1):
             raise ConfigError(
                 f"TargetInfo '{self.name}': num_outputs must be a positive integer, got {self.num_outputs!r}."

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
@@ -23,6 +23,7 @@ from mlfw.pipeline import (
     YAML_THEME,
     ExportManifest,
     Palette,
+    evaluate_checkpoint,
     export_checkpoint,
     export_manifest_path,
     global_rank,
@@ -153,6 +154,32 @@ def _render_export_table(manifest: ExportManifest) -> Table:
     return table
 
 
+def _render_metrics_table(metrics: Mapping[str, float]) -> Table:
+    """Build a compact Rich table of scalar evaluation metrics."""
+    table = Table(title="Test Metrics", border_style=Palette.MUTED)
+    table.add_column("Metric", style=Palette.ACCENT)
+    table.add_column("Value", style=Palette.SUCCESS, justify="right")
+    for name, value in sorted(metrics.items()):
+        table.add_row(name, f"{value:.6f}")
+    return table
+
+
+def _write_schema(output: Path | None) -> None:
+    payload = json.dumps(ExperimentConfig.model_json_schema(), indent=2, ensure_ascii=False)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(payload + "\n", encoding="utf-8")
+        get_console().print(f"[{Palette.SUCCESS}]JSON schema written to {output}[/{Palette.SUCCESS}]")
+        return
+    typer.echo(payload)
+
+
+def _print_train_exports(run_dir: Path, console: Console) -> None:
+    manifest_path = export_manifest_path(run_dir)
+    if manifest_path.is_file():
+        console.print(_render_export_table(ExportManifest.load(manifest_path)))
+
+
 def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
     """Build the `mlfw` Typer CLI using an explicit catalog (or bootstrapped global default)."""
     cli = typer.Typer(name="mlfw", help="ML Framework v3 CLI", no_args_is_help=True)
@@ -195,13 +222,7 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
         output: Annotated[Path | None, typer.Option("--output", "-o", help="Write schema JSON to file.")] = None,
     ) -> None:
         """Generate JSON Schema for the resolved experiment after inheritance and interpolation."""
-        payload = json.dumps(ExperimentConfig.model_json_schema(), indent=2, ensure_ascii=False)
-        if output is not None:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(payload + "\n", encoding="utf-8")
-            get_console().print(f"[{Palette.SUCCESS}]JSON schema written to {output}[/{Palette.SUCCESS}]")
-            return
-        typer.echo(payload)
+        _write_schema(output)
 
     @cli.command()
     def train(
@@ -216,9 +237,21 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
                 _show_config(experiment_config, console)
             result = run_experiment(experiment_config, catalog=catalog)
             if global_rank() == 0 and result.exported:
-                manifest_path = export_manifest_path(result.run_dir)
-                if manifest_path.is_file():
-                    console.print(_render_export_table(ExportManifest.load(manifest_path)))
+                _print_train_exports(result.run_dir, console)
+
+    @cli.command()
+    def test(
+        checkpoint: Annotated[Path, typer.Option("--checkpoint", "-c", help="Path to trained checkpoint.")],
+        config: Annotated[Path, typer.Option("--config", help="Path to experiment YAML configuration.")],
+        overrides: Annotated[list[str] | None, typer.Argument(help="Dotlist overrides.")] = None,
+    ) -> None:
+        """Evaluate a trained checkpoint on the configured test split."""
+        console = get_console()
+        with _exit_on_error(console):
+            experiment_config = load_config(config, overrides=overrides)
+            metrics = evaluate_checkpoint(experiment_config, checkpoint=checkpoint, catalog=catalog)
+            if global_rank() == 0 and metrics:
+                console.print(_render_metrics_table(metrics))
 
     @cli.command()
     def export(

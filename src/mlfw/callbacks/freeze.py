@@ -1,12 +1,14 @@
-"""Freeze named model submodules permanently or until a target epoch."""
+"""Freeze named model submodules or parameters permanently or until a target epoch."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from typing import Any
 
 import lightning
 from lightning.pytorch.callbacks import Callback
+from lightning.pytorch.trainer.states import TrainerFn
 from torch import nn
 from torch.nn.modules.batchnorm import _BatchNorm
 from torch.nn.parallel import DistributedDataParallel
@@ -20,16 +22,18 @@ log = logging.getLogger(__name__)
 
 @callback_registry.register("freeze")
 class Freeze(Callback):
-    """Freeze model submodules relative to ``model`` (``until``: epochs or fraction of ``max_epochs``).
+    """Freeze model submodules or parameters relative to ``model`` (``until``: epochs or fraction of ``max_epochs``).
 
     Paths are resolved relative to ``pl_module.model`` when present (falling back to ``pl_module``).
+    Each path may target an ``nn.Module`` (via ``get_submodule``) or an individual ``nn.Parameter``
+    (via ``get_parameter``, e.g. ``'encoder.cls_token'`` or ``'encoder.reg_token'``).
     Only parameters that were trainable before freezing are restored on unfreeze. With ``train_bn=False``
     (default), BatchNorm layers inside frozen submodules stay in ``eval()`` so pretrained running statistics
     are preserved without train/val shift.
 
     Args:
-        modules (str | Sequence[str]): Dotted submodule path(s) relative to the model (e.g. ``'encoder'``
-            or ``['encoder', 'decoder']``).
+        modules (str | Sequence[str]): Dotted submodule or parameter path(s) relative to the model (e.g.
+            ``'encoder'``, ``['encoder.patch_embed', 'encoder.cls_token', 'encoder.reg_token']``).
         until (int | float | None): Optional unfreeze schedule: integer ``>= 1`` unfreezes at that 0-based
             epoch (e.g. ``1`` keeps modules frozen during epoch 0 and unfreezes at epoch 1), float in ``(0, 1)``
             unfreezes after that fraction of ``trainer.max_epochs`` (rounded up), ``None`` stays frozen for
@@ -51,20 +55,26 @@ class Freeze(Callback):
         self.until = validate_epoch_threshold(until, field="Freeze.until")
         self.train_bn = train_bn
         self._until_epoch: int | None = None
+        self._resumed_epoch: int | None = None
         self._frozen = False
         self._frozen_params: tuple[nn.Parameter, ...] = ()
         self._frozen_bns: tuple[_BatchNorm, ...] = ()
 
-    def resolve_modules(self, root: nn.Module) -> tuple[nn.Module, ...]:
-        """Resolve declared submodule paths against ``root`` and fail fast on unknown paths."""
-        resolved: list[nn.Module] = []
+    def resolve_targets(self, root: nn.Module) -> tuple[nn.Module | nn.Parameter, ...]:
+        """Resolve declared submodule or parameter paths against ``root`` and fail fast on unknown paths."""
+        resolved: list[nn.Module | nn.Parameter] = []
         for path in self.modules:
             try:
                 resolved.append(root.get_submodule(path))
+                continue
+            except AttributeError:
+                pass
+            try:
+                resolved.append(root.get_parameter(path))
             except AttributeError as exc:
                 available = [name for name, _ in root.named_children()]
                 raise ConfigError(
-                    f"Freeze: unknown module path '{path}'. Available top-level modules: {available}.",
+                    f"Freeze: unknown module or parameter path '{path}'. Available top-level modules: {available}.",
                 ) from exc
         return tuple(resolved)
 
@@ -72,12 +82,13 @@ class Freeze(Callback):
         model = getattr(pl_module, "model", None)
         return model if isinstance(model, nn.Module) else pl_module
 
-    def _freeze_targets(self, targets: tuple[nn.Module, ...]) -> None:
+    def _freeze_targets(self, targets: tuple[nn.Module | nn.Parameter, ...]) -> None:
+        modules = [target for target in targets if isinstance(target, nn.Module)]
         bn_param_ids: set[int] = set()
         if self.train_bn:
             bn_param_ids = {
                 id(parameter)
-                for target in targets
+                for target in modules
                 for module in target.modules()
                 if isinstance(module, _BatchNorm)
                 for parameter in module.parameters()
@@ -86,7 +97,8 @@ class Freeze(Callback):
         frozen_params: list[nn.Parameter] = []
         seen: set[int] = set()
         for target in targets:
-            for parameter in target.parameters():
+            parameters = (target,) if isinstance(target, nn.Parameter) else target.parameters()
+            for parameter in parameters:
                 param_id = id(parameter)
                 if param_id in seen or param_id in bn_param_ids or not parameter.requires_grad:
                     continue
@@ -100,7 +112,7 @@ class Freeze(Callback):
             return
         self._frozen_bns = tuple(
             dict.fromkeys(
-                module for target in targets for module in target.modules() if isinstance(module, _BatchNorm)
+                module for target in modules for module in target.modules() if isinstance(module, _BatchNorm)
             ),
         )
         self._keep_bn_eval()
@@ -122,15 +134,28 @@ class Freeze(Callback):
     def setup(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule, stage: str) -> None:
         """Apply permanent freezes before DDP wrapping so default DDP ignores frozen parameters."""
         del trainer
-        if stage != "fit" or self.until is not None:
+        if stage != TrainerFn.FITTING or self.until is not None:
             return
-        self._freeze_targets(self.resolve_modules(self._target_root(pl_module)))
+        self._freeze_targets(self.resolve_targets(self._target_root(pl_module)))
         self._frozen = True
+
+    def on_load_checkpoint(
+        self,
+        trainer: lightning.Trainer,
+        pl_module: lightning.LightningModule,
+        checkpoint: dict[str, Any],
+    ) -> None:
+        """Capture checkpoint epoch because Lightning calls ``on_fit_start`` before restoring ``current_epoch``."""
+        del trainer, pl_module
+        epoch = checkpoint.get("epoch")
+        self._resumed_epoch = epoch if type(epoch) is int else None
 
     def on_fit_start(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule) -> None:
         """Resolve unfreeze epoch, validate DDP compatibility, and apply freeze unless resumed past it."""
         self._until_epoch = resolve_epoch_threshold(self.until, trainer.max_epochs, field="Freeze.until")
-        if self._until_epoch is not None and trainer.current_epoch >= self._until_epoch:
+        start_epoch = max(trainer.current_epoch, self._resumed_epoch or 0)
+        self._resumed_epoch = None
+        if self._until_epoch is not None and start_epoch >= self._until_epoch:
             self._frozen = False
             self._frozen_params = ()
             self._frozen_bns = ()
@@ -146,7 +171,7 @@ class Freeze(Callback):
                 "detection; set 'training.strategy=ddp_find_unused_parameters_true' or freeze permanently.",
             )
         if not self._frozen:
-            self._freeze_targets(self.resolve_modules(self._target_root(pl_module)))
+            self._freeze_targets(self.resolve_targets(self._target_root(pl_module)))
             self._frozen = True
         elif not self.train_bn:
             self._keep_bn_eval()

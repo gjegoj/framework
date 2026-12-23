@@ -29,7 +29,7 @@ class ContrastiveTask(Task):
 
     def __init__(self, target_info: TargetInfo, embedding_dim: int, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
-        if target_info.has_target:
+        if target_info != TargetInfo(target_info.name, has_target=False):
             raise ConfigError(f"{self._context} does not accept a target_encoder.")
         if type(embedding_dim) is not int or embedding_dim < 1:
             raise ConfigError(f"{self._context}: embedding_dim must be a positive integer, got {embedding_dim!r}.")

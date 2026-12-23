@@ -16,7 +16,7 @@ from mlfw.core import Category, ComponentCatalog, ConfigError, ExperimentTracker
 from mlfw.data import PreparedData, TableDataset, collate_batch
 from mlfw.data.registry import TARGET_PARAMS
 from mlfw.export import Exporter
-from mlfw.models import Model
+from mlfw.models import Model, load_weights
 from mlfw.models.registry import HEAD_PARAMS, PROJECTION_PARAMS
 from mlfw.pipeline.bootstrap import load_builtin_packages
 from mlfw.pipeline.callbacks import build_callbacks, validate_callbacks
@@ -59,6 +59,22 @@ _EXPORT_CATEGORIES = frozenset(
         Category.EXPORT,
     }
 )
+_TEST_CATEGORIES = frozenset(
+    {
+        Category.SOURCES,
+        Category.SPLITS,
+        Category.INPUTS,
+        Category.TARGETS,
+        Category.TRANSFORMS,
+        Category.MODELS,
+        Category.PROJECTIONS,
+        Category.HEADS,
+        Category.TASKS,
+        Category.LOSSES,
+        Category.METRICS,
+        Category.TRACKING,
+    }
+)
 _UNSUPPORTED_PRECISIONS = frozenset({"16-true", "bf16-true", "64-true", "64", 64})
 
 
@@ -86,12 +102,26 @@ class BuiltExport:
     exporters: dict[str, Exporter]
 
 
+@dataclass(frozen=True, slots=True)
+class BuiltTest:
+    """Minimal assembly needed to load a checkpoint and evaluate the test split."""
+
+    data: TrainingData
+    training_module: TrainingModule
+    model: Model
+    trackers: dict[str, ExperimentTracker]
+
+
 def validate_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> ComponentCatalog:
     """Check declarations and constructor signatures and return the catalog used for assembly.
 
     Validation does not read data or construct a model.
     """
     _validate_training_precision(config)
+    if (config.run.checkpoint is not None or config.run.resume is not None) and config.model.extra_kwargs().get(
+        "checkpoint_path"
+    ) is not None:
+        raise ConfigError("Specify either run.checkpoint/run.resume or model.checkpoint_path, not both.")
     if catalog is None:
         catalog = load_builtin_packages()
     scheduler_target = (
@@ -126,6 +156,22 @@ def validate_export(config: ExperimentConfig, *, catalog: ComponentCatalog | Non
     return catalog
 
 
+def validate_test(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> ComponentCatalog:
+    """Validate only the components needed for standalone checkpoint evaluation."""
+    _validate_training_precision(config)
+    if catalog is None:
+        catalog = load_builtin_packages()
+    validate_experiment_components(
+        config,
+        catalog,
+        injected_by_category=FRAMEWORK_KWARGS,
+        categories=_TEST_CATEGORIES,
+    )
+    _validate_constructor_options("data.loader", DataLoader, config.data.loader.dataloader_kwargs())
+    _validate_constructor_options("training", lightning.Trainer, config.training.trainer_kwargs())
+    return catalog
+
+
 def build_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> BuiltExperiment:
     """Assemble an experiment using the supplied catalog or the process defaults.
 
@@ -140,9 +186,10 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
     trackers = _build_trackers(config, catalog)
     exporters = build_exporters(config, catalog)
     prepared, grouping = build_data(config, catalog)
-    tasks, task_outputs, metrics = build_tasks(config, catalog, prepared=prepared, grouping=grouping)
+    active_stages = (Stage.TRAIN, Stage.VAL, Stage.TEST) if config.run.test else (Stage.TRAIN, Stage.VAL)
+    built_tasks = build_tasks(config, catalog, prepared=prepared, grouping=grouping, active_stages=active_stages)
     batch_transform, batch_transform_until_epoch = build_batch_transform(
-        config, catalog, prepared=prepared, tasks=tasks, grouping=grouping
+        config, catalog, prepared=prepared, tasks=built_tasks.trained_tasks, grouping=grouping
     )
     data = TrainingData(
         prepared.datasets,
@@ -152,31 +199,54 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
         batch_transform_until_epoch=batch_transform_until_epoch,
         **config.data.loader.dataloader_kwargs(),
     )
+    load_initial_weights = config.run.resume is None and (
+        config.run.checkpoint is None
+        or any(path.split(".", 1)[0] not in ("heads", "decoder", "projection") for path in config.run.allow_missing)
+    )
     model = build_model(
         config,
         catalog,
         available_inputs=data.dataset_info.inputs,
         example_inputs=data.example_inputs,
-        task_outputs=task_outputs,
+        task_outputs=built_tasks.outputs,
         grouping=grouping,
+        load_initial_weights=load_initial_weights,
     )
-    validate_head_loss_pairs(model, tasks)
+    validate_head_loss_pairs(model, built_tasks.trained_tasks)
+    if config.run.checkpoint is not None:
+        for path in config.run.allow_missing:
+            try:
+                model.get_submodule(path)
+            except AttributeError as exc:
+                available = [name for name, _ in model.named_children()]
+                raise ConfigError(
+                    f"run.allow_missing: unknown module path '{path}'. Available top-level modules: {available}.",
+                ) from exc
+        load_weights(model, config.run.checkpoint, allow_missing_prefixes=config.run.allow_missing)
     optimizer_factory, scheduler_factory = build_optimization(config, catalog)
 
     training_module = TrainingModule(
         model=model,
-        tasks=tasks,
-        metrics=metrics,
+        tasks=built_tasks.trained_tasks,
+        metrics=built_tasks.metrics,
         optimizer_factory=optimizer_factory,
         scheduler_factory=scheduler_factory,
     )
-    has_test = prepared.info.split_sizes.get(Stage.TEST, 0) > 0
+    has_test = config.run.test and prepared.info.split_sizes.get(Stage.TEST, 0) > 0
+    carryover_tasks = tuple(name for name in built_tasks.tasks if name not in built_tasks.trained_tasks)
     return BuiltExperiment(
         data=data,
         training_module=training_module,
         model=model,
-        tasks=tasks,
-        callbacks=build_callbacks(config, catalog, model=model, tasks=tasks, has_test=has_test),
+        tasks=built_tasks.tasks,
+        callbacks=build_callbacks(
+            config,
+            catalog,
+            model=model,
+            tasks=built_tasks.tasks,
+            has_test=has_test,
+            carryover_tasks=carryover_tasks,
+        ),
         trackers=trackers,
         exporters=exporters,
         prepared=prepared,
@@ -207,6 +277,39 @@ def build_export(config: ExperimentConfig, *, catalog: ComponentCatalog | None =
         load_initial_weights=False,
     )
     return BuiltExport(model=model, tasks=tasks, prepared=prepared, exporters=exporters)
+
+
+def build_test(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> BuiltTest:
+    """Assemble only the data, model, tasks, metrics, and trackers needed for standalone test evaluation."""
+    catalog = validate_test(config, catalog=catalog)
+    return assemble_test(config, catalog)
+
+
+def assemble_test(config: ExperimentConfig, catalog: ComponentCatalog) -> BuiltTest:
+    """Build test evaluation components after declaration validation and seeding."""
+    trackers = _build_trackers(config, catalog)
+    prepared, grouping = build_data(config, catalog, for_training=False)
+    if prepared.info.split_sizes.get(Stage.TEST, 0) <= 0:
+        raise ConfigError("Test evaluation requires a non-empty 'test' split.")
+    built_tasks = build_tasks(config, catalog, prepared=prepared, grouping=grouping, active_stages=(Stage.TEST,))
+    data = TrainingData(prepared.datasets, info=prepared.info, **config.data.loader.dataloader_kwargs())
+    model = build_model(
+        config,
+        catalog,
+        available_inputs=data.dataset_info.inputs,
+        example_inputs=data.example_inputs,
+        task_outputs=built_tasks.outputs,
+        grouping=grouping,
+        load_initial_weights=False,
+    )
+    validate_head_loss_pairs(model, built_tasks.trained_tasks)
+    training_module = TrainingModule(
+        model=model,
+        tasks=built_tasks.trained_tasks,
+        metrics=built_tasks.metrics,
+        optimizer_factory=None,
+    )
+    return BuiltTest(data=data, training_module=training_module, model=model, trackers=trackers)
 
 
 def _validate_training_precision(config: ExperimentConfig) -> None:

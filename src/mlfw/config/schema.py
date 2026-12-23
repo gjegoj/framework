@@ -52,6 +52,37 @@ class RunConfig(BaseModel):
         default="INFO",
         description="Minimum console and file logging verbosity.",
     )
+    checkpoint: Path | None = Field(
+        default=None,
+        description="Optional checkpoint path to initialize model weights before training.",
+    )
+    allow_missing: tuple[str, ...] = Field(
+        default=(),
+        description="Model submodule paths allowed to stay freshly initialized when loading run.checkpoint.",
+    )
+    resume: Path | None = Field(
+        default=None,
+        description="Optional full Lightning checkpoint path to resume training state.",
+    )
+    test: StrictBool = Field(
+        default=True,
+        description="Whether to evaluate the test split automatically after training.",
+    )
+
+    @field_validator("allow_missing", mode="before")
+    @classmethod
+    def _validate_allow_missing(cls, value: Any) -> Any:
+        if value is None:
+            return ()
+        return normalize_input_names(value, field="run.allow_missing", allow_empty=True)
+
+    @model_validator(mode="after")
+    def _validate_checkpoint_options(self) -> Self:
+        if self.checkpoint is not None and self.resume is not None:
+            raise ValueError("Specify either run.checkpoint or run.resume, not both.")
+        if self.allow_missing and self.checkpoint is None:
+            raise ValueError("run.allow_missing requires run.checkpoint.")
+        return self
 
 
 class ForwardSection(BaseModel):
@@ -277,6 +308,16 @@ class TaskConfig(ComponentConfig):
         default_factory=dict,
         description="Named metric components evaluated for this task.",
     )
+
+    @field_validator("metrics", mode="before")
+    @classmethod
+    def _normalize_metrics(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        if isinstance(value, Mapping):
+            return {name: metric for name, metric in value.items() if metric is not None}
+        return value
+
     export: str | None = Field(
         default=None,
         description=(

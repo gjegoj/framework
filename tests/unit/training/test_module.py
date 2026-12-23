@@ -787,3 +787,22 @@ def test_native_pr_preserves_last_point_after_undefined_precision(tmp_path: Path
     assert step == 0
     torch.testing.assert_close(line.x, torch.tensor([1.0, 1.0, 0.0]))
     torch.testing.assert_close(line.y, torch.tensor([1 / 3, 1.0, 1.0]))
+
+
+def test_training_module_without_optimizer_factory_supports_test_only() -> None:
+    module = TrainingModule(
+        model=_TinyModel(),
+        tasks={"first": _ConstantTask("first", 1.0, 2.0)},
+        metrics={"first": {None: {"count": _RecordingMetric()}}},
+        optimizer_factory=None,
+    )
+    with patch.object(module, "log") as log:
+        module.test_step(_batch(), 0)
+        module.on_test_epoch_end()
+    assert {call.args[0]: call.args[1].item() for call in log.call_args_list} == {
+        "test/first/loss": 2.0,
+        "test/loss": 2.0,
+        "test/first/count": 1.0,
+    }
+    with pytest.raises(ConfigError, match="requires an optimizer_factory for training"):
+        module.configure_optimizers()

@@ -103,3 +103,55 @@ def test_years_are_class_names() -> None:
     years = LabelEncoder(name="year", column="year", classes=["2020", "2021"])
     assert years.encode(years.load({"year": "2020"})).item() == 0
     assert years.encode(years.load({"year": "2021"})).item() == 1
+
+
+def test_schema_only_target_encoders_describe_without_reading_table() -> None:
+    from mlfw.core import Geometry, TargetInfo
+    from mlfw.data.encoders import ContinuousEncoder, MaskEncoder, MultilabelEncoder
+
+    frame = pd.DataFrame({"other": [1, 2]})
+
+    label = LabelEncoder(name="old_cls", column=None, classes=["a", "b", "c"], ignore_index=-100)
+    assert label.has_column is False
+    assert label.describe() == TargetInfo(name="old_cls", classes=("a", "b", "c"), has_target=False)
+
+    mask = MaskEncoder(name="old_seg", column=None, classes=["bg", "fg"], ignore_index=255)
+    assert mask.has_column is False
+    assert mask.describe() == TargetInfo(name="old_seg", classes=("bg", "fg"), geometry=Geometry.MASK, has_target=False)
+
+    multilabel = MultilabelEncoder(name="old_ml", column=None, classes=["x", "y"])
+    assert multilabel.has_column is False
+    assert multilabel.describe() == TargetInfo(name="old_ml", classes=("x", "y"), num_outputs=2, has_target=False)
+    with pytest.raises(ConfigError, match="explicit 'classes' is required when column is None"):
+        MultilabelEncoder(name="old_ml", column=None)
+
+    continuous = ContinuousEncoder(name="old_reg", column=None, value_range=(0.0, 10.0), num_outputs=3)
+    assert continuous.has_column is False
+    assert continuous.describe() == TargetInfo(name="old_reg", num_outputs=3, value_range=(0.0, 10.0), has_target=False)
+    assert ContinuousEncoder(name="old_scalar", column=None).describe() == TargetInfo(
+        name="old_scalar", num_outputs=1, has_target=False
+    )
+    with pytest.raises(ConfigError, match="num_outputs"):
+        ContinuousEncoder(name="bad_reg", column=None, num_outputs=0)
+    with pytest.raises(ConfigError, match="does not match"):
+        ContinuousEncoder(name="bad_reg", column="y", num_outputs=2)
+
+    for encoder in (label, mask, multilabel, continuous):
+        with pytest.raises(ConfigError, match="column is None"):
+            encoder.fit(frame)
+        with pytest.raises(ConfigError, match="column is None"):
+            encoder.validate(frame)
+        with pytest.raises(ConfigError, match="column is None"):
+            encoder.load({"other": 1})
+        with pytest.raises(ConfigError, match="column is None"):
+            encoder.encode(0)
+
+    # Omitting column altogether must fail constructor/schema validation rather than defaulting to None.
+    with pytest.raises(TypeError, match="column"):
+        LabelEncoder(name="missing", classes=["a", "b"])  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="column"):
+        MaskEncoder(name="missing", classes=["bg", "fg"])  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="column"):
+        MultilabelEncoder(name="missing", classes=["x", "y"])  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="column"):
+        ContinuousEncoder(name="missing")  # type: ignore[call-arg]

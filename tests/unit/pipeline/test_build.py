@@ -350,12 +350,14 @@ def test_later_build_does_not_change_an_existing_optimizer_factory(
     catalog = load_builtin_packages(ComponentCatalog())
     config = make_config(tmp_path)
     module = build_experiment(config, catalog=catalog).training_module
+    assert module.optimizer_factory is not None
     assert isinstance(module.optimizer_factory(module.parameters()), torch.optim.SGD)
 
     process_catalog = load_builtin_packages(ComponentCatalog())
     monkeypatch.setattr(bootstrap, "CATALOG", process_catalog)
     process_catalog.registry(Category.OPTIMIZERS).register("SGD")(torch.optim.AdamW)
     second = build_experiment(config, catalog=catalog).training_module
+    assert second.optimizer_factory is not None
     assert isinstance(module.optimizer_factory(module.parameters()), torch.optim.SGD)
     assert isinstance(second.optimizer_factory(second.parameters()), torch.optim.SGD)
 
@@ -1511,15 +1513,21 @@ def test_build_validates_callback_types_and_freeze_targets(tmp_path: Path) -> No
     # Unknown module path in Freeze fails fast before training.
     bad_path = _image_classification_config(tmp_path)
     bad_path.callbacks["freeze"] = ComponentConfig(target="freeze", modules="nonexistent")
-    with pytest.raises(ConfigError, match=r"Freeze: unknown module path 'nonexistent'"):
+    with pytest.raises(ConfigError, match=r"Freeze: unknown module or parameter path 'nonexistent'"):
         build_experiment(bad_path)
 
-    # Overlapping Freeze callbacks fail fast.
+    # Overlapping Freeze callbacks fail fast (including parameter path inside a frozen module).
     overlap = _image_classification_config(tmp_path)
     overlap.callbacks["f1"] = ComponentConfig(target="freeze", modules="encoder", until=3)
     overlap.callbacks["f2"] = ComponentConfig(target="freeze", modules="encoder.layer1", until=1)
     with pytest.raises(ConfigError, match=r"callbacks\.f2 overlaps with callbacks\.f1"):
         build_experiment(overlap)
+
+    param_overlap = _image_classification_config(tmp_path)
+    param_overlap.callbacks["f1"] = ComponentConfig(target="freeze", modules="encoder", until=3)
+    param_overlap.callbacks["f2"] = ComponentConfig(target="freeze", modules="encoder.conv1.weight", until=1)
+    with pytest.raises(ConfigError, match=r"callbacks\.f2 overlaps with callbacks\.f1"):
+        build_experiment(param_overlap)
 
     # Non-overlapping Freeze callbacks (progressive unfreezing) build cleanly.
     progressive = _image_classification_config(tmp_path)

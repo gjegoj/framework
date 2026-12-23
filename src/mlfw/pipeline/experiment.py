@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import lightning
+import torch
 from lightning.pytorch.callbacks import Callback, ModelCheckpoint, ProgressBar
 from torch import Tensor
 
@@ -23,7 +24,17 @@ from mlfw.core import (
 )
 from mlfw.export import MANIFEST_SUFFIX, Exporter, ExportManifest, append_suffix
 from mlfw.models import load_weights
-from mlfw.pipeline.build import BuiltExperiment, BuiltExport, assemble_experiment, build_export, validate_experiment
+from mlfw.models.weights import read_state_dict
+from mlfw.pipeline.build import (
+    BuiltExperiment,
+    BuiltExport,
+    BuiltTest,
+    assemble_experiment,
+    assemble_test,
+    build_export,
+    validate_experiment,
+    validate_test,
+)
 from mlfw.pipeline.export import EXPORT_DIRNAME, EXPORT_STEM, export_assembled_model
 from mlfw.pipeline.logging import configure_logging, global_rank, log_file_only, reset_logging
 from mlfw.training import TrackerLogger
@@ -34,6 +45,10 @@ log = logging.getLogger(__name__)
 def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> RunResult:
     """Run fit and optional test with a complete custom catalog or the process defaults."""
     catalog = validate_experiment(config, catalog=catalog)
+    if config.run.checkpoint is not None and not config.run.checkpoint.is_file():
+        raise ConfigError(f"Checkpoint file not found: '{config.run.checkpoint}'.")
+    if config.run.resume is not None:
+        _validate_resume_checkpoint(config.run.resume)
     configure_logging(config.run.log_level, config.run.output_dir / "run.log")
     try:
         lightning.seed_everything(config.run.seed, workers=True)
@@ -46,10 +61,11 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
 
         with _tracking_session(config, loggers):
             _persist_resolved_config(config, loggers)
-            trainer.fit(built.training_module, datamodule=built.data)
+            trainer.fit(built.training_module, datamodule=built.data, ckpt_path=config.run.resume)
             metrics = _extract_scalar_metrics(trainer.callback_metrics)
             best_checkpoint = _best_checkpoint_path(built.callbacks)
-            metrics.update(_evaluate_test_split(trainer, built, best_checkpoint))
+            if config.run.test:
+                metrics.update(_evaluate_test_split(trainer, built, best_checkpoint))
             _record_run_outputs(metrics, best_checkpoint, loggers)
             exported = _run_post_fit_export(config, built, loggers, best_checkpoint)
             return RunResult(
@@ -60,6 +76,64 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
             )
     finally:
         reset_logging()
+
+
+def evaluate_checkpoint(
+    config: ExperimentConfig,
+    *,
+    checkpoint: Path,
+    catalog: ComponentCatalog | None = None,
+) -> dict[str, float]:
+    """Build the model and evaluation pipeline from ``config``, load ``checkpoint``, and run the test split."""
+    checkpoint_path = Path(checkpoint)
+    if not checkpoint_path.is_file():
+        raise ConfigError(f"Checkpoint file not found: '{checkpoint_path}'.")
+    catalog = validate_test(config, catalog=catalog)
+    lightning.seed_everything(config.run.seed, workers=True)
+    built = assemble_test(config, catalog)
+    _load_evaluation_weights(built, checkpoint_path)
+    loggers = [
+        TrackerLogger(name, tracker, built.training_module, config.run.output_dir)
+        for name, tracker in built.trackers.items()
+    ]
+    trainer = _build_trainer(config, callbacks=(), loggers=loggers)
+    with _tracking_session(config, loggers):
+        log.info(
+            "Evaluating test split (%d samples, checkpoint=%s)",
+            built.data.dataset_info.split_sizes[Stage.TEST],
+            checkpoint_path,
+        )
+        trainer.test(built.training_module, datamodule=built.data, verbose=False)
+        return _extract_scalar_metrics(trainer.callback_metrics)
+
+
+def _validate_resume_checkpoint(path: Path) -> None:
+    if not path.is_file():
+        raise ConfigError(f"Resume checkpoint not found: '{path}'.")
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as exc:
+        raise ConfigError(f"Failed to read resume checkpoint '{path}': {exc}") from exc
+    if not isinstance(payload, Mapping) or "pytorch-lightning_version" not in payload:
+        raise ConfigError(
+            f"Resume checkpoint '{path}' is not a Lightning checkpoint. "
+            "Use run.checkpoint to load model weights instead.",
+        )
+    if not payload.get("optimizer_states"):
+        raise ConfigError(
+            f"Resume checkpoint '{path}' contains weights only and no optimizer state. "
+            "Use run.checkpoint to load weights, or save full checkpoints with save_weights_only=False.",
+        )
+
+
+def _load_evaluation_weights(built: BuiltTest, checkpoint_path: Path) -> None:
+    load_weights(built.model, checkpoint_path)
+    tasks = built.training_module.tasks
+    if not tasks.state_dict():
+        return
+    has_task_keys = any(key.startswith("tasks.") for key in read_state_dict(checkpoint_path))
+    if has_task_keys or any(True for _ in tasks.parameters()):
+        load_weights(tasks, checkpoint_path, root_prefix="tasks.")
 
 
 def export_checkpoint(

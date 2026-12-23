@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from mlfw.core import DataError, Geometry, InputEncoder, InputInfo, Modality, TargetEncoder, TargetInfo
+from mlfw.core import ConfigError, DataError, Geometry, InputEncoder, InputInfo, Modality, TargetEncoder, TargetInfo
 from mlfw.data.columns import validate_column
 from mlfw.data.encoders.base import load_image_cell, require_path_column, to_contiguous_tensor, validate_ignore_index
 from mlfw.data.encoders.vocabulary import ClassVocabulary, resolve_classes
@@ -85,7 +85,7 @@ class MaskEncoder(TargetEncoder):
 
     Args:
         name (str): Task key supplied by the experiment builder.
-        column (str): Table column containing mask file paths.
+        column (str | None): Table column containing mask file paths, or ``None`` for schema-only carry-over heads.
         classes (ClassVocabulary): Ordered class names, contiguous ``0..N-1`` index mapping, or path to a ``.txt`` file
             with one class name per line (>= 2 classes).
         root_dir (str | Path | None): Optional base directory prepended to relative mask paths.
@@ -96,7 +96,7 @@ class MaskEncoder(TargetEncoder):
     def __init__(
         self,
         name: str,
-        column: str,
+        column: str | None,
         *,
         classes: ClassVocabulary,
         root_dir: str | Path | None = None,
@@ -105,19 +105,24 @@ class MaskEncoder(TargetEncoder):
     ) -> None:
         self.name = name
         self._context = f"MaskEncoder '{name}'"
-        self.column = validate_column(column, context=self._context)
+        self.column: str | None = None if column is None else validate_column(column, context=self._context)
         self.classes = resolve_classes(classes, context=self._context, min_classes=2)
         self.ignore_index = validate_ignore_index(ignore_index, context=self._context)
         self.root_dir = Path(root_dir) if root_dir is not None else None
         self._image_input = image_input
 
     @property
+    def has_column(self) -> bool:
+        return self.column is not None
+
+    @property
     def image_input(self) -> str | None:
         return self._image_input
 
-    def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
-        """Check training paths and describe the mask for spatial transforms."""
-        self.validate(train_frame)
+    def describe(self) -> TargetInfo:
+        """Return ``TargetInfo`` for this mask vocabulary, dropping ``ignore_index`` when ``column`` is ``None``."""
+        if self.column is None:
+            return TargetInfo(name=self.name, classes=self.classes, geometry=Geometry.MASK, has_target=False)
         return TargetInfo(
             name=self.name,
             classes=self.classes,
@@ -125,16 +130,29 @@ class MaskEncoder(TargetEncoder):
             geometry=Geometry.MASK,
         )
 
+    def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
+        """Check training paths and describe the mask for spatial transforms."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
+        self.validate(train_frame)
+        return self.describe()
+
     def validate(self, frame: pd.DataFrame) -> None:
         """Require a path for every row without decoding mask files."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         require_path_column(frame, self.column, context=self._context)
 
     def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
         """Decode single-channel integer mask into a 2D array before spatial transforms run."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         return _load_mask(row, self.column, root_dir=self.root_dir, context=self._context)
 
     def encode(self, value: Any) -> torch.Tensor:
         """Convert post-transform mask into an ``int64`` class-index tensor and verify index bounds."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         raw = to_contiguous_tensor(value)
         if raw.is_floating_point():
             raise DataError(

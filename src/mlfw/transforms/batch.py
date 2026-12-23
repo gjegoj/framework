@@ -145,11 +145,12 @@ class _BatchMix(BatchTransformPipeline):
                 )
             resolved_inputs = self.inputs
 
-        self._validate_targets(dataset_info.targets, resolved_inputs=resolved_inputs, image_inputs=image_inputs)
+        active_targets = {name: info for name, info in dataset_info.targets.items() if info.has_target}
+        self._validate_targets(active_targets, resolved_inputs=resolved_inputs, image_inputs=image_inputs)
 
         resolved = copy.copy(self)
         resolved.inputs = resolved_inputs
-        resolved._targets = dict(dataset_info.targets)
+        resolved._targets = active_targets
         return resolved
 
     def _validate_targets(

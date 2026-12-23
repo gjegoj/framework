@@ -538,3 +538,73 @@ def test_validate_experiment_components_checks_transforms_batch_and_nested_targe
     invalid_yaml = _experiment_yaml() + "transforms:\n  batch: { _target_: MixUp, unknown_arg: 1 }\n"
     with pytest.raises(ConfigError, match=r"\[transforms\.batch\].*does not accept"):
         validate_experiment_components(load_config(write_yaml("bad_batch.yaml", invalid_yaml)), catalog)
+
+
+def test_run_config_validates_checkpoint_allow_missing_resume_and_test() -> None:
+    from mlfw.config.schema import RunConfig
+
+    default = RunConfig()
+    assert default.checkpoint is None
+    assert default.allow_missing == ()
+    assert default.resume is None
+    assert default.test is True
+
+    warm = RunConfig.model_validate({"checkpoint": "base.ckpt", "allow_missing": "heads.new_task", "test": False})
+    assert warm.checkpoint == Path("base.ckpt")
+    assert warm.allow_missing == ("heads.new_task",)
+    assert warm.test is False
+
+    resumed = RunConfig.model_validate({"resume": "last.ckpt"})
+    assert resumed.resume == Path("last.ckpt")
+
+    with pytest.raises(ValidationError, match=r"either run\.checkpoint or run\.resume"):
+        RunConfig.model_validate({"checkpoint": "a.ckpt", "resume": "b.ckpt"})
+    with pytest.raises(ValidationError, match=r"run\.allow_missing requires run\.checkpoint"):
+        RunConfig.model_validate({"allow_missing": ["heads.new_task"]})
+
+
+def test_task_config_metrics_clears_inherited_entries_with_null(tmp_path: Path) -> None:
+    assert TaskConfig.model_validate({"_target_": "classification", "metrics": None}).metrics == {}
+    pruned = TaskConfig.model_validate(
+        {
+            "_target_": "classification",
+            "metrics": {"acc": {"_target_": "MulticlassAccuracy"}, "f1": None},
+        }
+    )
+    assert list(pruned.metrics) == ["acc"]
+
+    base = tmp_path / "base.yaml"
+    base.write_text(
+        "data:\n"
+        "  source: {_target_: table, path: data.csv}\n"
+        "  inputs: {x: {_target_: raw, column: x}}\n"
+        "model: {_target_: dummy}\n"
+        "tasks:\n"
+        "  old:\n"
+        "    _target_: classification\n"
+        "    target_encoder: {_target_: label, column: y, classes: [a, b]}\n"
+        "    loss: {_target_: cross_entropy}\n"
+        "    metrics: {acc: {_target_: MulticlassAccuracy}}\n"
+        "    lr: 0.01\n"
+        "training: {optimizer: {_target_: SGD, lr: 0.1}}\n",
+        encoding="utf-8",
+    )
+    child = tmp_path / "child.yaml"
+    child.write_text(
+        "extends: base.yaml\n"
+        "tasks:\n"
+        "  old:\n"
+        "    weight: 0.0\n"
+        "    target_encoder: {column: null}\n"
+        "    loss: null\n"
+        "    metrics: null\n"
+        "    lr: null\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(child)
+    assert loaded.tasks["old"].weight == 0.0
+    assert loaded.tasks["old"].target_encoder is not None
+    assert loaded.tasks["old"].target_encoder.extra_kwargs()["column"] is None
+    assert loaded.tasks["old"].loss is None
+    assert loaded.tasks["old"].metrics == {}
+    assert loaded.tasks["old"].lr is None

@@ -20,25 +20,45 @@ class ContinuousEncoder(TargetEncoder):
 
     Args:
         name (str): Task key supplied by the experiment builder.
-        column (str | Sequence[str]): Single target column (scalar output) or sequence of columns (1D vector output).
+        column (str | Sequence[str] | None): Single target column, sequence of columns, or ``None`` for schema-only
+            carry-over heads.
         value_range (Sequence[float] | None): Optional inclusive ``[low, high]`` bounds enforced on ``validate``
             and ``encode`` (after sample transforms).
+        num_outputs (int | None): Component count when ``column`` is ``None`` (defaults to ``1``); must match
+            the column count if also supplied with columns.
     """
 
     def __init__(
         self,
         name: str,
-        column: str | Sequence[str],
+        column: str | Sequence[str] | None,
         value_range: Sequence[float] | None = None,
+        *,
+        num_outputs: int | None = None,
     ) -> None:
         self.name = name
         self._context = f"ContinuousEncoder '{name}'"
-        if isinstance(column, str):
-            self._columns: tuple[str, ...] = (validate_column(column, context=self._context),)
+        if num_outputs is not None and (type(num_outputs) is not int or num_outputs < 1):
+            raise ConfigError(f"{self._context}: 'num_outputs' must be a positive integer, got {num_outputs!r}.")
+        if column is None:
+            resolved_outputs = 1 if num_outputs is None else num_outputs
+            self._columns: tuple[str, ...] = ()
+            self._num_outputs = resolved_outputs
+            self._scalar = resolved_outputs == 1
+        elif isinstance(column, str):
+            self._columns = (validate_column(column, context=self._context),)
+            self._num_outputs = 1
             self._scalar = True
         else:
             self._columns = validate_columns(column, context=self._context)
+            self._num_outputs = len(self._columns)
             self._scalar = False
+
+        if column is not None and num_outputs is not None and num_outputs != self._num_outputs:
+            raise ConfigError(
+                f"{self._context}: 'num_outputs' ({num_outputs!r}) does not match "
+                f"{self._num_outputs} declared column(s).",
+            )
 
         self.value_range = None if value_range is None else normalize_value_range(value_range, context=self._context)
         if self.value_range is not None:
@@ -50,14 +70,25 @@ class ContinuousEncoder(TargetEncoder):
                     f"got [{low}, {high}].",
                 )
 
-    def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
-        """Validate continuous target column(s) in ``train_frame`` and emit ``TargetInfo``."""
-        self.validate(train_frame)
+    @property
+    def has_column(self) -> bool:
+        return bool(self._columns)
+
+    def describe(self) -> TargetInfo:
+        """Return ``TargetInfo`` for the declared continuous output shape and range."""
         return TargetInfo(
             name=self.name,
-            num_outputs=len(self._columns),
+            num_outputs=self._num_outputs,
             value_range=self.value_range,
+            has_target=self.has_column,
         )
+
+    def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
+        """Validate continuous target column(s) in ``train_frame`` and emit ``TargetInfo``."""
+        if not self._columns:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
+        self.validate(train_frame)
+        return self.describe()
 
     def _parse_cell(self, raw: Any, column: str) -> float:
         return parse_finite_float(raw, column, context=self._context, check_float32=True)
@@ -70,6 +101,8 @@ class ContinuousEncoder(TargetEncoder):
 
     def validate(self, frame: pd.DataFrame) -> None:
         """Verify every cell in the target column(s) is a finite ``float32`` number within ``value_range``."""
+        if not self._columns:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         require_columns(frame, self._columns, context=self._context)
         for column in self._columns:
             out_of_range = [
@@ -88,6 +121,8 @@ class ContinuousEncoder(TargetEncoder):
 
     def load(self, row: Mapping[str, Any]) -> float | list[float]:
         """Parse and validate finite numeric target value(s) from ``row``."""
+        if not self._columns:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         values = [self._parse_cell(read_cell(row, column, context=self._context), column) for column in self._columns]
         return values[0] if self._scalar else values
 
@@ -115,6 +150,8 @@ class ContinuousEncoder(TargetEncoder):
 
     def encode(self, value: Any) -> torch.Tensor:
         """Convert validated float(s) into a scalar or 1D ``float32`` tensor."""
+        if not self._columns:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         checked: list[float] = []
         for raw, column in zip(self._unpack_values(value), self._columns, strict=True):
             number = self._parse_cell(raw, column)

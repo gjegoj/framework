@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence, Sized
+from collections.abc import Collection, Mapping, Sequence, Sized
 from dataclasses import dataclass
 from typing import Any
 
@@ -97,15 +97,23 @@ def build_data(
     return prepared, grouping
 
 
-def validate_in_batch_negatives(config: ExperimentConfig, prepared: PreparedData) -> None:
+def validate_in_batch_negatives(
+    config: ExperimentConfig,
+    prepared: PreparedData,
+    *,
+    stages: Collection[Stage] = tuple(Stage),
+) -> None:
     """Reject sampler and batch-size settings that break in-batch negative objectives."""
-    if prepared.train_sampler is not None:
+    active = set(stages)
+    if Stage.TRAIN in active and prepared.train_sampler is not None:
         raise ConfigError("In-batch negatives are incompatible with a custom sampler.")
     loader = config.data.loader
     batch_size = loader.batch_size
     if batch_size < 2:
         raise ConfigError("In-batch negatives require batch_size >= 2.")
     for split, rows in prepared.info.split_sizes.items():
+        if split not in active:
+            continue
         if rows < 2 or ((split != Stage.TRAIN or not loader.drop_last) and rows % batch_size == 1):
             raise ConfigError(
                 f"Split '{split}' leaves a singleton batch with {rows} rows and batch_size={batch_size}. "

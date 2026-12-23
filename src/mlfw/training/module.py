@@ -32,7 +32,7 @@ class TrainingModule(lightning.LightningModule):
         *,
         model: nn.Module,
         tasks: Mapping[str, Task],
-        optimizer_factory: OptimizerFactory,
+        optimizer_factory: OptimizerFactory | None = None,
         scheduler_factory: SchedulerFactory | None = None,
         metrics: Mapping[str, TaskMetricGroups] | None = None,
     ) -> None:
@@ -47,8 +47,9 @@ class TrainingModule(lightning.LightningModule):
         except KeyError as exc:
             raise ConfigError(f"Invalid task name: {exc}") from exc
 
-        # Validate parameter ownership before training starts; groups are rebuilt live in configure_optimizers.
-        build_parameter_groups(self.model, tasks)
+        if optimizer_factory is not None:
+            # Validate parameter ownership before training starts; groups are rebuilt live in configure_optimizers.
+            build_parameter_groups(self.model, tasks)
 
         self.metrics = build_stage_metrics(tasks, metrics or {})
         # Keep the flat registration order for persistent TorchMetrics state in checkpoints.
@@ -137,6 +138,8 @@ class TrainingModule(lightning.LightningModule):
                 return
 
     def configure_optimizers(self) -> Any:
+        if self.optimizer_factory is None:
+            raise ConfigError("TrainingModule requires an optimizer_factory for training.")
         tasks = {name: cast(Task, module) for name, module in self.tasks.items()}
         optimizer = self.optimizer_factory(build_parameter_groups(self.model, tasks))
         if self.scheduler_factory is None:

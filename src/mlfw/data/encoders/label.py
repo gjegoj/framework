@@ -25,7 +25,7 @@ class LabelEncoder(TargetEncoder):
 
     Args:
         name (str): Task key supplied by the experiment builder.
-        column (str): Table column containing class labels.
+        column (str | None): Table column containing class labels, or ``None`` for schema-only carry-over heads.
         classes (ClassVocabulary): Ordered class names, contiguous ``0..N-1`` index mapping, or path to a ``.txt`` file
             with one class name per line.
         ignore_index (int | None): Index outside the class range for missing cells. By default missing labels
@@ -35,14 +35,14 @@ class LabelEncoder(TargetEncoder):
     def __init__(
         self,
         name: str,
-        column: str,
+        column: str | None,
         *,
         classes: ClassVocabulary,
         ignore_index: int | None = None,
     ) -> None:
         self.name = name
         self._context = f"LabelEncoder '{name}'"
-        self.column = validate_column(column, context=self._context)
+        self.column: str | None = None if column is None else validate_column(column, context=self._context)
         self.ignore_index = validate_ignore_index(ignore_index, context=self._context)
         self.classes = resolve_classes(classes, context=self._context)
         if self.ignore_index is not None and 0 <= self.ignore_index < len(self.classes):
@@ -52,17 +52,27 @@ class LabelEncoder(TargetEncoder):
             )
         self._lookup = {label: index for index, label in enumerate(self.classes)}
 
+    @property
+    def has_column(self) -> bool:
+        return self.column is not None
+
+    def describe(self) -> TargetInfo:
+        """Return ``TargetInfo`` for this vocabulary, dropping ``ignore_index`` when ``column`` is ``None``."""
+        if self.column is None:
+            return TargetInfo(name=self.name, classes=self.classes, has_target=False)
+        return TargetInfo(name=self.name, classes=self.classes, ignore_index=self.ignore_index)
+
     def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
         """Validate ``train_frame`` against the declared vocabulary and return ``TargetInfo``."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         self.validate(train_frame)
-        return TargetInfo(
-            name=self.name,
-            classes=self.classes,
-            ignore_index=self.ignore_index,
-        )
+        return self.describe()
 
     def validate(self, frame: pd.DataFrame) -> None:
         """Verify every cell in ``frame[self.column]`` belongs to the declared vocabulary."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         require_columns(frame, (self.column,), context=self._context)
 
         unknown: set[str] = set()
@@ -80,10 +90,14 @@ class LabelEncoder(TargetEncoder):
 
     def load(self, row: Mapping[str, Any]) -> Any:
         """Read the raw label cell from ``row``."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         return read_cell(row, self.column, context=self._context, allow_missing=True)
 
     def encode(self, value: Any) -> torch.Tensor:
         """Encode one label cell into a scalar ``int64`` tensor."""
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
         if is_missing(value):
             if self.ignore_index is None:
                 self._raise_missing()

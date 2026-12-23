@@ -108,13 +108,25 @@ def test_target_presence_is_independent_of_class_and_shape_metadata() -> None:
     [
         {"classes": ("a", "b")},
         {"num_outputs": 1},
-        {"ignore_index": 0},
         {"geometry": Geometry.MASK},
-        {"open_set": True},
         {"value_range": (0.0, 1.0)},
     ],
 )
-def test_absent_target_rejects_encoder_metadata(extra: dict[str, Any]) -> None:
+def test_absent_target_allows_static_output_metadata(extra: dict[str, Any]) -> None:
+    info = TargetInfo("carryover", has_target=False, **extra)
+    assert info.has_target is False
+    for key, value in extra.items():
+        assert getattr(info, key) == value
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"ignore_index": 0},
+        {"open_set": True},
+    ],
+)
+def test_absent_target_rejects_training_only_metadata(extra: dict[str, Any]) -> None:
     with pytest.raises(ConfigError, match=r"appearance.*has_target"):
         TargetInfo("appearance", has_target=False, **extra)
 

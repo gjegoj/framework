@@ -184,4 +184,14 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 
 ### Self-Contained Run Configuration & Dataset-Free Checkpoint Export
 - **Why:** Today `mlfw export` still reads the configured dataset (to obtain fitted target vocabularies and real input examples), and a saved `config.yaml` pointing to an external `classes.txt` can drift if that file is later edited on disk.
-- **What's needed:** Snapshot resolved class vocabularies into the saved run configuration (or persist minimal inference metadata alongside checkpoints) and support dataset-free export from an explicit input shape/dtype when training data is no longer present.
+- **What's needed:** Snapshot resolved class vocabularies into the saved run configuration (or persist minimal inference metadata alongside checkpoints), verify class-vocabulary compatibility (name and index order) when loading checkpoints for warm-start (`run.checkpoint`), `run.resume`, and standalone evaluation (`mlfw test`), and support dataset-free export from an explicit input shape/dtype when training data is no longer present.
+
+## 2026-12-24
+
+### Log CLI Launch Command
+- **Why:** Recording the exact shell command used to start a run (and optionally working directory) makes experiments easier to reproduce and audit alongside `run.log` and remote tracker runs.
+- **What's needed:** Log `shlex.join(sys.argv)` (and optional `cwd`) on rank 0 in `run_experiment` so it lands in `run.log` (and ClearML Console via captured streams), and optionally expose it in ClearML task metadata without polluting `ExperimentConfig` or saved `config.yaml`.
+
+### Verify Optimizer Parameter-Group Layout on Resume
+- **Why:** PyTorch restores `optimizer_states` positionally; if a user reorders `tasks:` or changes per-task `lr` groups in YAML before `run.resume`, learning rates and momentum buffers can silently swap between identically shaped heads.
+- **What's needed:** Persist ordered parameter names per optimizer group in full Lightning checkpoints (`TrainingModule.on_save_checkpoint`) and reject mismatched layouts with a `ConfigError` during `on_load_checkpoint`.
