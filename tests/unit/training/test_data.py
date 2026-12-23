@@ -1,15 +1,20 @@
 """Unit tests for TrainingData LightningDataModule adapter and DataLoader options."""
 
+import pickle
+import random
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 from lightning.pytorch.overrides.distributed import UnrepeatedDistributedSampler
 from torch.utils.data import Dataset, SequentialSampler
 
 from mlfw.core import Batch, ConfigError, DataError, DatasetInfo, Sample, Stage
-from mlfw.data import single_threaded_cv2
 from mlfw.training import TrainingData
+from mlfw.training.data import _default_worker_init
 
 
 class _StubDataset(Dataset[Sample]):
@@ -49,8 +54,11 @@ def test_training_data_serves_batches_and_enforces_stage_loader_policies() -> No
     assert train_loader.drop_last is True
     assert val_loader.drop_last is False
     assert test_loader.drop_last is False
-    assert train_loader.worker_init_fn is single_threaded_cv2
-    assert val_loader.worker_init_fn is single_threaded_cv2
+    assert isinstance(train_loader.worker_init_fn, partial)
+    assert train_loader.worker_init_fn.func is _default_worker_init
+    assert isinstance(val_loader.worker_init_fn, partial)
+    assert val_loader.worker_init_fn.func is _default_worker_init
+    assert pickle.loads(pickle.dumps(train_loader.worker_init_fn)).func is _default_worker_init
     assert train_loader.persistent_workers is False
 
     train_batches = list(train_loader)
@@ -101,6 +109,57 @@ def test_training_data_attaches_unrepeated_distributed_sampler_on_multi_gpu_eval
     rank1_ids = list(val_rank1.sampler)
 
     assert sorted(rank0_ids + rank1_ids) == [0, 1, 2, 3, 4]
+
+
+def test_training_data_default_worker_init_seeds_rngs_and_limits_cv2(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = TrainingData({Stage.TRAIN: _StubDataset(4)}, info=_stub_info({Stage.TRAIN: 4}), batch_size=2)
+    data.trainer = SimpleNamespace(world_size=2, global_rank=0)  # type: ignore[assignment]
+    init_rank0 = data.train_dataloader().worker_init_fn
+    data.trainer = SimpleNamespace(world_size=2, global_rank=1)  # type: ignore[assignment]
+    init_rank1 = data.train_dataloader().worker_init_fn
+    assert init_rank0 is not None and init_rank1 is not None
+    assert pickle.loads(pickle.dumps(init_rank0)).keywords == {"rank": 0}
+
+    monkeypatch.setenv("PL_SEED_WORKERS", "1")
+    with patch("mlfw.training.data.single_threaded_cv2") as limit_cv2:
+        torch.manual_seed(123)
+        init_rank0(0)
+        sample_r0_w0 = (random.random(), float(np.random.rand()))
+
+        torch.manual_seed(123)
+        init_rank0(0)
+        assert (random.random(), float(np.random.rand())) == sample_r0_w0
+
+        torch.manual_seed(123)
+        init_rank0(1)
+        sample_r0_w1 = (random.random(), float(np.random.rand()))
+        assert sample_r0_w1 != sample_r0_w0
+
+        torch.manual_seed(123)
+        init_rank1(0)
+        sample_r1_w0 = (random.random(), float(np.random.rand()))
+        assert sample_r1_w0 != sample_r0_w0
+        assert limit_cv2.call_count == 4
+
+    monkeypatch.setenv("PL_SEED_WORKERS", "0")
+    random.seed(999)
+    expected_py = random.random()
+    random.seed(999)
+    with patch("mlfw.training.data.single_threaded_cv2") as limit_cv2:
+        init_rank0(0)
+        assert random.random() == expected_py
+        limit_cv2.assert_called_once_with(0)
+
+
+def test_training_data_rejects_eval_split_smaller_than_world_size() -> None:
+    data = TrainingData(
+        {Stage.TRAIN: _StubDataset(8), Stage.VAL: _StubDataset(2)},
+        info=_stub_info({Stage.TRAIN: 8, Stage.VAL: 2}),
+        batch_size=2,
+    )
+    data.trainer = SimpleNamespace(world_size=4, global_rank=0)  # type: ignore[assignment]
+    with pytest.raises(DataError, match="fewer than world_size=4"):
+        data.val_dataloader()
 
 
 def test_training_data_rejects_string_drop_last() -> None:

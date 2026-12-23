@@ -245,7 +245,10 @@ def test_training_module_forwards_backbone_features_logs_task_metrics_and_batch_
     logged = {call.args[0]: call for call in log.call_args_list}
     assert "val/first/margin" in logged
     assert logged["val/first/margin"].args[1] == 0.5
+    assert logged["val/first/margin"].kwargs["sync_dist"] is True
+    assert logged["val/first/loss"].kwargs["sync_dist"] is True
     assert logged["val/loss"].kwargs["batch_size"] == 2
+    assert logged["val/loss"].kwargs["sync_dist"] is True
     assert logged["val/first/breakdown/a"].args[1].item() == 1.0
     assert logged["val/first/breakdown/b"].args[1].item() == 2.0
     metric = module.metrics[Stage.VAL]["first"][None]["breakdown"]

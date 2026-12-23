@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+import os
+from collections.abc import Callable, Mapping, Sized
+from functools import partial
 from typing import Any
 
 import lightning
 import torch
+from lightning.fabric.utilities.seed import pl_worker_init_function
 from lightning.pytorch.overrides.distributed import UnrepeatedDistributedSampler
 from torch.utils.data import DataLoader, Dataset, Sampler
 
@@ -15,6 +18,13 @@ from mlfw.core import Batch, BatchTransform, ConfigError, DataError, DatasetInfo
 from mlfw.data import collate_batch, single_threaded_cv2
 
 log = logging.getLogger(__name__)
+
+
+def _default_worker_init(worker_id: int, *, rank: int | None = None) -> None:
+    """Seed worker RNGs when Lightning enabled worker seeding, then disable OpenCV thread oversubscription."""
+    if int(os.environ.get("PL_SEED_WORKERS", "0")):
+        pl_worker_init_function(worker_id, rank=rank)
+    single_threaded_cv2(worker_id)
 
 
 class TrainingData(lightning.LightningDataModule):
@@ -42,7 +52,7 @@ class TrainingData(lightning.LightningDataModule):
 
         options = dict(loader_kwargs)
         self._drop_last = options.pop("drop_last", False)
-        options.setdefault("worker_init_fn", single_threaded_cv2)
+        self._worker_init_fn: Callable[[int], None] | None = options.pop("worker_init_fn", None)
         if options.get("pin_memory") and not torch.cuda.is_available():
             options["pin_memory"] = False
         if options.get("persistent_workers") and not options.get("num_workers", 0):
@@ -91,12 +101,7 @@ class TrainingData(lightning.LightningDataModule):
 
     def train_dataloader(self) -> DataLoader[Sample]:
         """Build the training DataLoader, shuffling unless a custom sampler is attached."""
-        return self._make_loader(
-            Stage.TRAIN,
-            shuffle=self._train_sampler is None,
-            sampler=self._train_sampler,
-            drop_last=self._drop_last,
-        )
+        return self._make_loader(Stage.TRAIN, shuffle=self._train_sampler is None, drop_last=self._drop_last)
 
     def val_dataloader(self) -> DataLoader[Sample]:
         """Build the validation DataLoader with non-duplicating distributed sampling."""
@@ -106,18 +111,15 @@ class TrainingData(lightning.LightningDataModule):
         """Build the test DataLoader with non-duplicating distributed sampling."""
         return self._make_loader(Stage.TEST, shuffle=False, drop_last=False)
 
-    def _make_loader(
-        self,
-        stage: Stage,
-        *,
-        shuffle: bool,
-        drop_last: bool,
-        sampler: Sampler[int] | None = None,
-    ) -> DataLoader[Sample]:
+    def _make_loader(self, stage: Stage, *, shuffle: bool, drop_last: bool) -> DataLoader[Sample]:
         dataset = self._datasets.get(stage)
         if dataset is None:
             raise ConfigError(f"Split '{stage}' is not available; available splits: {sorted(self._datasets)}.")
-        effective_sampler = sampler if stage is Stage.TRAIN else self._eval_sampler(dataset)
+        effective_sampler = self._train_sampler if stage is Stage.TRAIN else self._eval_sampler(stage, dataset)
+        worker_init_fn = self._worker_init_fn
+        if worker_init_fn is None:
+            rank = self.trainer.global_rank if self.trainer is not None else None
+            worker_init_fn = partial(_default_worker_init, rank=rank)
         try:
             return DataLoader(
                 dataset,
@@ -125,19 +127,24 @@ class TrainingData(lightning.LightningDataModule):
                 sampler=effective_sampler,
                 drop_last=drop_last,
                 collate_fn=self._collate_fn,
+                worker_init_fn=worker_init_fn,
                 **self._loader_kwargs,
             )
         except (TypeError, ValueError) as exc:
             raise ConfigError(f"Invalid DataLoader option: {exc}") from exc
 
-    def _eval_sampler(self, dataset: Dataset[Sample]) -> Sampler[int] | None:
+    def _eval_sampler(self, stage: Stage, dataset: Dataset[Sample]) -> Sampler[int] | None:
         """Prevent Lightning's default DistributedSampler from duplicating tail rows during eval."""
-        trainer = getattr(self, "trainer", None)
-        if trainer is None or trainer.world_size <= 1:
+        if self.trainer is None or self.trainer.world_size <= 1:
             return None
+        if isinstance(dataset, Sized) and 0 < len(dataset) < self.trainer.world_size:
+            raise DataError(
+                f"Split '{stage}' has {len(dataset)} sample(s), fewer than world_size={self.trainer.world_size}. "
+                "Use a larger split or fewer devices for non-duplicating distributed evaluation."
+            )
         return UnrepeatedDistributedSampler(
             dataset,
-            num_replicas=trainer.world_size,
-            rank=trainer.global_rank,
+            num_replicas=self.trainer.world_size,
+            rank=self.trainer.global_rank,
             shuffle=False,
         )
