@@ -61,7 +61,7 @@ _TOKEN_HIGHLIGHT_RE = re.compile(
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class _LoggingState:
     handlers: list[logging.Handler] = field(default_factory=list)
     file_handler: logging.FileHandler | None = None
@@ -96,7 +96,7 @@ def _style_token(match: re.Match[str]) -> str:
 
 
 class _ConsoleFormatter(logging.Formatter):
-    """Matches `run.log` structure while highlighting header and value tokens with `Palette`."""
+    """Matches ``run.log`` structure while highlighting header and value tokens with ``Palette``."""
 
     def format(self, record: logging.LogRecord) -> str:
         timestamp = self.formatTime(record, self.datefmt)
@@ -110,7 +110,7 @@ class _ConsoleFormatter(logging.Formatter):
 
 
 class _ConsoleHandler(RichHandler):
-    """Follows `rich.get_console()` dynamically so logs never collide with Lightning's `RichProgressBar`."""
+    """Follows ``rich.get_console()`` dynamically so logs never collide with Lightning's ``RichProgressBar``."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -152,7 +152,7 @@ def _attach_handler(
 
 
 def log_file_only(logger: logging.Logger, message: str, *, level: int = logging.INFO) -> None:
-    """Write a formatted log entry to `run.log` only (avoiding duplicate console prints)."""
+    """Write a formatted log entry to ``run.log`` only (avoiding duplicate console prints)."""
     if _STATE.file_handler is None or global_rank() != 0:
         return
     record = logger.makeRecord(logger.name, level, "", 0, message, (), None)

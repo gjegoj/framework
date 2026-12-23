@@ -1,0 +1,195 @@
+"""Task, loss, metric, and head-loss compatibility assembly."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from torch import nn
+
+from mlfw.config import ComponentConfig, ExperimentConfig, LossTermConfig, MetricConfig, TaskConfig, instantiate
+from mlfw.core import Category, ComponentCatalog, ConfigError, FrameworkError, Registry, TargetInfo, TensorInfo
+from mlfw.data import PreparedData
+from mlfw.losses import CompositeLoss, iter_loss_terms
+from mlfw.metrics.results import is_native_plot, validate_curve_options
+from mlfw.models import FeatureKey, Model
+from mlfw.pipeline.data import InputGrouping, validate_in_batch_negatives
+from mlfw.pipeline.export import resolve_task_export
+from mlfw.tasks import Task
+
+
+def build_tasks(
+    config: ExperimentConfig,
+    catalog: ComponentCatalog,
+    *,
+    prepared: PreparedData,
+    grouping: InputGrouping,
+) -> tuple[dict[str, Task], dict[str, TensorInfo], dict[str, dict[str | None, dict[str, Any]]]]:
+    """Construct all configured tasks together with their losses, output info, and metrics."""
+    tasks: dict[str, Task] = {}
+    task_outputs: dict[str, TensorInfo] = {}
+    metrics: dict[str, dict[str | None, dict[str, Any]]] = {}
+    has_projection = config.model.projection is not None
+
+    for task_name, task_config in config.tasks.items():
+        task = build_task_shell(task_name, task_config, catalog, prepared=prepared, grouping=grouping)
+        if grouping.is_grouped:
+            _validate_grouped_task(task_name, task_config, has_projection=has_projection)
+
+        task_outputs[task_name] = task.output_info
+        loss = None
+        if task_config.loss is not None:
+            loss = _build_task_loss(task_config.loss, catalog, task_name=task_name, loss_kwargs=task.loss_kwargs())
+        task.set_loss(loss)
+        task.lr = task_config.lr
+        if getattr(task.loss, "uses_in_batch_negatives", False):
+            validate_in_batch_negatives(config, prepared)
+        tasks[task_name] = task
+        if task_config.metrics:
+            metrics[task_name] = _build_task_metrics(
+                task_config.metrics, catalog, task=task, has_tracking=bool(config.tracking)
+            )
+
+    return tasks, task_outputs, metrics
+
+
+def build_task_shell(
+    task_name: str,
+    task_config: TaskConfig,
+    catalog: ComponentCatalog,
+    *,
+    prepared: PreparedData,
+    grouping: InputGrouping,
+) -> Task:
+    """Construct a task without losses or metrics, verifying export mode and input grouping."""
+    target_info = prepared.info.targets.get(task_name) or TargetInfo(task_name, has_target=False)
+    task = _instantiate_task(task_config, catalog, target_info)
+    if task_config.export is not None:
+        # Factory targets are only known after construction; validate_exports covers classes earlier.
+        resolve_task_export(task, task_config.export)
+    task.resolve_inputs(group_size=grouping.group_size, named=grouping.named)
+    return task
+
+
+def validate_head_loss_pairs(model: Model, tasks: Mapping[str, Task]) -> None:
+    """Verify that cosine-requiring losses are paired with heads outputting cosines."""
+    for task_name, task in tasks.items():
+        head = model.heads[task_name]
+        if getattr(head, "outputs_cosines", False):
+            continue
+        for path, term in iter_loss_terms(task.require_loss(), f"tasks.{task_name}.loss"):
+            if getattr(term, "requires_cosines", False):
+                raise ConfigError(
+                    f"{path}: {type(term).__name__} requires a head that outputs cosines "
+                    f"(e.g. 'head: {{_target_: cosine}}'), got {type(head).__name__}.",
+                )
+
+
+def _instantiate_task(task_config: TaskConfig, catalog: ComponentCatalog, target_info: TargetInfo) -> Task:
+    """Check that the task preserves its configured name, supervision and weight."""
+    task_name = target_info.name
+    task = instantiate(
+        task_config, catalog.lookup(Category.TASKS), target_info=target_info, context={"weight": task_config.weight}
+    )
+    if not isinstance(task, Task):
+        raise ConfigError(f"Task '{task_name}' must build an mlfw.tasks.Task.")
+    if task.name != task_name:
+        raise ConfigError(f"Task '{task_name}' was constructed with a different name '{task.name}'.")
+    if task.target_info != target_info:
+        raise ConfigError(f"Task '{task_name}' must preserve the metadata supplied by target_encoder.")
+    if task.weight != task_config.weight:
+        raise ConfigError(f"Task '{task_name}' expected weight {task_config.weight}, got {task.weight}.")
+    return task
+
+
+def _validate_grouped_task(task_name: str, task_config: TaskConfig, *, has_projection: bool) -> None:
+    if task_config.metrics:
+        raise ConfigError(f"Task '{task_name}' does not support metrics. Monitor loss instead.")
+    head = task_config.head
+    if has_projection and head and head.source not in (None, FeatureKey.EMBEDDING):
+        raise ConfigError(f"Task '{task_name}' must read 'embedding' when using model.projection.")
+    if task_config.loss is None:
+        raise ConfigError(f"Task '{task_name}' requires an explicit loss.")
+
+
+def _build_task_loss(
+    loss_config: ComponentConfig | dict[str, LossTermConfig],
+    catalog: ComponentCatalog,
+    *,
+    task_name: str,
+    loss_kwargs: Mapping[str, Any],
+) -> nn.Module:
+    path = f"tasks.{task_name}.loss"
+    registry = catalog.lookup(Category.LOSSES)
+
+    def _build_loss_term(term_config: ComponentConfig, term_path: str) -> nn.Module:
+        context = _resolve_task_context(term_config, loss_kwargs, term_path)
+        return _instantiate_task_module(term_config, registry, path=term_path, context=context)
+
+    if isinstance(loss_config, ComponentConfig):
+        return _build_loss_term(loss_config, path)
+    losses = {
+        term_name: _build_loss_term(term_config, f"{path}.{term_name}")
+        for term_name, term_config in loss_config.items()
+    }
+    weights = {term_name: term_config.loss_weight for term_name, term_config in loss_config.items()}
+    return CompositeLoss(losses=losses, weights=weights)
+
+
+def _build_task_metrics(
+    metric_configs: Mapping[str, MetricConfig],
+    catalog: ComponentCatalog,
+    *,
+    task: Task,
+    has_tracking: bool,
+) -> dict[str | None, dict[str, Any]]:
+    metric_registry = catalog.lookup(Category.METRICS)
+    kwargs_by_view: dict[str | None, dict[str, Any]] = {}
+    metrics_by_view: dict[str | None, dict[str, Any]] = {}
+    for metric_name, metric_config in metric_configs.items():
+        view = metric_config.view
+        if view not in kwargs_by_view:
+            kwargs_by_view[view] = task.metric_kwargs(view=view)
+        path = f"tasks.{task.name}.metrics.{metric_name}"
+        context = _resolve_task_context(metric_config, kwargs_by_view[view], path)
+        # A metric may omit dimension hints, but must handle every ignored target it receives.
+        ignore_index = context.pop("ignore_index", None)
+        required = {} if ignore_index is None else {"ignore_index": ignore_index}
+        metric = _instantiate_task_module(metric_config, metric_registry, path=path, context=context, **required)
+        if not has_tracking and is_native_plot(metric):
+            raise ConfigError(f"{path} requires tracking. Configure a tracker or choose a scalar metric.")
+        validate_curve_options(metric, path=path)
+        metrics_by_view.setdefault(view, {})[metric_name] = metric
+    return metrics_by_view
+
+
+def _resolve_task_context(component_config: ComponentConfig, context: Mapping[str, Any], path: str) -> dict[str, Any]:
+    """Allow explicit loss and metric arguments when they match the task's values."""
+    params = component_config.extra_kwargs()
+    for key, value in params.items():
+        if key in context and value != context[key]:
+            raise ConfigError(f"{path}.{key}={value!r} disagrees with task context ({context[key]!r}).")
+    return {key: value for key, value in context.items() if key not in params}
+
+
+def _instantiate_task_module(
+    component_config: ComponentConfig,
+    registry: Registry[Any],
+    *,
+    path: str,
+    context: Mapping[str, Any],
+    **required: Any,
+) -> nn.Module:
+    """Build a loss or metric and report constructor errors at its declaration."""
+    # ConfigError and DataError both inherit from (FrameworkError, ValueError); re-raise other framework errors intact.
+    try:
+        built = instantiate(component_config, registry, context=context, **required)
+    except ConfigError as exc:
+        raise ConfigError(f"{path} ({component_config.target}): {exc}") from exc
+    except FrameworkError:
+        raise
+    except ValueError as exc:
+        raise ConfigError(f"{path} ({component_config.target}): {exc}") from exc
+    if not isinstance(built, nn.Module):
+        raise ConfigError(f"{path} must build a torch.nn.Module.")
+    return built

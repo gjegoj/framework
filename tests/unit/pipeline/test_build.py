@@ -1003,7 +1003,7 @@ def test_build_experiment_assembles_flat_composite_loss_with_task_loss_kwargs(tm
 def test_validate_head_loss_pairs_supports_custom_cosine_head_composite_path_and_wrapper_loss() -> None:
     from mlfw.losses import CompositeLoss, CosineArcFaceLoss
     from mlfw.models import Head, LinearHead
-    from mlfw.pipeline.build import _validate_head_loss_pairs
+    from mlfw.pipeline.tasks import validate_head_loss_pairs
     from mlfw.tasks import ClassificationTask
 
     class _CustomCosineHead(Head):
@@ -1031,19 +1031,19 @@ def test_validate_head_loss_pairs_supports_custom_cosine_head_composite_path_and
     # 1. Custom head declaring outputs_cosines=True passes with CosineArcFaceLoss.
     task_cosine = ClassificationTask(info)
     task_cosine.set_loss(CosineArcFaceLoss())
-    _validate_head_loss_pairs(_StubModel(_CustomCosineHead()), {"identity": task_cosine})  # type: ignore[arg-type]
+    validate_head_loss_pairs(_StubModel(_CustomCosineHead()), {"identity": task_cosine})  # type: ignore[arg-type]
 
     # 2. LinearHead + CosineArcFaceLoss inside CompositeLoss reports exact path tasks.identity.loss.margin.
     composite = CompositeLoss(losses={"ce": nn.CrossEntropyLoss(), "margin": CosineArcFaceLoss()})
     task_comp = ClassificationTask(info)
     task_comp.set_loss(composite)
     with pytest.raises(ConfigError, match=r"tasks\.identity\.loss\.margin"):
-        _validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_comp})  # type: ignore[arg-type]
+        validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_comp})  # type: ignore[arg-type]
 
     # 3. Custom wrapper loss that computes cosines internally passes with ordinary LinearHead.
     task_wrap = ClassificationTask(info)
     task_wrap.set_loss(_WrapperLoss())
-    _validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_wrap})  # type: ignore[arg-type]
+    validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_wrap})  # type: ignore[arg-type]
 
 
 def test_build_validates_binned_regression_bin_centers_and_metric_views(tmp_path: Path) -> None:
@@ -1310,6 +1310,28 @@ def test_validate_experiment_rejects_lr_monitor_without_tracking(tmp_path: Path)
         validate_experiment(config)
 
 
+def test_build_experiment_rejects_lr_monitor_factory_without_tracking_and_exposes_typed_refs(tmp_path: Path) -> None:
+    from lightning.pytorch.callbacks import LearningRateMonitor
+
+    catalog = load_builtin_packages(ComponentCatalog())
+
+    @catalog.registry(Category.CALLBACKS).register("make_lr_monitor")
+    def make_lr_monitor() -> LearningRateMonitor:
+        return LearningRateMonitor()
+
+    config = make_config(tmp_path)
+    config.callbacks["lr"] = ComponentConfig(target="make_lr_monitor")
+    validate_experiment(config, catalog=catalog)
+    with pytest.raises(ConfigError, match=r"callbacks\.lr.*requires tracking"):
+        build_experiment(config, catalog=catalog)
+
+    clean = make_config(tmp_path)
+    built = build_experiment(clean, catalog=catalog)
+    assert built.model is built.training_module.model
+    assert list(built.tasks) == ["label"]
+    assert built.tasks["label"] is built.training_module.tasks["label"]
+
+
 def test_build_fails_fast_on_zero_param_task_lr_and_wraps_optimizer_scheduler_errors(tmp_path: Path) -> None:
     # 0-param task with task.lr fails fast inside build_experiment while shared projection remains trainable
     config = make_config(tmp_path)
@@ -1573,7 +1595,7 @@ def test_build_resolves_anneal_targets_for_single_and_composite_losses(tmp_path:
     from mlfw.callbacks import Anneal
     from mlfw.config import LossTermConfig
     from mlfw.losses import CrossEntropyLoss, FocalLoss, InfoNCELoss
-    from mlfw.pipeline.build import _resolve_anneal_target
+    from mlfw.pipeline.callbacks import _resolve_anneal_target
     from mlfw.tasks import ClassificationTask
 
     # Single loss (including integer label_smoothing: 0 normalized to float) and task weight resolve cleanly.

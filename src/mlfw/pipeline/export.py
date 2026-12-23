@@ -77,13 +77,13 @@ def build_exporters(config: ExperimentConfig, catalog: ComponentCatalog) -> dict
     registry = catalog.lookup(Category.EXPORT)
     exporters: dict[str, Exporter] = {}
     for name, export_config in config.export.items():
-        built = instantiate(export_config, registry)
-        if not isinstance(built, Exporter):
+        exporter = instantiate(export_config, registry)
+        if not isinstance(exporter, Exporter):
             raise ConfigError(
                 f"export.{name} ({export_config.target}) must build an mlfw.export.Exporter, "
-                f"got {type(built).__name__}.",
+                f"got {type(exporter).__name__}.",
             )
-        exporters[name] = built
+        exporters[name] = exporter
     validate_exporter_suffixes(exporters)
     return exporters
 
@@ -172,44 +172,6 @@ def export_assembled_model(
     return manifest
 
 
-def _extract_example_tensor(raw_inputs: Mapping[str, Any], name: str, *, slice_view: bool) -> Tensor:
-    if name not in raw_inputs:
-        raise ExportError(f"Export example is missing input '{name}'. Available: {sorted(raw_inputs)}.")
-    value = raw_inputs[name]
-    if not isinstance(value, Tensor):
-        raise ExportError(f"Export input '{name}' must be a Tensor, got {type(value).__name__}.")
-    if slice_view and value.ndim == 5:
-        value = value[:, 0]
-    if value.ndim < 1:
-        raise ExportError(f"Export input '{name}' must include a batch axis, got scalar shape ().")
-    batch = value.shape[0]
-    if batch < EXPORT_BATCH_SIZE:
-        repeats = (EXPORT_BATCH_SIZE + batch - 1) // batch
-        value = value.repeat(repeats, *(1,) * (value.ndim - 1))[:EXPORT_BATCH_SIZE]
-    return value.detach().cpu()
-
-
-def _resolve_image_normalization(
-    input_names: tuple[str, ...],
-    export_name: str,
-    raw_normalization: Mapping[str, Mapping[str, Any]],
-) -> dict[str, Mapping[str, Any]]:
-    if len(input_names) == 1:
-        source_norm = raw_normalization.get(input_names[0])
-        return {export_name: source_norm} if source_norm is not None else {}
-    entries = [raw_normalization.get(key) for key in input_names]
-    if all(entry is None for entry in entries):
-        return {}
-    if any(entry is None for entry in entries) or any(entry != entries[0] for entry in entries[1:]):
-        log.warning(
-            "Grouped image inputs %s have inconsistent normalization; omitting normalization from manifest.",
-            list(input_names),
-        )
-        return {}
-    assert entries[0] is not None
-    return {export_name: entries[0]}
-
-
 def _prepare_export_inputs(
     model: Model,
     raw_inputs: Mapping[str, Any],
@@ -226,3 +188,41 @@ def _prepare_export_inputs(
     input_names = tuple(available_inputs)
     tensors = tuple(_extract_example_tensor(raw_inputs, name, slice_view=False) for name in input_names)
     return input_names, tensors, dict(raw_normalization)
+
+
+def _extract_example_tensor(raw_inputs: Mapping[str, Any], name: str, *, slice_view: bool) -> Tensor:
+    if name not in raw_inputs:
+        raise ExportError(f"Export example is missing input '{name}'. Available: {sorted(raw_inputs)}.")
+    value = raw_inputs[name]
+    if not isinstance(value, Tensor):
+        raise ExportError(f"Export input '{name}' must be a Tensor, got {type(value).__name__}.")
+    if slice_view and value.ndim == 5:
+        value = value[:, 0]
+    if value.ndim < 1:
+        raise ExportError(f"Export input '{name}' must include a batch axis, got scalar shape ().")
+    batch_size = value.shape[0]
+    if batch_size < EXPORT_BATCH_SIZE:
+        repeats = (EXPORT_BATCH_SIZE + batch_size - 1) // batch_size
+        value = value.repeat(repeats, *(1,) * (value.ndim - 1))[:EXPORT_BATCH_SIZE]
+    return value.detach().cpu()
+
+
+def _resolve_image_normalization(
+    input_names: tuple[str, ...],
+    export_name: str,
+    raw_normalization: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Mapping[str, Any]]:
+    if len(input_names) == 1:
+        source_normalization = raw_normalization.get(input_names[0])
+        return {export_name: source_normalization} if source_normalization is not None else {}
+    entries = [raw_normalization.get(key) for key in input_names]
+    if all(entry is None for entry in entries):
+        return {}
+    if any(entry is None for entry in entries) or any(entry != entries[0] for entry in entries[1:]):
+        log.warning(
+            "Grouped image inputs %s have inconsistent normalization; omitting normalization from manifest.",
+            list(input_names),
+        )
+        return {}
+    assert entries[0] is not None
+    return {export_name: entries[0]}

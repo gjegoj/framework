@@ -6,10 +6,10 @@ import logging
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import lightning
-from lightning.pytorch.callbacks import ModelCheckpoint, ProgressBar
+from lightning.pytorch.callbacks import Callback, ModelCheckpoint, ProgressBar
 from torch import Tensor
 
 from mlfw.config import ExperimentConfig, format_config_yaml
@@ -23,87 +23,12 @@ from mlfw.core import (
 )
 from mlfw.export import MANIFEST_SUFFIX, Exporter, ExportManifest, append_suffix
 from mlfw.models import load_weights
-from mlfw.pipeline.build import BuiltExperiment, _assemble_experiment, build_export, validate_experiment
+from mlfw.pipeline.build import BuiltExperiment, BuiltExport, assemble_experiment, build_export, validate_experiment
 from mlfw.pipeline.export import EXPORT_DIRNAME, EXPORT_STEM, export_assembled_model
 from mlfw.pipeline.logging import configure_logging, global_rank, log_file_only, reset_logging
-from mlfw.tasks import Task
 from mlfw.training import TrackerLogger
 
 log = logging.getLogger(__name__)
-
-
-def _extract_scalar_metrics(raw_metrics: Mapping[str, Any]) -> dict[str, float]:
-    return {
-        name: float(value.detach().cpu().item()) if isinstance(value, Tensor) else float(value)
-        for name, value in raw_metrics.items()
-    }
-
-
-@contextmanager
-def _tracking(config: ExperimentConfig, loggers: list[TrackerLogger]) -> Iterator[None]:
-    """Own one session across fit and test, including partially started destinations."""
-    if not loggers or global_rank() != 0:
-        yield
-        return
-
-    snapshot = config.model_dump(mode="json", by_alias=True)
-    attempted: list[TrackerLogger] = []
-    failed = True
-    try:
-        for logger in loggers:
-            attempted.append(logger)
-            try:
-                logger.tracker.start(snapshot)
-            except ConfigError as exc:
-                raise ConfigError(f"tracking.{logger.destination}: {exc}") from exc
-            except Exception as exc:
-                raise FrameworkError(f"tracking.{logger.destination} failed to start: {exc}") from exc
-        yield
-        failed = False
-    finally:
-        error = next((item.error for item in attempted if item.error is not None), None)
-        for logger in attempted:
-            try:
-                logger.tracker.finish(failed=failed or logger.error is not None)
-            except Exception as exc:
-                log.exception("tracking.%s failed to finish", logger.destination)
-                if error is None:
-                    error = FrameworkError(f"tracking.{logger.destination} failed to finish: {exc}")
-    if error is not None:
-        raise error
-
-
-def _run_post_fit_export(
-    config: ExperimentConfig,
-    built: BuiltExperiment,
-    loggers: Sequence[TrackerLogger],
-    best_checkpoint: str,
-) -> dict[str, Path]:
-    if not built.exporters or global_rank() != 0:
-        return {}
-    if best_checkpoint:
-        load_weights(built.training_module.model, best_checkpoint)
-    export_dir = config.run.output_dir / EXPORT_DIRNAME
-    destination = export_dir / EXPORT_STEM
-    tasks = {name: cast(Task, module) for name, module in built.training_module.tasks.items()}
-    manifest = export_assembled_model(
-        config,
-        model=built.training_module.model,
-        tasks=tasks,
-        prepared=built.prepared,
-        exporters=built.exporters,
-        destination=destination,
-    )
-    # Upload the manifest last so a remote copy never describes artifacts that failed to arrive.
-    for logger in loggers:
-        all_uploaded = True
-        for record in manifest.artifacts:
-            sidecars = tuple(export_dir / sidecar for sidecar in record.sidecars)
-            if not logger.log_artifact(export_dir / record.file, sidecars=sidecars, kind=ArtifactKind.EXPORT):
-                all_uploaded = False
-        if all_uploaded:
-            logger.log_artifact(append_suffix(destination, MANIFEST_SUFFIX), kind=ArtifactKind.EXPORT)
-    return {record.name: export_dir / record.file for record in manifest.artifacts}
 
 
 def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> RunResult:
@@ -112,90 +37,29 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
     configure_logging(config.run.log_level, config.run.output_dir / "run.log")
     try:
         lightning.seed_everything(config.run.seed, workers=True)
-        built = _assemble_experiment(config, catalog)
+        built = assemble_experiment(config, catalog)
         loggers = [
             TrackerLogger(name, tracker, built.training_module, config.run.output_dir)
             for name, tracker in built.trackers.items()
         ]
-        trainer_kwargs = config.training.trainer_kwargs()
-        if "enable_progress_bar" not in config.training.extra_kwargs() and any(
-            isinstance(callback, ProgressBar) for callback in built.callbacks
-        ):
-            trainer_kwargs["enable_progress_bar"] = True
-        try:
-            trainer = lightning.Trainer(
-                default_root_dir=config.run.output_dir,
-                callbacks=built.callbacks,
-                logger=loggers or False,
-                **trainer_kwargs,
-            )
-        except (TypeError, ValueError) as exc:
-            raise ConfigError(f"Invalid Trainer option in training config: {exc}") from exc
+        trainer = _build_trainer(config, built.callbacks, loggers)
 
-        with _tracking(config, loggers):
-            if global_rank() == 0:
-                rendered_config = format_config_yaml(config)
-                config.run.output_dir.mkdir(parents=True, exist_ok=True)
-                config_path = config.run.output_dir / "config.yaml"
-                config_path.write_text(rendered_config, encoding="utf-8")
-                log_file_only(log, f"Resolved config:\n{rendered_config.rstrip()}")
-                for logger in loggers:
-                    logger.log_artifact(config_path, kind=ArtifactKind.CONFIG)
-
+        with _tracking_session(config, loggers):
+            _persist_resolved_config(config, loggers)
             trainer.fit(built.training_module, datamodule=built.data)
             metrics = _extract_scalar_metrics(trainer.callback_metrics)
-
-            checkpoint = next((callback for callback in built.callbacks if isinstance(callback, ModelCheckpoint)), None)
-            best_checkpoint = checkpoint.best_model_path if checkpoint is not None else ""
-            test_size = built.data.dataset_info.split_sizes.get(Stage.TEST, 0)
-            if test_size > 0:
-                log.info(
-                    "Evaluating test split (%d samples, checkpoint=%s)",
-                    test_size,
-                    best_checkpoint or "current weights",
-                )
-                trainer.test(
-                    built.training_module,
-                    datamodule=built.data,
-                    ckpt_path="best" if best_checkpoint else None,
-                    verbose=False,
-                )
-                metrics.update(_extract_scalar_metrics(trainer.callback_metrics))
-
-            if metrics:
-                summary = "\n".join(f"  {name}: {value:.6f}" for name, value in sorted(metrics.items()))
-                log_file_only(log, f"Final metrics:\n{summary}")
-            if best_checkpoint:
-                log.info("Best checkpoint: %s", best_checkpoint)
-                if global_rank() == 0:
-                    for logger in loggers:
-                        logger.log_artifact(Path(best_checkpoint), kind=ArtifactKind.CHECKPOINT)
-
+            best_checkpoint = _best_checkpoint_path(built.callbacks)
+            metrics.update(_evaluate_test_split(trainer, built, best_checkpoint))
+            _record_run_outputs(metrics, best_checkpoint, loggers)
             exported = _run_post_fit_export(config, built, loggers, best_checkpoint)
-
             return RunResult(
                 run_dir=config.run.output_dir,
-                best_checkpoint=Path(best_checkpoint) if best_checkpoint else None,
+                best_checkpoint=best_checkpoint,
                 metrics=metrics,
                 exported=exported,
             )
     finally:
         reset_logging()
-
-
-def _check_checkpoint_collision(checkpoint: Path, exporters: Mapping[str, Exporter], destination: Path) -> None:
-    source = checkpoint.resolve()
-    if append_suffix(destination, MANIFEST_SUFFIX).resolve() == source:
-        raise ConfigError(
-            f"Export manifest would overwrite the input checkpoint '{checkpoint}'. Choose another --output-dir.",
-        )
-    for name, exporter in exporters.items():
-        artifact = exporter.artifact_path(destination)
-        protected = (artifact, *exporter.sidecar_files(artifact))
-        if any(path.resolve() == source for path in protected):
-            raise ConfigError(
-                f"export.{name} would overwrite the input checkpoint '{checkpoint}'. Choose another --output-dir.",
-            )
 
 
 def export_checkpoint(
@@ -208,13 +72,177 @@ def export_checkpoint(
     """Build the model from ``config``, strictly load ``checkpoint``, and run configured exporters."""
     if not config.export:
         raise ConfigError("No export targets configured. Add entries under 'export' or pass CLI overrides.")
-    if not Path(checkpoint).is_file():
-        raise ConfigError(f"Checkpoint file not found: '{checkpoint}'.")
+    checkpoint_path = Path(checkpoint)
+    if not checkpoint_path.is_file():
+        raise ConfigError(f"Checkpoint file not found: '{checkpoint_path}'.")
     built = build_export(config, catalog=catalog)
+    destination = _export_destination(config, output_dir)
+    _validate_checkpoint_collision(checkpoint_path, built.exporters, destination)
+    return _export_built(config, built, destination=destination, checkpoint=checkpoint_path)
+
+
+def _build_trainer(
+    config: ExperimentConfig,
+    callbacks: Sequence[Callback],
+    loggers: Sequence[TrackerLogger],
+) -> lightning.Trainer:
+    trainer_kwargs = config.training.trainer_kwargs()
+    # Respect explicit config, but opt back in when a ProgressBar callback is declared without disabling it.
+    if "enable_progress_bar" not in config.training.extra_kwargs() and any(
+        isinstance(callback, ProgressBar) for callback in callbacks
+    ):
+        trainer_kwargs["enable_progress_bar"] = True
+    try:
+        return lightning.Trainer(
+            default_root_dir=config.run.output_dir,
+            callbacks=list(callbacks),
+            logger=list(loggers) or False,
+            **trainer_kwargs,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"Invalid Trainer option in training config: {exc}") from exc
+
+
+@contextmanager
+def _tracking_session(config: ExperimentConfig, loggers: Sequence[TrackerLogger]) -> Iterator[None]:
+    """Own one session across fit and test, including partially started destinations."""
+    if not loggers or global_rank() != 0:
+        yield
+        return
+
+    snapshot = config.model_dump(mode="json", by_alias=True)
+    attempted: list[TrackerLogger] = []
+    failed = True
+    try:
+        _start_trackers(loggers, snapshot, attempted)
+        yield
+        failed = False
+    finally:
+        error = _finish_trackers(attempted, failed=failed)
+    if error is not None:
+        raise error
+
+
+def _start_trackers(
+    loggers: Sequence[TrackerLogger],
+    snapshot: Mapping[str, Any],
+    attempted: list[TrackerLogger],
+) -> None:
+    for logger in loggers:
+        # Record before start() so partially initialized destinations still receive finish(failed=True).
+        attempted.append(logger)
+        try:
+            logger.tracker.start(snapshot)
+        except ConfigError as exc:
+            raise ConfigError(f"tracking.{logger.destination}: {exc}") from exc
+        except Exception as exc:
+            raise FrameworkError(f"tracking.{logger.destination} failed to start: {exc}") from exc
+
+
+def _finish_trackers(attempted: Sequence[TrackerLogger], *, failed: bool) -> BaseException | None:
+    error: BaseException | None = next((item.error for item in attempted if item.error is not None), None)
+    for logger in attempted:
+        try:
+            logger.tracker.finish(failed=failed or logger.error is not None)
+        except Exception as exc:
+            log.exception("tracking.%s failed to finish", logger.destination)
+            if error is None:
+                error = FrameworkError(f"tracking.{logger.destination} failed to finish: {exc}")
+    return error
+
+
+def _persist_resolved_config(config: ExperimentConfig, loggers: Sequence[TrackerLogger]) -> None:
+    if global_rank() != 0:
+        return
+    rendered_config = format_config_yaml(config)
+    config.run.output_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config.run.output_dir / "config.yaml"
+    config_path.write_text(rendered_config, encoding="utf-8")
+    log_file_only(log, f"Resolved config:\n{rendered_config.rstrip()}")
+    for logger in loggers:
+        logger.log_artifact(config_path, kind=ArtifactKind.CONFIG)
+
+
+def _best_checkpoint_path(callbacks: Sequence[Callback]) -> Path | None:
+    checkpoint = next((callback for callback in callbacks if isinstance(callback, ModelCheckpoint)), None)
+    if checkpoint is None or not checkpoint.best_model_path:
+        return None
+    return Path(checkpoint.best_model_path)
+
+
+def _evaluate_test_split(
+    trainer: lightning.Trainer,
+    built: BuiltExperiment,
+    best_checkpoint: Path | None,
+) -> dict[str, float]:
+    test_size = built.data.dataset_info.split_sizes.get(Stage.TEST, 0)
+    if test_size <= 0:
+        return {}
+    log.info(
+        "Evaluating test split (%d samples, checkpoint=%s)",
+        test_size,
+        best_checkpoint or "current weights",
+    )
+    trainer.test(
+        built.training_module,
+        datamodule=built.data,
+        ckpt_path="best" if best_checkpoint is not None else None,
+        verbose=False,
+    )
+    return _extract_scalar_metrics(trainer.callback_metrics)
+
+
+def _extract_scalar_metrics(raw_metrics: Mapping[str, Any]) -> dict[str, float]:
+    return {
+        name: float(value.detach().cpu().item()) if isinstance(value, Tensor) else float(value)
+        for name, value in raw_metrics.items()
+    }
+
+
+def _record_run_outputs(
+    metrics: Mapping[str, float],
+    best_checkpoint: Path | None,
+    loggers: Sequence[TrackerLogger],
+) -> None:
+    if metrics:
+        summary = "\n".join(f"  {name}: {value:.6f}" for name, value in sorted(metrics.items()))
+        log_file_only(log, f"Final metrics:\n{summary}")
+    if best_checkpoint is None:
+        return
+    log.info("Best checkpoint: %s", best_checkpoint)
+    for logger in loggers:
+        logger.log_artifact(best_checkpoint, kind=ArtifactKind.CHECKPOINT)
+
+
+def _run_post_fit_export(
+    config: ExperimentConfig,
+    built: BuiltExperiment,
+    loggers: Sequence[TrackerLogger],
+    best_checkpoint: Path | None,
+) -> dict[str, Path]:
+    if not built.exporters or global_rank() != 0:
+        return {}
+    destination = _export_destination(config)
+    manifest = _export_built(config, built, destination=destination, checkpoint=best_checkpoint)
+    _upload_export_artifacts(loggers, destination, manifest)
+    export_dir = destination.parent
+    return {record.name: export_dir / record.file for record in manifest.artifacts}
+
+
+def _export_destination(config: ExperimentConfig, output_dir: Path | None = None) -> Path:
     target_dir = output_dir if output_dir is not None else config.run.output_dir / EXPORT_DIRNAME
-    destination = target_dir / EXPORT_STEM
-    _check_checkpoint_collision(checkpoint, built.exporters, destination)
-    load_weights(built.model, checkpoint)
+    return target_dir / EXPORT_STEM
+
+
+def _export_built(
+    config: ExperimentConfig,
+    built: BuiltExperiment | BuiltExport,
+    *,
+    destination: Path,
+    checkpoint: Path | None = None,
+) -> ExportManifest:
+    if checkpoint is not None:
+        load_weights(built.model, checkpoint)
     return export_assembled_model(
         config,
         model=built.model,
@@ -223,3 +251,39 @@ def export_checkpoint(
         exporters=built.exporters,
         destination=destination,
     )
+
+
+def _upload_export_artifacts(
+    loggers: Sequence[TrackerLogger],
+    destination: Path,
+    manifest: ExportManifest,
+) -> None:
+    export_dir = destination.parent
+    # Upload the manifest last so a remote copy never describes artifacts that failed to arrive.
+    for logger in loggers:
+        all_uploaded = True
+        for record in manifest.artifacts:
+            sidecars = tuple(export_dir / sidecar for sidecar in record.sidecars)
+            if not logger.log_artifact(export_dir / record.file, sidecars=sidecars, kind=ArtifactKind.EXPORT):
+                all_uploaded = False
+        if all_uploaded:
+            logger.log_artifact(append_suffix(destination, MANIFEST_SUFFIX), kind=ArtifactKind.EXPORT)
+
+
+def _validate_checkpoint_collision(
+    checkpoint_path: Path,
+    exporters: Mapping[str, Exporter],
+    destination: Path,
+) -> None:
+    resolved_checkpoint = checkpoint_path.resolve()
+    if append_suffix(destination, MANIFEST_SUFFIX).resolve() == resolved_checkpoint:
+        raise ConfigError(
+            f"Export manifest would overwrite the input checkpoint '{checkpoint_path}'. Choose another --output-dir.",
+        )
+    for name, exporter in exporters.items():
+        artifact = exporter.artifact_path(destination)
+        protected = (artifact, *exporter.sidecar_files(artifact))
+        if any(path.resolve() == resolved_checkpoint for path in protected):
+            raise ConfigError(
+                f"export.{name} would overwrite the input checkpoint '{checkpoint_path}'. Choose another --output-dir.",
+            )
