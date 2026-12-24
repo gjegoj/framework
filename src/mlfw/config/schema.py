@@ -40,14 +40,33 @@ class ComponentConfig(BaseModel):
         return dict(self.model_extra or {})
 
 
+DEFAULT_RUN_PROJECT = "default"
+DEFAULT_RUNS_ROOT = "runs"
+
+
+def _default_output_dir(data: dict[str, Any]) -> Path:
+    return Path(DEFAULT_RUNS_ROOT) / str(data["project"]) / str(data["name"])
+
+
 class RunConfig(BaseModel):
     """Run identity, reproducibility, and output paths."""
 
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(default="experiment", description="Human-readable experiment run name.")
+    project: str = Field(
+        default=DEFAULT_RUN_PROJECT,
+        min_length=1,
+        description="Project name used for default output directory layout and tracking.",
+    )
+    name: str = Field(
+        min_length=1,
+        description="Experiment run name (e.g. 'resnet18' or '${now:%Y-%m-%d}/${now:%H-%M-%S}').",
+    )
     seed: StrictInt = Field(default=42, description="Random seed for Python, NumPy, and PyTorch.")
-    output_dir: Path = Field(default=Path("outputs/experiment"), description="Directory for checkpoints and logs.")
+    output_dir: Path = Field(
+        default_factory=_default_output_dir,
+        description="Directory for checkpoints and logs (defaults to `runs/<project>/<name>`).",
+    )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
         default="INFO",
         description="Minimum console and file logging verbosity.",
@@ -68,6 +87,14 @@ class RunConfig(BaseModel):
         default=True,
         description="Whether to evaluate the test split automatically after training.",
     )
+
+    @field_validator("project", "name")
+    @classmethod
+    def _validate_non_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Value cannot be empty or whitespace.")
+        return cleaned
 
     @field_validator("allow_missing", mode="before")
     @classmethod
@@ -407,7 +434,7 @@ class ExperimentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    run: RunConfig = Field(default_factory=RunConfig, description="Run identity and logging settings.")
+    run: RunConfig = Field(description="Run identity, output directory, and logging settings.")
     data: DataConfig = Field(description="Dataset source, inputs, split, and loader settings.")
     transforms: TransformsConfig = Field(
         default_factory=TransformsConfig,

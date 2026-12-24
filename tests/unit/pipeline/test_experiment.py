@@ -63,7 +63,8 @@ def test_checkpoint_uses_independent_binary_thresholds_after_sanity_validation(t
 
 
 def test_run_without_test_split_or_checkpoint_does_not_require_best_checkpoint(tmp_path: Path) -> None:
-    result = run_experiment(make_config(tmp_path))
+    config = make_config(tmp_path)
+    result = run_experiment(config)
 
     assert result.best_checkpoint is None
     assert result.run_dir == tmp_path / "run"
@@ -73,7 +74,9 @@ def test_run_without_test_split_or_checkpoint_does_not_require_best_checkpoint(t
 
     saved_config = result.run_dir / "config.yaml"
     assert saved_config.is_file()
-    assert load_config(saved_config).run.name == "experiment"
+    reloaded = load_config(saved_config)
+    assert reloaded.run.project == "default"
+    assert reloaded.run.name == config.run.name
 
     run_log = (result.run_dir / "run.log").read_text(encoding="utf-8")
     assert "Resolved config:" in run_log
@@ -429,7 +432,7 @@ def test_carryover_mask_head_allows_mixup_batch_transform(tmp_path: Path) -> Non
 
     config = ExperimentConfig.model_validate(
         {
-            "run": {"output_dir": str(tmp_path / "out")},
+            "run": {"name": "mixup-carryover", "output_dir": str(tmp_path / "out")},
             "data": {
                 "source": {"_target_": "table", "path": str(csv_path)},
                 "split": {"_target_": "random", "val_size": 0.25, "seed": 0},
@@ -568,7 +571,7 @@ def test_evaluate_checkpoint_skips_training_only_components_and_handles_carryove
 
     config = ExperimentConfig.model_validate(
         {
-            "run": {"output_dir": str(tmp_path / "out"), "test": False},
+            "run": {"name": "eval-carryover", "output_dir": str(tmp_path / "out"), "test": False},
             "data": {
                 "source": {"_target_": "table", "path": str(csv_path)},
                 "split": {"_target_": "random", "val_size": 0.25, "test_size": 0.25, "seed": 0},
@@ -848,7 +851,7 @@ def test_evaluate_checkpoint_honors_run_seed_and_preserves_rng_on_invalid_config
 
     config = ExperimentConfig.model_validate(
         {
-            "run": {"seed": 42, "output_dir": str(tmp_path / "out")},
+            "run": {"name": "eval-seed", "seed": 42, "output_dir": str(tmp_path / "out")},
             "data": {
                 "source": {"_target_": "table", "path": str(csv_path)},
                 "split": {"_target_": "random", "val_size": 0.25, "test_size": 0.25, "seed": 0},

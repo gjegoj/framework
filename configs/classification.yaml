@@ -15,7 +15,6 @@
 #   uv run mlfw train configs/classification.yaml 'training.optimizer={_target_: SGD, lr: 0.1}'
 
 vars:
-  exp_name: image-classification
   target_column: label
   image_size: [128, 128]
   mean: [0.485, 0.456, 0.406]
@@ -26,7 +25,11 @@ vars:
   lr: 0.0003
   seed: 42
 
-run: { name: "${vars.exp_name}", seed: "${vars.seed}", output_dir: "outputs/${run.name}" }
+run:
+  project: image-classification
+  name: "${now:%Y-%m-%d}/${now:%H-%M-%S}"
+  seed: "${vars.seed}"
+  output_dir: "runs/${run.project}/${run.name}"
 
 data:
   source: { _target_: table, path: data/mock/data.csv }

@@ -130,6 +130,7 @@ def test_classification_recipe_follows_run_name_and_replaces_optimizer() -> None
     path = Path(__file__).resolve().parents[3] / "configs" / "classification.yaml"
     overrides = ["run.name=birds", "training.optimizer={_target_: SGD, lr: 0.1}"]
     config = load_config(path, overrides)
-    assert config.run.output_dir == Path("outputs/birds")
-    assert config.callbacks["checkpoint"].extra_kwargs()["dirpath"] == "outputs/birds/checkpoints"
+    assert config.run.project == "image-classification"
+    assert config.run.output_dir == Path("runs/image-classification/birds")
+    assert config.callbacks["checkpoint"].extra_kwargs()["dirpath"] == "runs/image-classification/birds/checkpoints"
     assert config.training.optimizer == ComponentConfig(target="SGD", lr=0.1)

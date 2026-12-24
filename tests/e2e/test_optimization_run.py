@@ -441,7 +441,7 @@ def test_reduce_lr_on_plateau_with_aligned_validation_frequency(tmp_path: Path) 
 
     config = ExperimentConfig.model_validate(
         {
-            "run": {"output_dir": tmp_path / "out", "seed": 7},
+            "run": {"name": "plateau-test", "output_dir": tmp_path / "out", "seed": 7},
             "data": {
                 "source": {"_target_": "table", "path": csv_path},
                 "split": {"_target_": "column", "column": "split"},

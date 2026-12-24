@@ -9,7 +9,6 @@
 #   uv run mlfw train configs/pet_multitask_clearml.yaml
 
 vars:
-  exp_name: pet-multitask-clearml
   image_size: [128, 128]
   mean: [0.485, 0.456, 0.406]
   std: [0.229, 0.224, 0.225]
@@ -20,9 +19,10 @@ vars:
   seed: 42
 
 run:
-  name: "${vars.exp_name}"
+  project: pet-multitask-clearml
+  name: "${now:%Y-%m-%d}/${now:%H-%M-%S}"
   seed: "${vars.seed}"
-  output_dir: "outputs/${run.name}"
+  output_dir: "runs/${run.project}/${run.name}"
 
 data:
   source: { _target_: table, path: data/pet/data.csv }
@@ -166,6 +166,6 @@ callbacks:
 tracking:
   clearml:
     _target_: clearml
-    project_name: mlfw-smoke-test
+    project_name: "${run.project}"
     task_name: "${run.name}"
     tags: [multitask, pet, "${model.encoder_name}"]

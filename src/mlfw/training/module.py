@@ -87,8 +87,7 @@ class TrainingModule(lightning.LightningModule):
                 self.log(key, value, **log_kwargs)
             metrics.update(name, task, model_output, batch)
 
-        if total is None:
-            raise ConfigError("TrainingModule requires at least one task.")
+        assert total is not None
         self.log(f"{stage}/loss", total, prog_bar=stage is not Stage.TRAIN, **log_kwargs)
         return total
 

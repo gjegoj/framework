@@ -77,6 +77,8 @@ def _experiment_yaml(
     transforms_block = f"transforms:\n{transforms}\n" if transforms else ""
     scheduler_line = f"\n  scheduler: {scheduler}" if scheduler else ""
     return f"""
+run:
+  name: test-exp
 data:
   source: {{ _target_: table, path: train.csv }}
   split: {{ _target_: random }}
@@ -223,6 +225,7 @@ def test_load_config_resolves_target_encoder_column_interpolation(
     path = write_yaml(
         "target_encoder.yaml",
         """
+run: { name: target-encoder }
 data:
   source: { _target_: table, path: train.csv }
   split: { _target_: stratified, column: "${tasks.breed.target_encoder.column}" }
@@ -543,24 +546,42 @@ def test_validate_experiment_components_checks_transforms_batch_and_nested_targe
 def test_run_config_validates_checkpoint_allow_missing_resume_and_test() -> None:
     from mlfw.config.schema import RunConfig
 
-    default = RunConfig()
+    with pytest.raises(ValidationError, match="name"):
+        RunConfig()  # type: ignore[call-arg]
+
+    default = RunConfig(name="exp1")
+    assert default.project == "default"
+    assert default.name == "exp1"
+    assert default.output_dir == Path("runs/default/exp1")
     assert default.checkpoint is None
     assert default.allow_missing == ()
     assert default.resume is None
     assert default.test is True
 
-    warm = RunConfig.model_validate({"checkpoint": "base.ckpt", "allow_missing": "heads.new_task", "test": False})
+    named = RunConfig(project="pet", name="resnet18")
+    assert named.output_dir == Path("runs/pet/resnet18")
+
+    explicit_dir = RunConfig(project="pet", name="exp1", output_dir=Path("/tmp/custom"))
+    assert explicit_dir.output_dir == Path("/tmp/custom")
+
+    for bad_field in ("project", "name"):
+        with pytest.raises(ValidationError, match="empty or whitespace"):
+            RunConfig.model_validate({"name": "exp1", bad_field: "   "})
+
+    warm = RunConfig.model_validate(
+        {"name": "exp1", "checkpoint": "base.ckpt", "allow_missing": "heads.new_task", "test": False}
+    )
     assert warm.checkpoint == Path("base.ckpt")
     assert warm.allow_missing == ("heads.new_task",)
     assert warm.test is False
 
-    resumed = RunConfig.model_validate({"resume": "last.ckpt"})
+    resumed = RunConfig.model_validate({"name": "exp1", "resume": "last.ckpt"})
     assert resumed.resume == Path("last.ckpt")
 
     with pytest.raises(ValidationError, match=r"either run\.checkpoint or run\.resume"):
-        RunConfig.model_validate({"checkpoint": "a.ckpt", "resume": "b.ckpt"})
+        RunConfig.model_validate({"name": "exp1", "checkpoint": "a.ckpt", "resume": "b.ckpt"})
     with pytest.raises(ValidationError, match=r"run\.allow_missing requires run\.checkpoint"):
-        RunConfig.model_validate({"allow_missing": ["heads.new_task"]})
+        RunConfig.model_validate({"name": "exp1", "allow_missing": ["heads.new_task"]})
 
 
 def test_task_config_metrics_clears_inherited_entries_with_null(tmp_path: Path) -> None:
@@ -575,6 +596,7 @@ def test_task_config_metrics_clears_inherited_entries_with_null(tmp_path: Path) 
 
     base = tmp_path / "base.yaml"
     base.write_text(
+        "run: {name: metrics-clear}\n"
         "data:\n"
         "  source: {_target_: table, path: data.csv}\n"
         "  inputs: {x: {_target_: raw, column: x}}\n"

@@ -28,7 +28,7 @@ def classification_config(tmp_path: Path) -> Callable[[], Path]:
         pd.DataFrame(rows).to_csv(manifest, index=False)
 
         config = {
-            "run": {"seed": 7, "output_dir": str(tmp_path / "output")},
+            "run": {"name": "classification-e2e", "seed": 7, "output_dir": str(tmp_path / "output")},
             "data": {
                 "source": {"_target_": "table", "path": str(manifest)},
                 "split": {"_target_": "column", "column": "split"},

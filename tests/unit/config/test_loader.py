@@ -269,3 +269,63 @@ def test_load_raw_config_raises_config_error_on_invalid_configs(
 def test_load_raw_config_missing_root_file(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="Config file not found"):
         load_raw_config(tmp_path / "nope.yaml")
+
+
+def test_load_config_resolves_explicit_run_identity_and_output_dir(write_yaml: Callable[[str, str], Path]) -> None:
+    import re
+
+    from mlfw.config import load_config
+
+    cfg_path = write_yaml(
+        "run_explicit.yaml",
+        """
+run:
+  project: pet
+  name: "${now:%Y-%m-%d}/${now:%H-%M-%S}"
+  output_dir: "runs/${run.project}/${run.name}"
+data:
+  source: { _target_: table, path: train.csv }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, model_name: resnet18 }
+tasks:
+  label: { _target_: classification, target_encoder: { _target_: label, column: label, classes: [cat, dog] } }
+training: { optimizer: { _target_: SGD, lr: 0.01 } }
+callbacks:
+  checkpoint: { _target_: ModelCheckpoint, dirpath: "${run.output_dir}/checkpoints" }
+tracking:
+  clearml: { _target_: clearml, project_name: "${run.project}", task_name: "${run.name}" }
+""",
+    )
+    loaded = load_config(cfg_path)
+    assert loaded.run.project == "pet"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}/\d{2}-\d{2}-\d{2}", loaded.run.name)
+    assert loaded.run.output_dir == Path("runs/pet") / loaded.run.name
+    assert loaded.callbacks["checkpoint"].extra_kwargs()["dirpath"] == f"runs/pet/{loaded.run.name}/checkpoints"
+    assert loaded.tracking["clearml"].extra_kwargs()["project_name"] == "pet"
+    assert loaded.tracking["clearml"].extra_kwargs()["task_name"] == loaded.run.name
+
+    overridden = load_config(cfg_path, ["run.project=dogs", "run.name=exp1"])
+    assert overridden.run.output_dir == Path("runs/dogs/exp1")
+    assert overridden.callbacks["checkpoint"].extra_kwargs()["dirpath"] == "runs/dogs/exp1/checkpoints"
+    assert overridden.tracking["clearml"].extra_kwargs()["project_name"] == "dogs"
+    assert overridden.tracking["clearml"].extra_kwargs()["task_name"] == "exp1"
+
+    explicit = load_config(cfg_path, ["run.output_dir=/tmp/custom"])
+    assert explicit.run.project == "pet"
+    assert explicit.run.output_dir == Path("/tmp/custom")
+
+    missing_name = write_yaml(
+        "run_missing_name.yaml",
+        """
+run: { project: pet }
+data:
+  source: { _target_: table, path: train.csv }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, model_name: resnet18 }
+tasks:
+  label: { _target_: classification, target_encoder: { _target_: label, column: label, classes: [cat, dog] } }
+training: { optimizer: { _target_: SGD, lr: 0.01 } }
+""",
+    )
+    with pytest.raises(ConfigError, match="name"):
+        load_config(missing_name)

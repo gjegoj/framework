@@ -53,6 +53,7 @@ def test_cli_validate_accepts_valid_config_with_overrides(
     exp_path = write_yaml(
         "exp.yaml",
         """
+run: { name: cli-validate }
 data:
   source: { _target_: table, path: train.csv }
   split: { _target_: random }
@@ -118,6 +119,7 @@ def test_cli_validate_rejects_invalid_component_parameters(
     bad_component_path = write_yaml(
         "bad_component.yaml",
         """
+run: { name: bad-component }
 data:
   source: { _target_: table, path: train.csv }
   split: { _target_: random }
@@ -249,6 +251,7 @@ def test_cli_export_fails_cleanly_without_targets_or_config(
     no_export_cfg = write_yaml(
         "no_export.yaml",
         """
+run: { name: no-export }
 data:
   source: { _target_: table, path: train.csv }
   split: { _target_: random }
@@ -317,7 +320,7 @@ def test_cli_train_prints_export_table_when_exports_present(
     exp_path = write_yaml(
         "train_export.yaml",
         f"""
-run: {{ output_dir: {run_dir} }}
+run: {{ name: train-export, output_dir: {run_dir} }}
 data:
   source: {{ _target_: table, path: train.csv }}
   split: {{ _target_: random }}
@@ -357,6 +360,7 @@ def test_cli_test_fails_cleanly_on_missing_checkpoint_or_config(
     cfg = write_yaml(
         "test_cfg.yaml",
         """
+run: { name: test-cfg }
 data:
   source: { _target_: table, path: train.csv }
   split: { _target_: random }
@@ -387,6 +391,7 @@ def test_cli_test_prints_sorted_metrics_table(
     exp_path = write_yaml(
         "test_ok.yaml",
         """
+run: { name: test-ok }
 data:
   source: { _target_: table, path: train.csv }
   split: { _target_: random }

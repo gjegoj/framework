@@ -145,6 +145,7 @@ def _config(tmp_path: Path, layout: str = "views", *, val_size: int = 4) -> dict
             "loss": {"_target_": "margin_ranking", "margin": 1.0},
         }
     return {
+        "run": {"name": f"grouped-{layout}"},
         "data": {
             "source": {"_target_": "table", "path": str(path)},
             "split": {"_target_": "column", "column": "split"},

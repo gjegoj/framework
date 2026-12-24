@@ -5,20 +5,21 @@
 #   uv run mlfw train configs/classification_clearml.yaml
 #
 # Override project or run locally without tracking:
-#   uv run mlfw train configs/classification_clearml.yaml tracking.clearml.project_name=my-project
+#   uv run mlfw train configs/classification_clearml.yaml run.project=my-project
 #   uv run mlfw train configs/classification.yaml
 
 extends: classification.yaml
 
 vars:
-  exp_name: image-classification-clearml
   image_size: [64, 64]
   epochs: 2
+
+run: { project: mlfw-smoke-test }
 
 tracking:
   clearml:
     _target_: clearml
-    project_name: mlfw-smoke-test
+    project_name: "${run.project}"
     task_name: "${run.name}"
     tags: [smoke, "${model.model_name}"]
 

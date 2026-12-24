@@ -78,7 +78,7 @@ def make_config(tmp_path: Path) -> ExperimentConfig:
     ).to_csv(csv_path, index=False)
     return ExperimentConfig.model_validate(
         {
-            "run": {"output_dir": tmp_path / "run"},
+            "run": {"name": "test", "output_dir": tmp_path / "run"},
             "data": {
                 "source": {"_target_": "table", "path": csv_path},
                 "split": {"_target_": "random", "val_size": 0.25, "seed": 0},
@@ -404,7 +404,7 @@ def test_build_supports_isolated_catalog_and_unseeded_albumentations_pipeline(tm
     )
     config = ExperimentConfig.model_validate(
         {
-            "run": {"seed": 7, "output_dir": tmp_path / "run"},
+            "run": {"name": "test-seed", "seed": 7, "output_dir": tmp_path / "run"},
             "data": {
                 "source": {"_target_": "table", "path": csv_path},
                 "split": {"_target_": "random", "val_size": 0.5, "seed": 0},
@@ -460,7 +460,7 @@ def test_build_wires_data_aux_without_leaking_into_model_inputs(tmp_path: Path) 
 
     config = ExperimentConfig.model_validate(
         {
-            "run": {"seed": 7, "output_dir": tmp_path / "run"},
+            "run": {"name": "test-seed", "seed": 7, "output_dir": tmp_path / "run"},
             "data": {
                 "source": {"_target_": "table", "path": csv_path},
                 "split": {"_target_": "random", "val_size": 0.5, "seed": 0},
@@ -543,6 +543,7 @@ def _mask_config(tmp_path: Path) -> ExperimentConfig:
     path.write_text("img\nphoto.png\n")
     return ExperimentConfig.model_validate(
         {
+            "run": {"name": "inline-mask"},
             "data": {
                 "source": {"_target_": "table", "path": {"train": path}},
                 "inputs": {"image": {"_target_": "image", "column": "img", "root_dir": tmp_path}},
@@ -749,7 +750,7 @@ def test_build_validates_shared_probed_alias_independent_of_task_order(tmp_path:
     )
     config = ExperimentConfig.model_validate(
         {
-            "run": {"output_dir": tmp_path / "run"},
+            "run": {"name": "test", "output_dir": tmp_path / "run"},
             "data": {
                 "source": {"_target_": "table", "path": csv_path},
                 "split": {"_target_": "random", "val_size": 0.5, "seed": 0},
@@ -1055,7 +1056,7 @@ def test_build_validates_binned_regression_bin_centers_and_metric_views(tmp_path
         index=False,
     )
     base_raw: dict[str, Any] = {
-        "run": {"output_dir": tmp_path / "run"},
+        "run": {"name": "binned-test", "output_dir": tmp_path / "run"},
         "data": {
             "source": {"_target_": "table", "path": csv_path},
             "split": {"_target_": "random", "val_size": 0.25, "seed": 0},

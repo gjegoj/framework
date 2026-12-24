@@ -130,7 +130,7 @@ def test_configure_logging_rejects_unknown_level() -> None:
 
 
 def test_run_config_log_level_validation() -> None:
-    cfg = RunConfig(log_level="DEBUG")
+    cfg = RunConfig(name="test", log_level="DEBUG")
     assert cfg.log_level == "DEBUG"
 
     with pytest.raises(ValidationError):
