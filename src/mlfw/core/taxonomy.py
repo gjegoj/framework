@@ -47,6 +47,7 @@ class Category(StrEnum):
     SAMPLERS = "samplers"
     TRANSFORMS = "transforms"
     MODELS = "models"
+    ADAPTERS = "adapters"
     PROJECTIONS = "projections"
     HEADS = "heads"
     TASKS = "tasks"

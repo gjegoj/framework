@@ -53,6 +53,7 @@ def test_taxonomy_enums_work_as_strings_and_closed_sets() -> None:
         Category.SAMPLERS,
         Category.TRANSFORMS,
         Category.MODELS,
+        Category.ADAPTERS,
         Category.PROJECTIONS,
         Category.HEADS,
         Category.TASKS,

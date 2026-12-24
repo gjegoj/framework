@@ -16,13 +16,14 @@ from mlfw.core import Category, ComponentCatalog, ConfigError, ExperimentTracker
 from mlfw.data import PreparedData, TableDataset, collate_batch
 from mlfw.data.registry import TARGET_PARAMS
 from mlfw.export import Exporter
-from mlfw.models import Model, load_weights
-from mlfw.models.registry import HEAD_PARAMS, PROJECTION_PARAMS
+from mlfw.models import Adapter, Model, load_weights
+from mlfw.models.registry import ADAPTER_PARAMS, HEAD_PARAMS, PROJECTION_PARAMS
+from mlfw.models.weights import read_state_dict
 from mlfw.pipeline.bootstrap import load_builtin_packages
 from mlfw.pipeline.callbacks import build_callbacks, validate_callbacks
 from mlfw.pipeline.data import build_batch_transform, build_data
 from mlfw.pipeline.export import build_exporters, select_eval_dataset, validate_exports
-from mlfw.pipeline.models import build_model
+from mlfw.pipeline.models import attach_adapter, build_model
 from mlfw.pipeline.optimization import (
     build_optimization,
     missing_scheduler_params,
@@ -39,6 +40,7 @@ from mlfw.training.registry import OPTIMIZER_PARAMS, SCHEDULER_PARAMS
 FRAMEWORK_KWARGS: Mapping[str, tuple[str, ...]] = {
     Category.TARGETS: TARGET_PARAMS,
     Category.TASKS: TASK_PARAMS,
+    Category.ADAPTERS: ADAPTER_PARAMS,
     Category.HEADS: HEAD_PARAMS,
     Category.PROJECTIONS: PROJECTION_PARAMS,
     Category.OPTIMIZERS: OPTIMIZER_PARAMS,
@@ -53,6 +55,7 @@ _EXPORT_CATEGORIES = frozenset(
         Category.TARGETS,
         Category.TRANSFORMS,
         Category.MODELS,
+        Category.ADAPTERS,
         Category.PROJECTIONS,
         Category.HEADS,
         Category.TASKS,
@@ -67,6 +70,7 @@ _TEST_CATEGORIES = frozenset(
         Category.TARGETS,
         Category.TRANSFORMS,
         Category.MODELS,
+        Category.ADAPTERS,
         Category.PROJECTIONS,
         Category.HEADS,
         Category.TASKS,
@@ -90,6 +94,7 @@ class BuiltExperiment:
     trackers: dict[str, ExperimentTracker]
     exporters: dict[str, Exporter]
     prepared: PreparedData
+    adapter: Adapter | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +105,7 @@ class BuiltExport:
     tasks: dict[str, Task]
     prepared: PreparedData
     exporters: dict[str, Exporter]
+    adapter: Adapter | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +116,7 @@ class BuiltTest:
     training_module: TrainingModule
     model: Model
     trackers: dict[str, ExperimentTracker]
+    adapter: Adapter | None = None
 
 
 def validate_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> ComponentCatalog:
@@ -213,6 +220,14 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
         load_initial_weights=load_initial_weights,
     )
     validate_head_loss_pairs(model, built_tasks.trained_tasks)
+    checkpoint_has_adapter = (
+        config.run.checkpoint is not None
+        and config.model.adapter is not None
+        and any(".base_layer." in key for key in read_state_dict(config.run.checkpoint))
+    )
+    adapter: Adapter | None = None
+    if checkpoint_has_adapter:
+        adapter = attach_adapter(config.model.adapter, catalog, model)
     if config.run.checkpoint is not None:
         for path in config.run.allow_missing:
             try:
@@ -223,6 +238,10 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
                     f"run.allow_missing: unknown module path '{path}'. Available top-level modules: {available}.",
                 ) from exc
         load_weights(model, config.run.checkpoint, allow_missing_prefixes=config.run.allow_missing)
+    if not checkpoint_has_adapter:
+        adapter = attach_adapter(config.model.adapter, catalog, model)
+    if adapter is not None and config.export:
+        adapter.validate_mergeable()
     optimizer_factory, scheduler_factory = build_optimization(config, catalog)
 
     training_module = TrainingModule(
@@ -246,10 +265,12 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
             tasks=built_tasks.tasks,
             has_test=has_test,
             carryover_tasks=carryover_tasks,
+            adapter=adapter,
         ),
         trackers=trackers,
         exporters=exporters,
         prepared=prepared,
+        adapter=adapter,
     )
 
 
@@ -276,7 +297,8 @@ def build_export(config: ExperimentConfig, *, catalog: ComponentCatalog | None =
         grouping=grouping,
         load_initial_weights=False,
     )
-    return BuiltExport(model=model, tasks=tasks, prepared=prepared, exporters=exporters)
+    adapter = attach_adapter(config.model.adapter, catalog, model)
+    return BuiltExport(model=model, tasks=tasks, prepared=prepared, exporters=exporters, adapter=adapter)
 
 
 def build_test(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> BuiltTest:
@@ -303,13 +325,14 @@ def assemble_test(config: ExperimentConfig, catalog: ComponentCatalog) -> BuiltT
         load_initial_weights=False,
     )
     validate_head_loss_pairs(model, built_tasks.trained_tasks)
+    adapter = attach_adapter(config.model.adapter, catalog, model)
     training_module = TrainingModule(
         model=model,
         tasks=built_tasks.trained_tasks,
         metrics=built_tasks.metrics,
         optimizer_factory=None,
     )
-    return BuiltTest(data=data, training_module=training_module, model=model, trackers=trackers)
+    return BuiltTest(data=data, training_module=training_module, model=model, trackers=trackers, adapter=adapter)
 
 
 def _validate_training_precision(config: ExperimentConfig) -> None:

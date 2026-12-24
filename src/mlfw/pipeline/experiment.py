@@ -317,6 +317,9 @@ def _export_built(
 ) -> ExportManifest:
     if checkpoint is not None:
         load_weights(built.model, checkpoint)
+    if built.adapter is not None:
+        built.adapter.merge()
+        built.model.refresh_feature_hooks()
     return export_assembled_model(
         config,
         model=built.model,

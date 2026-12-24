@@ -317,3 +317,24 @@ def test_freeze_parameter_paths_permanent_and_scheduled() -> None:
     assert cls_after_epoch0 is not None
     torch.testing.assert_close(cls_after_epoch0, init_sched_cls)
     assert not torch.allclose(sched_enc.cls_token, init_sched_cls)
+
+
+def test_freeze_keeps_preexisting_eval_bn_in_eval_across_train_and_unfreeze() -> None:
+    module = _ToyModule()
+    bn = cast(nn.BatchNorm2d, module.model.encoder[1])
+    bn.eval()
+
+    cb = Freeze("encoder", until=1, train_bn=False)
+    trainer = cast(lightning.Trainer, SimpleNamespace(max_epochs=2, current_epoch=0, model=module))
+    cb.on_fit_start(trainer, module)
+    assert not bn.training
+
+    # Even if something flips the module back to train() mode, Freeze still keeps the BN in eval().
+    module.train()
+    assert bn.training
+    cb.on_train_epoch_start(trainer, module)
+    assert not bn.training
+
+    # Unfreezing restores only BNs that were originally in train() mode.
+    cb.on_train_epoch_start(cast(lightning.Trainer, SimpleNamespace(max_epochs=2, current_epoch=1)), module)
+    assert not bn.training

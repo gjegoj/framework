@@ -143,6 +143,19 @@ class Model(nn.Module, ABC):
             self._model_hooks.remove()
         self._model_hooks = hooks
 
+    def refresh_feature_hooks(self) -> None:
+        """Re-attach model and head feature hooks after in-place submodule replacement (e.g. adapter attach/merge)."""
+        if self._model_hooks is not None:
+            paths = self._model_hooks.paths
+            self._model_hooks.remove()
+            self._model_hooks = FeatureHooks(self, paths)
+        for head_name, route in self._head_routes.items():
+            if route.hooks is None:
+                continue
+            head_paths = route.hooks.paths
+            route.hooks.remove()
+            self._head_routes[head_name] = replace(route, hooks=FeatureHooks(self.heads[head_name], head_paths))
+
     def add_head(
         self,
         name: str,

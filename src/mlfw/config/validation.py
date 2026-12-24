@@ -54,6 +54,8 @@ def _iter_components(config: ExperimentConfig) -> Iterator[tuple[str, Category, 
     yield "model", Category.MODELS, config.model
     if config.model.projection is not None:
         yield "model.projection", Category.PROJECTIONS, config.model.projection
+    if config.model.adapter is not None:
+        yield "model.adapter", Category.ADAPTERS, config.model.adapter
     for name, task in config.tasks.items():
         yield from _iter_task_components(name, task)
 

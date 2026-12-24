@@ -21,7 +21,23 @@ tracking:
     _target_: clearml
     project_name: "${run.project}"
     task_name: "${run.name}"
-    tags: [smoke, "${model.model_name}"]
+    tags:
+      - smoke
+      - "${model._target_}"
+      - "${oc.select:model.model_name,null}"
+      - "${oc.select:model.arch,null}"
+      - "${oc.select:model.encoder_name,null}"
+      - "${oc.select:model.projection._target_,null}"
+      - "${oc.select:model.adapter._target_,null}"
+      - "${training.optimizer._target_}"
+      - "${oc.select:training.scheduler._target_,null}"
+      - "${oc.select:training.precision,null}"
+      - "${oc.select:transforms.batch._target_,null}"
+      - "${oc.select:callbacks.ema._target_,null}"
+      - "lr=${oc.select:training.optimizer.lr,default}"
+      - "bs=${data.loader.batch_size}"
+      - "epochs=${training.max_epochs}"
+      - "img=${vars.image_size[0]}x${vars.image_size[1]}"
 
 tasks:
   label:

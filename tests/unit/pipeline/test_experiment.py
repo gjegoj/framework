@@ -950,3 +950,202 @@ def test_validate_in_batch_negatives_checks_only_active_stages(tmp_path: Path) -
     eval_bad = _make_split_cfg("eval_bad", 5, 3, 1, run_test=True)
     with pytest.raises(ConfigError, match="Split 'test'"):
         build_test(eval_bad, catalog=catalog)
+
+
+def test_lora_pipeline_cli_freeze_rules_and_warm_start_from_unadapted_checkpoint(tmp_path: Path) -> None:
+    from typing import Any
+
+    from typer.testing import CliRunner
+
+    from mlfw.cli import app
+    from mlfw.models import Model
+    from mlfw.pipeline.build import build_experiment
+
+    runner = CliRunner()
+    assert runner.invoke(app, ["list", "adapters"]).exit_code == 0
+    inspected = runner.invoke(app, ["inspect", "adapters", "lora"], env={"COLUMNS": "140"})
+    assert inspected.exit_code == 0
+    assert "target_modules" in inspected.stdout
+    assert "use_dora" in inspected.stdout
+    assert "<framework>" in inspected.stdout
+
+    catalog = load_builtin_packages(ComponentCatalog())
+
+    class _ConvModel(Model):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = torch.nn.Sequential(
+                torch.nn.Linear(1, 4, bias=False),
+                torch.nn.BatchNorm1d(4),
+            )
+
+        @property
+        def feature_info(self) -> dict[str, Any]:
+            from mlfw.core import Layout, TensorInfo
+
+            return {"pooled": TensorInfo(Layout.GLOBAL, 4)}
+
+        def extract_features(self, inputs: Any) -> dict[str, torch.Tensor]:
+            return {"pooled": self.encoder(inputs["features"])}
+
+    catalog.registry(Category.MODELS).register("conv_bn_stub")(_ConvModel)
+
+    # Save an ordinary (unadapted) checkpoint first.
+    base_cfg = make_config(tmp_path)
+    base_cfg.model = base_cfg.model.model_validate({"_target_": "conv_bn_stub"})
+    base_result = run_experiment(base_cfg, catalog=catalog)
+    built_base = build_experiment(base_cfg, catalog=catalog)
+    plain_ckpt = tmp_path / "plain.pt"
+    torch.save({k: v.clone() for k, v in built_base.model.state_dict().items()}, plain_ckpt)
+    assert base_result.metrics
+
+    # Warm-start from unadapted checkpoint + LoRA attaches cleanly after loading base weights.
+    lora_cfg = make_config(tmp_path)
+    lora_cfg.run.output_dir = tmp_path / "lora_warm"
+    lora_cfg.run.checkpoint = plain_ckpt
+    lora_cfg.model = lora_cfg.model.model_validate(
+        {
+            "_target_": "conv_bn_stub",
+            "adapter": {"_target_": "lora", "module": "encoder", "target_modules": ["0"], "r": 2, "alpha": 4},
+        }
+    )
+    built_lora = build_experiment(lora_cfg, catalog=catalog)
+    assert built_lora.adapter is not None
+
+    # Permanent Freeze overlapping adapter is rejected; temporary Freeze(until=1) is allowed.
+    perm_freeze = lora_cfg.model_copy(deep=True)
+    perm_freeze.callbacks["freeze"] = ComponentConfig(target="freeze", modules="encoder")
+    with pytest.raises(ConfigError, match=r"permanently freezes parameters adapted by model\.adapter"):
+        build_experiment(perm_freeze, catalog=catalog)
+
+    # Verify temporary Freeze(until=1) keeps frozen BN in eval even after unfreezing LoRA on epoch 1.
+    def _fit_and_check_bn(cfg: ExperimentConfig, *, epochs: int) -> None:
+        import lightning
+
+        built = build_experiment(cfg, catalog=catalog)
+        bn = built.model.get_submodule("encoder.1")
+        bn_mean = built.model.get_buffer("encoder.1.running_mean")
+        init_mean = bn_mean.detach().clone()
+        lightning.Trainer(
+            max_epochs=epochs,
+            accelerator="cpu",
+            callbacks=built.callbacks,
+            logger=False,
+            enable_checkpointing=False,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+        ).fit(built.training_module, datamodule=built.data)
+        assert not bn.training
+        torch.testing.assert_close(bn_mean, init_mean)
+
+    temp_freeze = lora_cfg.model_copy(deep=True)
+    temp_freeze.training.max_epochs = 2
+    temp_freeze.callbacks["freeze"] = ComponentConfig(target="freeze", modules="encoder", until=1)
+    _fit_and_check_bn(temp_freeze, epochs=2)
+
+    # train_bn=False keeps frozen BatchNorm running_mean unchanged across training.
+    bn_cfg = lora_cfg.model_copy(deep=True)
+    bn_cfg.run.checkpoint = None
+    bn_cfg.run.output_dir = tmp_path / "lora_bn"
+    _fit_and_check_bn(bn_cfg, epochs=1)
+
+
+def test_adapter_warm_start_freeze_horizon_carryover_and_grouped_conv_export(tmp_path: Path) -> None:
+    from typing import Any
+
+    from mlfw.core import Layout, TensorInfo
+    from mlfw.models import Model
+    from mlfw.pipeline.build import build_experiment
+
+    catalog = load_builtin_packages(ComponentCatalog())
+
+    class _NestedStub(Model):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = torch.nn.Sequential(torch.nn.Linear(1, 4, bias=False))
+
+        @property
+        def feature_info(self) -> dict[str, Any]:
+            return {"pooled": TensorInfo(Layout.GLOBAL, 4)}
+
+        def extract_features(self, inputs: Any) -> dict[str, torch.Tensor]:
+            return {"pooled": self.encoder(inputs["features"])}
+
+    class _GroupedStub(Model):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = torch.nn.Sequential(torch.nn.Conv2d(4, 4, 1, groups=2))
+
+        @property
+        def feature_info(self) -> dict[str, Any]:
+            return {"pooled": TensorInfo(Layout.GLOBAL, 4)}
+
+        def extract_features(self, inputs: Any) -> dict[str, torch.Tensor]:
+            x = inputs["features"].view(-1, 1, 1, 1).expand(-1, 4, 1, 1)
+            return {"pooled": self.encoder(x).mean(dim=(2, 3))}
+
+    catalog.registry(Category.MODELS).register("nested_adapter_stub")(_NestedStub)
+    catalog.registry(Category.MODELS).register("grouped_stub")(_GroupedStub)
+
+    # 1. Warm-start from an adapted LoRA checkpoint (both exact and with allow_missing for a new head).
+    base_cfg = make_config(tmp_path)
+    base_cfg.model = base_cfg.model.model_validate(
+        {
+            "_target_": "nested_adapter_stub",
+            "adapter": {"_target_": "lora", "module": "encoder", "target_modules": ["0"], "r": 2, "alpha": 4},
+        }
+    )
+    built_adapted = build_experiment(base_cfg, catalog=catalog)
+    adapted_ckpt = tmp_path / "adapted.pt"
+    torch.save({k: v.clone() for k, v in built_adapted.model.state_dict().items()}, adapted_ckpt)
+
+    warm_cfg = base_cfg.model_copy(deep=True)
+    warm_cfg.run.checkpoint = adapted_ckpt
+    warm_cfg.run.output_dir = tmp_path / "warm_adapted"
+    assert build_experiment(warm_cfg, catalog=catalog).adapter is not None
+
+    # Warm-start into a model with a second head using allow_missing.
+    warm_new_head = warm_cfg.model_copy(deep=True)
+    warm_new_head.run.allow_missing = ("heads.extra",)
+    warm_new_head.tasks["extra"] = warm_new_head.tasks["label"].model_copy(deep=True)
+    assert build_experiment(warm_new_head, catalog=catalog).adapter is not None
+
+    # 2. Freeze(until=max_epochs) and Freeze(until=0.9) with max_epochs=2 effectively freeze adapter forever.
+    for until_val in (2, 0.9):
+        frozen_cfg = base_cfg.model_copy(deep=True)
+        frozen_cfg.training.max_epochs = 2
+        frozen_cfg.callbacks["freeze"] = ComponentConfig(target="freeze", modules="encoder", until=until_val)
+        with pytest.raises(ConfigError, match=r"permanently freezes parameters adapted by model\.adapter"):
+            build_experiment(frozen_cfg, catalog=catalog)
+
+    # 3. Adapter targeting a carry-over head is rejected.
+    carry_cfg = make_config(tmp_path)
+    carry_cfg.model = carry_cfg.model.model_validate(
+        {
+            "_target_": "nested_adapter_stub",
+            "adapter": {"_target_": "lora", "module": "heads.old", "target_modules": ["fc"], "r": 2, "alpha": 4},
+        }
+    )
+    carry_cfg.tasks["old"] = carry_cfg.tasks["label"].model_copy(
+        update={
+            "weight": 0.0,
+            "target_encoder": ComponentConfig(target="label", column=None, classes=["c0", "c1"]),
+            "loss": None,
+            "metrics": {},
+            "lr": None,
+        }
+    )
+    with pytest.raises(ConfigError, match=r"cannot adapt carry-over head 'heads\.old'"):
+        build_experiment(carry_cfg, catalog=catalog)
+
+    # 4. Grouped Conv2d LoRA with export configured fails fast before training.
+    grouped_cfg = make_config(tmp_path)
+    grouped_cfg.model = grouped_cfg.model.model_validate(
+        {
+            "_target_": "grouped_stub",
+            "adapter": {"_target_": "lora", "module": "encoder", "target_modules": ["0"], "r": 2, "alpha": 4},
+        }
+    )
+    grouped_cfg.export["onnx"] = ComponentConfig(target="onnx")
+    with pytest.raises(ConfigError, match="cannot merge grouped convolution"):
+        build_experiment(grouped_cfg, catalog=catalog)

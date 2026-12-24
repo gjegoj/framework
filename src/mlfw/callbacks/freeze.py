@@ -59,6 +59,7 @@ class Freeze(Callback):
         self._frozen = False
         self._frozen_params: tuple[nn.Parameter, ...] = ()
         self._frozen_bns: tuple[_BatchNorm, ...] = ()
+        self._restore_bns: tuple[_BatchNorm, ...] = ()
 
     def resolve_targets(self, root: nn.Module) -> tuple[nn.Module | nn.Parameter, ...]:
         """Resolve declared submodule or parameter paths against ``root`` and fail fast on unknown paths."""
@@ -109,21 +110,24 @@ class Freeze(Callback):
 
         if self.train_bn:
             self._frozen_bns = ()
+            self._restore_bns = ()
             return
         self._frozen_bns = tuple(
             dict.fromkeys(
                 module for target in modules for module in target.modules() if isinstance(module, _BatchNorm)
             ),
         )
+        self._restore_bns = tuple(bn for bn in self._frozen_bns if bn.training)
         self._keep_bn_eval()
 
     def _unfreeze_targets(self) -> None:
         for parameter in self._frozen_params:
             parameter.requires_grad = True
-        for bn in self._frozen_bns:
+        for bn in self._restore_bns:
             bn.train()
         self._frozen_params = ()
         self._frozen_bns = ()
+        self._restore_bns = ()
         self._frozen = False
 
     def _keep_bn_eval(self) -> None:
@@ -159,6 +163,7 @@ class Freeze(Callback):
             self._frozen = False
             self._frozen_params = ()
             self._frozen_bns = ()
+            self._restore_bns = ()
             return
         joined = ", ".join(self.modules)
         if (

@@ -237,6 +237,10 @@ class ModelConfig(ComponentConfig):
         default=None,
         description="Optional shared projection (`pooled -> embedding`) component.",
     )
+    adapter: ComponentConfig | None = Field(
+        default=None,
+        description="Optional parameter-efficient adapter (e.g. LoRA) attached to a model submodule.",
+    )
 
     @model_validator(mode="before")
     @classmethod

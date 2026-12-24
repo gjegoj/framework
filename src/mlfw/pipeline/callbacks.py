@@ -17,10 +17,11 @@ from lightning.pytorch.callbacks import (
 from torch import nn
 
 from mlfw.callbacks import Anneal, Freeze
+from mlfw.callbacks._schedule import resolve_epoch_threshold
 from mlfw.config import ExperimentConfig, instantiate, resolve_callable
 from mlfw.core import Category, CheckpointWeights, ComponentCatalog, ConfigError
 from mlfw.losses import CompositeLoss
-from mlfw.models import Model
+from mlfw.models import Adapter, Model
 from mlfw.tasks import Task
 
 _SINGLETON_CALLBACKS: tuple[tuple[type[Callback], str], ...] = (
@@ -58,6 +59,7 @@ def build_callbacks(
     tasks: Mapping[str, Task],
     has_test: bool,
     carryover_tasks: Sequence[str] = (),
+    adapter: Adapter | None = None,
 ) -> list[Callback]:
     """Instantiate, validate, wire, and order configured Lightning callbacks."""
     registry = catalog.lookup(Category.CALLBACKS)
@@ -70,6 +72,9 @@ def build_callbacks(
     explicit_progress_bar = config.training.extra_kwargs().get("enable_progress_bar")
     carryover_task_set = frozenset(carryover_tasks)
     carryover_heads = tuple(f"heads.{name}" for name in carryover_tasks)
+    adapted_param_ids: frozenset[int] = (
+        frozenset(id(param) for param in adapter.trainable_parameters()) if adapter is not None else frozenset()
+    )
 
     for name, callback_config in config.callbacks.items():
         callback = instantiate(callback_config, registry)
@@ -91,7 +96,14 @@ def build_callbacks(
             if callback.save_weights_only:
                 weights_only_checkpoints.append(name)
         if isinstance(callback, Freeze):
-            _validate_freeze_overlap(name, callback, model, frozen_parameters)
+            _validate_freeze_overlap(
+                name,
+                callback,
+                model,
+                frozen_parameters,
+                max_epochs=config.training.max_epochs,
+                adapted_param_ids=adapted_param_ids,
+            )
         if isinstance(callback, Anneal):
             _validate_anneal_callback(
                 name,
@@ -110,6 +122,14 @@ def build_callbacks(
         has_test=has_test,
     )
     if carryover_heads:
+        if adapted_param_ids:
+            for head_path in carryover_heads:
+                head_module = model.get_submodule(head_path)
+                if any(id(param) in adapted_param_ids for param in head_module.parameters()):
+                    raise ConfigError(
+                        f"model.adapter cannot adapt carry-over head '{head_path}' because carry-over heads are "
+                        "permanently frozen."
+                    )
         callbacks.extend(_build_carryover_freezes(config, callbacks, model, carryover_heads))
 
     # Run ModelSummary after other on_fit_start hooks (e.g. Freeze) so trainable parameter counts stay accurate.
@@ -192,9 +212,25 @@ def _build_carryover_freezes(
     return [Freeze(modules=uncovered, until=None, train_bn=False)] if uncovered else []
 
 
-def _validate_freeze_overlap(name: str, callback: Freeze, model: Model, frozen_parameters: dict[int, str]) -> None:
+def _validate_freeze_overlap(
+    name: str,
+    callback: Freeze,
+    model: Model,
+    frozen_parameters: dict[int, str],
+    *,
+    max_epochs: int,
+    adapted_param_ids: frozenset[int] = frozenset(),
+) -> None:
+    until_epoch = resolve_epoch_threshold(callback.until, max_epochs, field=f"callbacks.{name}.until")
+    effectively_permanent = until_epoch is None or until_epoch >= max_epochs
     for parameter in _iter_freeze_parameters(callback.resolve_targets(model)):
         parameter_id = id(parameter)
+        if effectively_permanent and parameter_id in adapted_param_ids:
+            raise ConfigError(
+                f"callbacks.{name} permanently freezes parameters adapted by model.adapter "
+                f"(until={callback.until!r}, max_epochs={max_epochs}); "
+                "remove Freeze or set 'until' below training.max_epochs."
+            )
         if (other := frozen_parameters.get(parameter_id)) is not None and other != name:
             raise ConfigError(f"callbacks.{name} overlaps with callbacks.{other} on shared model parameters.")
         frozen_parameters[parameter_id] = name

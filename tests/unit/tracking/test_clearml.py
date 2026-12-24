@@ -154,12 +154,54 @@ def test_failed_sdk_call_always_closes_handle(sdk: Mock, operation: str) -> None
     task.close.assert_called_once()
 
 
-@pytest.mark.parametrize("project, name, tags", [(" ", "a", []), ("p", "", []), ("p", "a", "foo"), ("p", "a", [" "])])
-def test_clearml_rejects_bad_names_and_tags(project: str, name: str, tags: list[str] | str) -> None:
+@pytest.mark.parametrize(
+    "project, name, tags",
+    [
+        (" ", "a", []),
+        ("p", "", []),
+        ("p", "a", "foo"),
+        ("p", "a", [True]),
+        ("p", "a", [float("nan")]),
+        ("p", "a", [{}]),
+    ],
+)
+def test_clearml_rejects_bad_names_and_tags(project: str, name: str, tags: Any) -> None:
     from mlfw.tracking import ClearMLTracker
 
     with pytest.raises(ConfigError):
         ClearMLTracker(project, name, tags)
+
+
+def test_clearml_filters_empty_and_deduplicates_tags() -> None:
+    from mlfw.tracking import ClearMLTracker
+
+    tracker = ClearMLTracker("p", "a", tags=["timm", None, "", "  ", "resnet18", "timm", " resnet18 "])
+    assert tracker.tags == ["timm", "resnet18"]
+
+    from mlfw.config import instantiate
+
+    cfg_path = Path(__file__).resolve().parents[3] / "configs" / "classification_clearml.yaml"
+    config = load_config(cfg_path)
+    catalog = load_builtin_packages(ComponentCatalog())
+    built = instantiate(config.tracking["clearml"], catalog.lookup(Category.TRACKING))
+    assert isinstance(built, ClearMLTracker)
+    assert built.tags == [
+        "smoke",
+        "timm",
+        "resnet18",
+        "AdamW",
+        "CosineAnnealingLR",
+        "lr=0.0003",
+        "bs=16",
+        "epochs=2",
+        "img=64x64",
+    ]
+
+    override_cfg = load_config(cfg_path, ["training.precision=32", "training.optimizer={_target_: Adam}"])
+    override_tracker = instantiate(override_cfg.tracking["clearml"], catalog.lookup(Category.TRACKING))
+    assert isinstance(override_tracker, ClearMLTracker)
+    assert "32" in override_tracker.tags
+    assert "lr=default" in override_tracker.tags
 
 
 def test_scalar_identity_survives_rendering(sdk: Mock, caplog: pytest.LogCaptureFixture) -> None:

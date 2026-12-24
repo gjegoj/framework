@@ -12,7 +12,7 @@ from torch import nn
 
 from mlfw.config import ComponentConfig, ExperimentConfig, HeadConfig, ModelConfig, instantiate, resolve_callable
 from mlfw.core import Category, ComponentCatalog, ConfigError, InputInfo, Layout, Registry, TensorInfo
-from mlfw.models import FeatureKey, Head, ImageModel, Model
+from mlfw.models import Adapter, FeatureKey, Head, ImageModel, Model
 from mlfw.pipeline.data import InputGrouping
 
 
@@ -43,6 +43,21 @@ def build_model(
     model.configure_features(config.model.features, projection)
     _attach_heads(model, config, catalog, example_inputs, task_outputs)
     return model
+
+
+def attach_adapter(
+    adapter_config: ComponentConfig | None,
+    catalog: ComponentCatalog,
+    model: Model,
+) -> Adapter | None:
+    """Attach an optional in-place parameter-efficient adapter and refresh model feature hooks."""
+    if adapter_config is None:
+        return None
+    adapter = instantiate(adapter_config, catalog.lookup(Category.ADAPTERS), model=model)
+    if not isinstance(adapter, Adapter):
+        raise ConfigError(f"model.adapter must build an mlfw.models.Adapter, got {type(adapter).__name__}.")
+    model.refresh_feature_hooks()
+    return adapter
 
 
 @dataclass(frozen=True, slots=True)
