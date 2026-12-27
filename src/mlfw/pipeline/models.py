@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,21 +28,40 @@ def build_model(
     load_initial_weights: bool = True,
 ) -> Model:
     """Instantiate the model, resolve input routing, configure projection/features, and attach heads."""
+    model = build_backbone(
+        config.model,
+        catalog,
+        available_inputs=available_inputs,
+        grouping=grouping,
+        load_initial_weights=load_initial_weights,
+    )
+    _attach_heads(model, config, catalog, example_inputs, task_outputs)
+    return model
+
+
+def build_backbone(
+    config: ModelConfig,
+    catalog: ComponentCatalog,
+    *,
+    available_inputs: Mapping[str, InputInfo],
+    grouping: InputGrouping,
+    load_initial_weights: bool = True,
+) -> Model:
+    """Build the feature extractor and route its inputs before attaching any task heads."""
     model_registry = catalog.lookup(Category.MODELS)
-    model_config = _resolve_model_config(config.model, model_registry, load_initial_weights=load_initial_weights)
+    model_config = _resolve_model_config(config, model_registry, load_initial_weights=load_initial_weights)
     model: Model = instantiate(model_config, model_registry)
     if not isinstance(model, Model):
-        raise ConfigError(f"model '{config.model.target}' must build an mlfw.models.Model.")
+        raise ConfigError(f"model '{config.target}' must build an mlfw.models.Model.")
     if grouping.is_grouped:
         if not isinstance(model, ImageModel):
             raise ConfigError("Grouped inputs require an ImageModel.")
-        model.resolve_inputs(available_inputs, config.model.inputs, views=grouping.views)
+        model.resolve_inputs(available_inputs, config.inputs, views=grouping.views)
     else:
-        model.resolve_inputs(available_inputs, config.model.inputs)
+        model.resolve_inputs(available_inputs, config.inputs)
 
-    projection = _build_projection(config.model.projection, catalog, model)
-    model.configure_features(config.model.features, projection)
-    _attach_heads(model, config, catalog, example_inputs, task_outputs)
+    projection = _build_projection(config.projection, catalog, model)
+    model.configure_features(config.features, projection)
     return model
 
 
@@ -176,19 +196,26 @@ def _plan_heads(
     return plans, sources_to_probe
 
 
+@contextmanager
+def probe_mode(model: Model) -> Iterator[None]:
+    """Inspect example outputs without gradients or updates to running statistics."""
+    modes = {module: module.training for module in model.modules()}
+    try:
+        model.eval()
+        with torch.no_grad():
+            yield
+    finally:
+        for module, training in modes.items():
+            module.training = training
+
+
 def _probe_feature_info(
     model: Model,
     example_inputs: Callable[[], Mapping[str, Any]],
     sources_to_probe: Mapping[str, str],
 ) -> dict[str, TensorInfo]:
-    modes = {module: module.training for module in model.modules()}
-    try:
-        model.eval()
-        with torch.no_grad():
-            probed = model.forward_features(example_inputs())
-    finally:
-        for module, training in modes.items():
-            module.training = training
+    with probe_mode(model):
+        probed = model.forward_features(example_inputs())
 
     resolved: dict[str, TensorInfo] = {}
     for source, task_name in sources_to_probe.items():

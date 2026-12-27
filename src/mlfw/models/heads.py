@@ -212,6 +212,7 @@ class CosineHead(PooledHead):
         return cosines.to(dtype=projected.dtype)
 
 
+@projection_registry.register("conv")
 @head_registry.register("conv")
 class ConvHead(Head):
     """Spatial 2D convolutional predictor preserving feature-map resolution."""

@@ -122,6 +122,11 @@ def test_available_features_unifies_native_embedding_projection_and_aliases() ->
     }
 
 
+def test_unknown_exposed_feature_reports_the_available_names() -> None:
+    with pytest.raises(ConfigError, match=r"missing.*embedding.*pooled"):
+        _Fusion().expose_features(("missing",))
+
+
 def test_model_rejects_declaring_both_pooled_and_embedding() -> None:
     class Ambiguous(_Fusion):
         feature_info: Mapping[str, TensorInfo] = {key: TensorInfo(Layout.GLOBAL, 2) for key in ("pooled", "embedding")}
@@ -306,6 +311,7 @@ def test_projection_registry_injects_in_features() -> None:
     from mlfw.models import projection_registry
 
     assert projection_registry.injected_params == frozenset({"in_features"})
+    assert projection_registry.get("conv") is ConvHead
 
 
 def test_linear_and_mlp_heads_respect_bias_flag() -> None:
@@ -437,7 +443,10 @@ def test_overlapping_forwards_capture_only_their_own_activations() -> None:
 
 
 class _CountingImageModel(ImageModel):
-    feature_info: Mapping[str, TensorInfo] = {"pooled": TensorInfo(Layout.GLOBAL, 1)}
+    feature_info: Mapping[str, TensorInfo] = {
+        "unpooled": TensorInfo(Layout.SPATIAL, 1),
+        "pooled": TensorInfo(Layout.GLOBAL, 1),
+    }
 
     def __init__(self) -> None:
         super().__init__()
@@ -452,11 +461,26 @@ class _CountingImageModel(ImageModel):
     def encode_images(self, images: Tensor) -> dict[str, Tensor]:
         self.encoder_calls += 1
         encoded = self.encoder(images)
-        return {"pooled": encoded.mean(dim=(2, 3))}
+        return {"unpooled": encoded, "pooled": encoded.mean(dim=(2, 3))}
 
 
 def _images(*names: str) -> dict[str, InputInfo]:
     return {name: InputInfo(name, Modality.IMAGE) for name in names}
+
+
+def test_exposed_features_preserve_gradients_and_default_stays_minimal() -> None:
+    model = _CountingImageModel()
+    inputs = {"image": torch.ones(3, 1, 4, 4)}
+    assert set(model(inputs).features) == {"embedding"}
+    model.encoder_calls = 0
+    model.expose_features(("pooled", "unpooled"))
+    result = model(inputs)
+    assert model.encoder_calls == 1
+    assert result.features["pooled"] is result.features["embedding"]
+    assert result.features["unpooled"].shape == (3, 1, 4, 4)
+    torch.testing.assert_close(result.outputs["task"], torch.ones(3, 1))
+    result.features["unpooled"].mean().backward()
+    torch.testing.assert_close(model.encoder.weight.grad, torch.ones_like(model.encoder.weight))
 
 
 def test_image_model_requires_an_image_stream() -> None:

@@ -385,6 +385,76 @@ class TaskConfig(ComponentConfig):
         return value
 
 
+class TeacherConfig(BaseModel):
+    """Teacher restored from a saved experiment or supplied as a pretrained backbone."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    config: Path | None = Field(default=None, description="Saved teacher experiment YAML.")
+    checkpoint: Path | None = Field(default=None, description="Checkpoint from the same teacher experiment.")
+    model: ModelConfig | None = Field(default=None, description="Pretrained model for feature distillation.")
+
+    @field_validator("config", "checkpoint", mode="before")
+    @classmethod
+    def _validate_path(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("Teacher file path cannot be blank.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> Self:
+        if self.model is None:
+            if self.config is None or self.checkpoint is None:
+                raise ValueError("Provide both 'config' and 'checkpoint' or a pretrained 'model'.")
+        elif self.config is not None or self.checkpoint is not None:
+            raise ValueError("Teacher 'model' cannot be combined with 'config' or 'checkpoint'.")
+        return self
+
+
+class TensorSourceConfig(BaseModel):
+    """One raw task output or model feature."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task: str | None = Field(default=None, pattern=r"\S", description="Name from tasks for the raw head output.")
+    feature: str | None = Field(default=None, pattern=r"\S", description="Native feature or alias from model.features.")
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> Self:
+        if sum(source is not None for source in (self.task, self.feature)) != 1:
+            raise ValueError("Select exactly one of 'task' or 'feature'.")
+        return self
+
+
+class DistillationTermConfig(BaseModel):
+    """A weighted comparison between one student tensor and one teacher tensor."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    student: TensorSourceConfig
+    teacher: TensorSourceConfig | None = Field(default=None, description="Defaults to the same source as student.")
+    projection: ComponentConfig | None = Field(default=None, description="Training-only student feature projection.")
+    loss: ComponentConfig = Field(description="Loss comparing the student tensor to the teacher tensor.")
+    weight: StrictFloat = Field(default=1.0, gt=0.0, allow_inf_nan=False, description="Weight in the training loss.")
+
+
+class DistillationConfig(BaseModel):
+    """One teacher and named comparisons contributing to the training loss."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    teacher: TeacherConfig
+    terms: dict[str, DistillationTermConfig] = Field(min_length=1, description="Named distillation terms.")
+
+    @field_validator("terms")
+    @classmethod
+    def _validate_term_names(cls, terms: dict[str, DistillationTermConfig]) -> dict[str, DistillationTermConfig]:
+        for name in terms:
+            if not name.strip() or "." in name or "/" in name or name == "loss":
+                raise ValueError(f"Invalid or reserved distillation term name {name!r}.")
+        return terms
+
+
 class SchedulerConfig(ComponentConfig):
     """LR scheduler component plus Lightning stepping schedule metadata."""
 
@@ -446,6 +516,7 @@ class ExperimentConfig(BaseModel):
     )
     model: ModelConfig = Field(description="Model family and native constructor options.")
     tasks: dict[str, TaskConfig] = Field(min_length=1, description="Named training tasks.")
+    distillation: DistillationConfig | None = Field(default=None, description="Optional teacher supervision in fit.")
     training: TrainingConfig = Field(description="Optimizer, scheduler, and trainer loop settings.")
     callbacks: dict[str, ComponentConfig] = Field(default_factory=dict, description="Optional trainer callbacks.")
     tracking: dict[str, ComponentConfig] = Field(default_factory=dict, description="Experiment tracking backends.")

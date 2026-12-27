@@ -195,3 +195,15 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 ### Verify Optimizer Parameter-Group Layout on Resume
 - **Why:** PyTorch restores `optimizer_states` positionally; if a user reorders `tasks:` or changes per-task `lr` groups in YAML before `run.resume`, learning rates and momentum buffers can silently swap between identically shaped heads.
 - **What's needed:** Persist ordered parameter names per optimizer group in full Lightning checkpoints (`TrainingModule.on_save_checkpoint`) and reject mismatched layouts with a `ConfigError` during `on_load_checkpoint`.
+
+## 2026-12-25
+
+### Knowledge Distillation Extensions
+- Check that `run.resume` uses the original teacher, including its weights and preprocessing.
+- Support multiple teachers, separate input transforms, grouped inputs and multiple views when an experiment needs them.
+- Define explicit alignment for different spatial grids, ViT tokens, class vocabularies and regression bins.
+  Require a declared scale before applying KL to cosine scores.
+- Consider feature-only runs with `tasks: {}`, scheduled term weights, optional validation against the teacher and
+  merging a frozen teacher's PEFT adapter for inference.
+- Support distilling intermediate activations inside task heads (`head_feature` / `tasks.<name>.head.features`)
+  when an experiment needs head-internal alignment.

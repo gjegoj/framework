@@ -46,6 +46,36 @@ Before you begin, install Python 3.12 or later and [uv](https://docs.astral.sh/u
    uv run mlfw schema --output schema.json
    ```
 
+## Knowledge distillation
+
+After generating the mock data, train a teacher and use [configs/distillation.yaml](configs/distillation.yaml)
+to teach a smaller student from both class logits and image features.
+
+```bash
+uv run mlfw train configs/classification.yaml run.name=teacher model.model_name=resnet50
+uv run mlfw train configs/distillation.yaml
+```
+
+Each named entry in `distillation.terms` adds its weighted loss to `train/loss`. Choose a student tensor from
+the table below. Omit the term's `teacher` field to select the same tensor on the teacher.
+
+| Selector | Where the name comes from |
+| --- | --- |
+| `{ task: label }` | A key in `tasks`. Uses the raw head output, before prediction or export transforms. |
+| `{ feature: pooled }` | A model feature such as `pooled`, `embedding`, or an alias in `model.features`. |
+
+For a pretrained encoder, replace the teacher's file paths with `model: { _target_: timm, model_name: resnet50, pretrained: true }`
+and keep only feature targets on the teacher side. Both models receive the same transformed images, including batch
+mixing. Check image size and normalization for both encoders.
+
+Use `weight: 0` on a task to keep its metrics while training from the teacher. For an unlabeled output, also set
+`target_encoder.column: null` and omit the task's loss, metrics and learning rate. If all task weights are zero,
+monitor a specific metric or save the last checkpoint without a monitor. Only task losses contribute to `val/loss`
+and `test/loss`, and both keys are absent when all task weights are zero.
+
+The teacher runs once per training batch. Keep it available for `run.resume`. Term projections are restored from
+the full checkpoint. Standalone `mlfw test` and `mlfw export` use the student alone.
+
 ## Repository layout
 
 The repository separates framework source code, example YAML configurations, tests, helper scripts, and working docs:

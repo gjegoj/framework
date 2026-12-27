@@ -7,6 +7,7 @@ from typing import Any
 
 from lightning.pytorch.callbacks import (
     Callback,
+    EarlyStopping,
     EMAWeightAveraging,
     LearningRateMonitor,
     ModelCheckpoint,
@@ -22,6 +23,7 @@ from mlfw.config import ExperimentConfig, instantiate, resolve_callable
 from mlfw.core import Category, CheckpointWeights, ComponentCatalog, ConfigError
 from mlfw.losses import CompositeLoss
 from mlfw.models import Adapter, Model
+from mlfw.pipeline.tasks import validate_loss_monitor
 from mlfw.tasks import Task
 
 _SINGLETON_CALLBACKS: tuple[tuple[type[Callback], str], ...] = (
@@ -34,9 +36,6 @@ _MISSING = object()
 
 def validate_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> None:
     """Validate statically resolvable callback classes against tracking and Trainer flags."""
-    explicit_progress_bar = config.training.extra_kwargs().get("enable_progress_bar")
-    if config.tracking and explicit_progress_bar is not False:
-        return
     callback_registry = catalog.lookup(Category.CALLBACKS)
     for name, callback_config in config.callbacks.items():
         callback_target = resolve_callable(callback_config, callback_registry)
@@ -46,8 +45,8 @@ def validate_callbacks(config: ExperimentConfig, catalog: ComponentCatalog) -> N
             name,
             callback_config.target,
             callback_target,
-            has_tracking=bool(config.tracking),
-            enable_progress_bar=explicit_progress_bar,
+            config=config,
+            monitor=callback_config.extra_kwargs().get("monitor"),
         )
 
 
@@ -58,7 +57,8 @@ def build_callbacks(
     model: Model,
     tasks: Mapping[str, Task],
     has_test: bool,
-    carryover_tasks: Sequence[str] = (),
+    tasks_without_loss: Sequence[str] = (),
+    carryover_tasks: Sequence[str] | None = None,
     adapter: Adapter | None = None,
 ) -> list[Callback]:
     """Instantiate, validate, wire, and order configured Lightning callbacks."""
@@ -69,9 +69,8 @@ def build_callbacks(
     annealed_targets: dict[tuple[str, str], str] = {}
     checkpoints: list[str] = []
     weights_only_checkpoints: list[str] = []
-    explicit_progress_bar = config.training.extra_kwargs().get("enable_progress_bar")
-    carryover_task_set = frozenset(carryover_tasks)
-    carryover_heads = tuple(f"heads.{name}" for name in carryover_tasks)
+    effective_carryover = tasks_without_loss if carryover_tasks is None else carryover_tasks
+    carryover_heads = tuple(f"heads.{name}" for name in effective_carryover)
     adapted_param_ids: frozenset[int] = (
         frozenset(id(param) for param in adapter.trainable_parameters()) if adapter is not None else frozenset()
     )
@@ -88,8 +87,8 @@ def build_callbacks(
             name,
             callback_config.target,
             type(callback),
-            has_tracking=bool(config.tracking),
-            enable_progress_bar=explicit_progress_bar,
+            config=config,
+            monitor=getattr(callback, "monitor", None),
         )
         if isinstance(callback, ModelCheckpoint):
             checkpoints.append(name)
@@ -111,7 +110,7 @@ def build_callbacks(
                 tasks,
                 config.training.max_epochs,
                 annealed_targets,
-                carryover_tasks=carryover_task_set,
+                tasks_without_loss=tasks_without_loss,
             )
         callbacks.append(callback)
 
@@ -143,12 +142,14 @@ def _validate_callback_environment(
     target_label: str,
     callback_type: type[Any],
     *,
-    has_tracking: bool,
-    enable_progress_bar: Any,
+    config: ExperimentConfig,
+    monitor: object,
 ) -> None:
-    if not has_tracking and issubclass(callback_type, LearningRateMonitor):
+    if issubclass(callback_type, (ModelCheckpoint, EarlyStopping)):
+        validate_loss_monitor(config, monitor, path=f"callbacks.{name}")
+    if not config.tracking and issubclass(callback_type, LearningRateMonitor):
         raise ConfigError(f"callbacks.{name} ({target_label}) requires tracking. Configure a tracker or remove it.")
-    if enable_progress_bar is False and issubclass(callback_type, ProgressBar):
+    if config.training.extra_kwargs().get("enable_progress_bar") is False and issubclass(callback_type, ProgressBar):
         raise ConfigError(
             f"callbacks.{name} conflicts with training.enable_progress_bar=False. "
             "Remove the callback or enable the progress bar.",
@@ -243,7 +244,7 @@ def _validate_anneal_callback(
     max_epochs: int,
     annealed_targets: dict[tuple[str, str], str],
     *,
-    carryover_tasks: frozenset[str] = frozenset(),
+    tasks_without_loss: Sequence[str],
 ) -> None:
     key = (callback.task, callback.parameter)
     if (other := annealed_targets.get(key)) is not None:
@@ -251,7 +252,7 @@ def _validate_anneal_callback(
             f"callbacks.{name} conflicts with callbacks.{other}: both anneal '{callback.task}.{callback.parameter}'.",
         )
     annealed_targets[key] = name
-    callback.attach_target(*_resolve_anneal_target(callback, tasks, carryover_tasks=carryover_tasks))
+    callback.attach_target(*_resolve_anneal_target(callback, tasks, tasks_without_loss=tasks_without_loss))
     callback.resolve_epoch_range(max_epochs)
 
 
@@ -259,12 +260,12 @@ def _resolve_anneal_target(
     callback: Anneal,
     tasks: Mapping[str, Task],
     *,
-    carryover_tasks: frozenset[str] = frozenset(),
+    tasks_without_loss: Sequence[str] = (),
 ) -> tuple[Callable[[], float], Callable[[float], None]]:
     task = tasks.get(callback.task)
     if task is None:
         raise ConfigError(f"Anneal: unknown task '{callback.task}'. Available tasks: {sorted(tasks)}.")
-    if callback.task in carryover_tasks or task.loss is None:
+    if callback.task in tasks_without_loss or task.loss is None:
         raise ConfigError(f"Anneal: task '{callback.task}' has no loss and cannot be annealed.")
 
     term, separator, attribute = callback.parameter.partition(".")

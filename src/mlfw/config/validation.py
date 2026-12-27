@@ -71,6 +71,41 @@ def _iter_components(config: ExperimentConfig) -> Iterator[tuple[str, Category, 
             yield f"{category}.{name}", category, component
 
 
+def _reject_supplied_kwargs(section: str, component: ComponentConfig, names: Collection[str]) -> None:
+    for key in component.extra_kwargs():
+        if key in names:
+            raise ConfigError(f"{section}.{key} is supplied by the framework. Remove it from the configuration.")
+
+
+def validate_distillation_components(config: ExperimentConfig, catalog: ComponentCatalog) -> None:
+    """Check training-only declarations separately so test and export never resolve a teacher."""
+    distillation = config.distillation
+    if distillation is None:
+        return
+    if "distillation" in config.tasks:
+        raise ConfigError("tasks.distillation conflicts with distillation logs. Rename the task.")
+
+    model = distillation.teacher.model
+    if model is not None:
+        if model.projection is not None or model.adapter is not None:
+            raise ConfigError("distillation.teacher.model excludes projection and adapter. Use config and checkpoint.")
+        validate_component(model, catalog.lookup(Category.MODELS), section="distillation.teacher.model")
+
+    for name, term in distillation.terms.items():
+        path = f"distillation.terms.{name}"
+        _reject_supplied_kwargs(f"{path}.loss", term.loss, ("mode",))
+        validate_component(term.loss, catalog.lookup(Category.LOSSES), section=f"{path}.loss", injected=("mode",))
+        if term.projection is not None:
+            dimensions = ("in_features", "out_features")
+            _reject_supplied_kwargs(f"{path}.projection", term.projection, dimensions)
+            validate_component(
+                term.projection,
+                catalog.lookup(Category.PROJECTIONS),
+                section=f"{path}.projection",
+                framework_kwargs=dimensions,
+            )
+
+
 def validate_experiment_components(
     config: ExperimentConfig,
     catalog: ComponentCatalog = CATALOG,
@@ -89,9 +124,7 @@ def validate_experiment_components(
             continue
         registry = catalog.lookup(category)
         framework_kwargs = injected_by_category.get(category, ())
-        for key in component.extra_kwargs():
-            if key in framework_kwargs:
-                raise ConfigError(f"{section}.{key} is supplied by the framework. Remove it from the configuration.")
+        _reject_supplied_kwargs(section, component, framework_kwargs)
         deferred_params = registry.injected_params
         if isinstance(component, TaskConfig):
             deferred_params = deferred_params.union({"weight"})

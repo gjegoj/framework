@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 import lightning
@@ -52,10 +52,12 @@ def _unique_parameters(*modules: nn.Module) -> list[nn.Parameter]:
     return unique
 
 
-def build_parameter_groups(model: nn.Module, tasks: Mapping[str, Task]) -> list[dict[str, Any]]:
-    """Build optimizer parameter groups, splitting task heads and losses when any task sets `lr`."""
+def build_parameter_groups(
+    model: nn.Module, tasks: Mapping[str, Task], *, extra_modules: Sequence[nn.Module] = ()
+) -> list[dict[str, Any]]:
+    """Split task heads and losses when any task sets `lr`, keeping additional modules in the shared group."""
     task_rates = {name: task.lr for name, task in tasks.items() if task.lr is not None}
-    all_parameters = _unique_parameters(model, *tasks.values())
+    all_parameters = _unique_parameters(model, *tasks.values(), *extra_modules)
     if not all_parameters:
         raise ConfigError("Model and tasks contain no parameters to optimize.")
     if not task_rates:

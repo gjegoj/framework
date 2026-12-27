@@ -1,0 +1,22 @@
+# Train a ResNet50 teacher on mock data, then distill into the baseline ResNet18.
+#   uv run python scripts/make_mock_data.py
+#   uv run mlfw train configs/classification.yaml run.name=teacher model.model_name=resnet50
+#   uv run mlfw train configs/distillation.yaml
+
+extends: classification.yaml
+
+distillation:
+  teacher:
+    config: runs/image-classification/teacher/config.yaml
+    checkpoint: runs/image-classification/teacher/checkpoints/best.ckpt
+  terms:
+    label_logits:
+      student: { task: label }  # Match the same task on the teacher.
+      loss: { _target_: logit_kl, temperature: 4.0 }
+      weight: 0.5
+    image_embedding:
+      student: { feature: embedding }
+      teacher: { feature: pooled }
+      projection: { _target_: linear }  # Learn the 512 -> 2048 mapping during training only.
+      loss: { _target_: cosine_distance }
+      weight: 0.1

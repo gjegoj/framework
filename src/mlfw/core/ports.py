@@ -75,7 +75,7 @@ class TargetEncoder(ABC):
         return True
 
     def describe(self) -> TargetInfo:
-        """Return target metadata without reading dataset rows (used for schema-only carry-over heads)."""
+        """Describe a carry-over or teacher head without fitting the encoder or reading dataset rows."""
         raise NotImplementedError(f"{type(self).__name__} does not support schema-only describe() without a column.")
 
     @abstractmethod

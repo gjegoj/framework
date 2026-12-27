@@ -7,6 +7,8 @@ from mlfw.config.schema import (
     BatchTransformConfig,
     ComponentConfig,
     DataConfig,
+    DistillationConfig,
+    DistillationTermConfig,
     ExperimentConfig,
     ForwardSection,
     HeadConfig,
@@ -17,10 +19,12 @@ from mlfw.config.schema import (
     RunConfig,
     SchedulerConfig,
     TaskConfig,
+    TeacherConfig,
+    TensorSourceConfig,
     TrainingConfig,
     TransformsConfig,
 )
-from mlfw.config.validation import validate_experiment_components
+from mlfw.config.validation import validate_distillation_components, validate_experiment_components
 
 __all__ = [
     "PRUNE_NULL_SECTIONS",
@@ -28,6 +32,8 @@ __all__ = [
     "CallableSummary",
     "ComponentConfig",
     "DataConfig",
+    "DistillationConfig",
+    "DistillationTermConfig",
     "ExperimentConfig",
     "ForwardSection",
     "HeadConfig",
@@ -39,6 +45,8 @@ __all__ = [
     "RunConfig",
     "SchedulerConfig",
     "TaskConfig",
+    "TeacherConfig",
+    "TensorSourceConfig",
     "TrainingConfig",
     "TransformsConfig",
     "format_config_yaml",
@@ -49,5 +57,6 @@ __all__ = [
     "read_parameters",
     "resolve_callable",
     "validate_component",
+    "validate_distillation_components",
     "validate_experiment_components",
 ]

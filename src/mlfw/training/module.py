@@ -7,10 +7,12 @@ from functools import partial
 from typing import Any, cast
 
 import lightning
+from lightning.pytorch.trainer.states import TrainerFn
 from torch import Tensor, nn
 
 from mlfw.core import Batch, CheckpointWeights, ConfigError, ModelOutput, Stage
 from mlfw.tasks import Task
+from mlfw.training.distillation import Distillation
 from mlfw.training.logger import publish_epoch
 from mlfw.training.metrics import TaskMetricGroups, build_stage_metrics
 from mlfw.training.optimization import (
@@ -35,10 +37,17 @@ class TrainingModule(lightning.LightningModule):
         optimizer_factory: OptimizerFactory | None = None,
         scheduler_factory: SchedulerFactory | None = None,
         metrics: Mapping[str, TaskMetricGroups] | None = None,
+        distillation: Distillation | None = None,
     ) -> None:
         super().__init__()
-        if not any(task.weight > 0 for task in tasks.values()):
-            raise ConfigError("TrainingModule requires at least one task with positive weight.")
+        self._has_weighted_tasks = any(task.weight > 0 for task in tasks.values())
+        if distillation is None:
+            if optimizer_factory is not None and not self._has_weighted_tasks:
+                raise ConfigError("TrainingModule requires at least one task with positive weight or distillation.")
+            if not tasks:
+                raise ConfigError("Evaluation requires at least one task with a loss or metrics.")
+        elif "distillation" in tasks:
+            raise ConfigError("Task name 'distillation' is reserved for distillation logs.")
         for task in tasks.values():
             task.require_loss()
         self.model = model
@@ -46,10 +55,11 @@ class TrainingModule(lightning.LightningModule):
             self.tasks = nn.ModuleDict(tasks)
         except KeyError as exc:
             raise ConfigError(f"Invalid task name: {exc}") from exc
+        self.distillation = distillation
 
         if optimizer_factory is not None:
             # Validate parameter ownership before training starts; groups are rebuilt live in configure_optimizers.
-            build_parameter_groups(self.model, tasks)
+            self._parameter_groups()
 
         self.metrics = build_stage_metrics(tasks, metrics or {})
         # Keep the flat registration order for persistent TorchMetrics state in checkpoints.
@@ -63,15 +73,21 @@ class TrainingModule(lightning.LightningModule):
         """Run the wrapped model directly (used by Lightning summary profiling and inference)."""
         return cast(ModelOutput, self.model(inputs))
 
-    def _shared_step(self, batch: Batch, stage: Stage) -> Tensor:
-        model_output = self.forward(batch.inputs)
-        log_kwargs: dict[str, Any] = {
+    def _step_log_kwargs(self, batch: Batch) -> dict[str, Any]:
+        return {
             "on_step": False,
             "on_epoch": True,
             "batch_size": len(batch),
             "sync_dist": True,
         }
 
+    def _step_tasks(
+        self,
+        model_output: ModelOutput,
+        batch: Batch,
+        stage: Stage,
+        log_kwargs: Mapping[str, Any],
+    ) -> Tensor | None:
         metrics = self.metrics[stage]
         total: Tensor | None = None
         for name, module in self.tasks.items():
@@ -86,19 +102,41 @@ class TrainingModule(lightning.LightningModule):
                 metrics.record_log_key(key)
                 self.log(key, value, **log_kwargs)
             metrics.update(name, task, model_output, batch)
-
-        assert total is not None
-        self.log(f"{stage}/loss", total, prog_bar=stage is not Stage.TRAIN, **log_kwargs)
         return total
 
     def training_step(self, batch: Batch, batch_idx: int) -> Tensor:
-        return self._shared_step(batch, Stage.TRAIN)
+        model_output = self.forward(batch.inputs)
+        log_kwargs = self._step_log_kwargs(batch)
+        total = self._step_tasks(model_output, batch, Stage.TRAIN, log_kwargs)
+        if self.distillation is not None:
+            result = self.distillation(model_output, batch.inputs)
+            total = result.loss if total is None else total + result.loss
+            self.log("train/distillation/loss", result.loss, **log_kwargs)
+            for name, value in result.logs.items():
+                self.log(f"train/distillation/{name}", value, **log_kwargs)
+        assert total is not None
+        self.log("train/loss", total, prog_bar=False, **log_kwargs)
+        return total
+
+    def _eval_step(self, batch: Batch, stage: Stage) -> None:
+        if not self.tasks:
+            return
+        model_output = self.forward(batch.inputs)
+        log_kwargs = self._step_log_kwargs(batch)
+        total = self._step_tasks(model_output, batch, stage, log_kwargs)
+        if self._has_weighted_tasks:
+            assert total is not None
+            self.log(f"{stage}/loss", total, prog_bar=True, **log_kwargs)
 
     def validation_step(self, batch: Batch, batch_idx: int) -> None:
-        self._shared_step(batch, Stage.VAL)
+        self._eval_step(batch, Stage.VAL)
 
     def test_step(self, batch: Batch, batch_idx: int) -> None:
-        self._shared_step(batch, Stage.TEST)
+        self._eval_step(batch, Stage.TEST)
+
+    def teardown(self, stage: str) -> None:
+        if stage == TrainerFn.FITTING and self.distillation is not None:
+            self.distillation.teardown()
 
     def _log_epoch_metrics(self, stage: Stage) -> None:
         metrics = self.metrics[stage]
@@ -136,11 +174,15 @@ class TrainingModule(lightning.LightningModule):
                     checkpoint["state_dict"] = state
                 return
 
+    def _parameter_groups(self) -> list[dict[str, Any]]:
+        tasks = {name: cast(Task, module) for name, module in self.tasks.items()}
+        extra_modules = (self.distillation,) if self.distillation is not None else ()
+        return build_parameter_groups(self.model, tasks, extra_modules=extra_modules)
+
     def configure_optimizers(self) -> Any:
         if self.optimizer_factory is None:
             raise ConfigError("TrainingModule requires an optimizer_factory for training.")
-        tasks = {name: cast(Task, module) for name, module in self.tasks.items()}
-        optimizer = self.optimizer_factory(build_parameter_groups(self.model, tasks))
+        optimizer = self.optimizer_factory(self._parameter_groups())
         if self.scheduler_factory is None:
             return optimizer
         return {

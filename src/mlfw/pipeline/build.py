@@ -22,6 +22,7 @@ from mlfw.models.weights import read_state_dict
 from mlfw.pipeline.bootstrap import load_builtin_packages
 from mlfw.pipeline.callbacks import build_callbacks, validate_callbacks
 from mlfw.pipeline.data import build_batch_transform, build_data
+from mlfw.pipeline.distillation import build_distillation, validate_distillation
 from mlfw.pipeline.export import build_exporters, select_eval_dataset, validate_exports
 from mlfw.pipeline.models import attach_adapter, build_model
 from mlfw.pipeline.optimization import (
@@ -140,6 +141,7 @@ def validate_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog |
         if derived:
             injected[Category.SCHEDULERS] = (*SCHEDULER_PARAMS, *derived)
     validate_experiment_components(config, catalog, injected_by_category=injected)
+    validate_distillation(config, catalog)
     validate_callbacks(config, catalog)
     validate_exports(config, catalog)
     if scheduler_target is not None:
@@ -196,7 +198,7 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
     active_stages = (Stage.TRAIN, Stage.VAL, Stage.TEST) if config.run.test else (Stage.TRAIN, Stage.VAL)
     built_tasks = build_tasks(config, catalog, prepared=prepared, grouping=grouping, active_stages=active_stages)
     batch_transform, batch_transform_until_epoch = build_batch_transform(
-        config, catalog, prepared=prepared, tasks=built_tasks.trained_tasks, grouping=grouping
+        config, catalog, prepared=prepared, tasks=built_tasks.tasks_with_loss, grouping=grouping
     )
     data = TrainingData(
         prepared.datasets,
@@ -219,7 +221,7 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
         grouping=grouping,
         load_initial_weights=load_initial_weights,
     )
-    validate_head_loss_pairs(model, built_tasks.trained_tasks)
+    validate_head_loss_pairs(model, built_tasks.tasks_with_loss)
     checkpoint_has_adapter = (
         config.run.checkpoint is not None
         and config.model.adapter is not None
@@ -242,17 +244,27 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
         adapter = attach_adapter(config.model.adapter, catalog, model)
     if adapter is not None and config.export:
         adapter.validate_mergeable()
+    distillation = build_distillation(
+        config, catalog, model=model, tasks=built_tasks.tasks, data=data, grouping=grouping
+    )
     optimizer_factory, scheduler_factory = build_optimization(config, catalog)
 
     training_module = TrainingModule(
         model=model,
-        tasks=built_tasks.trained_tasks,
+        tasks=built_tasks.tasks_with_loss,
+        distillation=distillation,
         metrics=built_tasks.metrics,
         optimizer_factory=optimizer_factory,
         scheduler_factory=scheduler_factory,
     )
     has_test = config.run.test and prepared.info.split_sizes.get(Stage.TEST, 0) > 0
-    carryover_tasks = tuple(name for name in built_tasks.tasks if name not in built_tasks.trained_tasks)
+    tasks_without_loss = tuple(name for name in built_tasks.tasks if name not in built_tasks.tasks_with_loss)
+    distilled_tasks = (
+        {term.student.task for term in config.distillation.terms.values() if term.student.task is not None}
+        if config.distillation is not None
+        else set()
+    )
+    carryover_tasks = tuple(name for name in tasks_without_loss if name not in distilled_tasks)
     return BuiltExperiment(
         data=data,
         training_module=training_module,
@@ -264,6 +276,7 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
             model=model,
             tasks=built_tasks.tasks,
             has_test=has_test,
+            tasks_without_loss=tasks_without_loss,
             carryover_tasks=carryover_tasks,
             adapter=adapter,
         ),
@@ -284,7 +297,9 @@ def build_export(config: ExperimentConfig, *, catalog: ComponentCatalog | None =
     exporters = build_exporters(config, catalog)
     prepared, grouping = build_data(config, catalog, for_training=False)
     tasks = {
-        task_name: build_task_shell(task_name, task_config, catalog, prepared=prepared, grouping=grouping)
+        task_name: build_task_shell(
+            task_name, task_config, catalog, target_info=prepared.info.targets.get(task_name), grouping=grouping
+        )
         for task_name, task_config in config.tasks.items()
     }
     task_outputs = {name: task.output_info for name, task in tasks.items()}
@@ -314,6 +329,8 @@ def assemble_test(config: ExperimentConfig, catalog: ComponentCatalog) -> BuiltT
     if prepared.info.split_sizes.get(Stage.TEST, 0) <= 0:
         raise ConfigError("Test evaluation requires a non-empty 'test' split.")
     built_tasks = build_tasks(config, catalog, prepared=prepared, grouping=grouping, active_stages=(Stage.TEST,))
+    if not built_tasks.tasks_with_loss:
+        raise ConfigError("Test evaluation requires at least one task with a loss or metrics.")
     data = TrainingData(prepared.datasets, info=prepared.info, **config.data.loader.dataloader_kwargs())
     model = build_model(
         config,
@@ -324,11 +341,11 @@ def assemble_test(config: ExperimentConfig, catalog: ComponentCatalog) -> BuiltT
         grouping=grouping,
         load_initial_weights=False,
     )
-    validate_head_loss_pairs(model, built_tasks.trained_tasks)
+    validate_head_loss_pairs(model, built_tasks.tasks_with_loss)
     adapter = attach_adapter(config.model.adapter, catalog, model)
     training_module = TrainingModule(
         model=model,
-        tasks=built_tasks.trained_tasks,
+        tasks=built_tasks.tasks_with_loss,
         metrics=built_tasks.metrics,
         optimizer_factory=None,
     )

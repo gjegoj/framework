@@ -21,10 +21,10 @@ from mlfw.tasks import Task
 
 @dataclass(frozen=True, slots=True)
 class BuiltTasks:
-    """Assembled tasks split explicitly into all model heads vs. actively trained tasks."""
+    """All heads and the subset for which TrainingModule calls Task.compute_loss."""
 
     tasks: dict[str, Task]
-    trained_tasks: dict[str, Task]
+    tasks_with_loss: dict[str, Task]
     outputs: dict[str, TensorInfo]
     metrics: dict[str, dict[str | None, dict[str, Any]]]
 
@@ -39,22 +39,23 @@ def build_tasks(
 ) -> BuiltTasks:
     """Construct all configured tasks together with their losses, output info, and metrics."""
     tasks: dict[str, Task] = {}
-    trained_tasks: dict[str, Task] = {}
+    tasks_with_loss: dict[str, Task] = {}
     task_outputs: dict[str, TensorInfo] = {}
     metrics: dict[str, dict[str | None, dict[str, Any]]] = {}
     has_projection = config.model.projection is not None
 
     for task_name, task_config in config.tasks.items():
-        task = build_task_shell(task_name, task_config, catalog, prepared=prepared, grouping=grouping)
+        task = build_task_shell(
+            task_name, task_config, catalog, target_info=prepared.info.targets.get(task_name), grouping=grouping
+        )
+        task_outputs[task_name] = task.output_info
+        tasks[task_name] = task
         if not task.target_info.has_target and task_config.target_encoder is not None:
-            _validate_carryover_task(task_name, task_config)
-            task_outputs[task_name] = task.output_info
-            tasks[task_name] = task
+            _validate_schema_only_task(task_name, task_config)
             continue
         if grouping.is_grouped:
             _validate_grouped_task(task_name, task_config, has_projection=has_projection)
 
-        task_outputs[task_name] = task.output_info
         loss = None
         if task_config.loss is not None:
             loss = _build_task_loss(task_config.loss, catalog, task_name=task_name, loss_kwargs=task.loss_kwargs())
@@ -62,14 +63,13 @@ def build_tasks(
         task.lr = task_config.lr
         if getattr(task.loss, "uses_in_batch_negatives", False):
             validate_in_batch_negatives(config, prepared, stages=active_stages)
-        tasks[task_name] = task
-        trained_tasks[task_name] = task
+        tasks_with_loss[task_name] = task
         if task_config.metrics:
             metrics[task_name] = _build_task_metrics(
                 task_config.metrics, catalog, task=task, has_tracking=bool(config.tracking)
             )
 
-    return BuiltTasks(tasks=tasks, trained_tasks=trained_tasks, outputs=task_outputs, metrics=metrics)
+    return BuiltTasks(tasks=tasks, tasks_with_loss=tasks_with_loss, outputs=task_outputs, metrics=metrics)
 
 
 def build_task_shell(
@@ -77,12 +77,11 @@ def build_task_shell(
     task_config: TaskConfig,
     catalog: ComponentCatalog,
     *,
-    prepared: PreparedData,
+    target_info: TargetInfo | None,
     grouping: InputGrouping,
 ) -> Task:
     """Construct a task without losses or metrics, verifying export mode and input grouping."""
-    target_info = prepared.info.targets.get(task_name) or TargetInfo(task_name, has_target=False)
-    task = _instantiate_task(task_config, catalog, target_info)
+    task = _instantiate_task(task_config, catalog, target_info or TargetInfo(task_name, has_target=False))
     if task_config.export is not None:
         # Factory targets are only known after construction; validate_exports covers classes earlier.
         resolve_task_export(task, task_config.export)
@@ -104,6 +103,12 @@ def validate_head_loss_pairs(model: Model, tasks: Mapping[str, Task]) -> None:
                 )
 
 
+def validate_loss_monitor(config: ExperimentConfig, monitor: object, *, path: str) -> None:
+    """Reject monitors for the aggregate loss when validation can only log individual tasks."""
+    if monitor == "val/loss" and not any(task.weight > 0 for task in config.tasks.values()):
+        raise ConfigError(f"{path} monitors 'val/loss' but all task weights are zero. Choose a task metric instead.")
+
+
 def _instantiate_task(task_config: TaskConfig, catalog: ComponentCatalog, target_info: TargetInfo) -> Task:
     """Check that the task preserves its configured name, supervision and weight."""
     task_name = target_info.name
@@ -121,7 +126,7 @@ def _instantiate_task(task_config: TaskConfig, catalog: ComponentCatalog, target
     return task
 
 
-def _validate_carryover_task(task_name: str, task_config: TaskConfig) -> None:
+def _validate_schema_only_task(task_name: str, task_config: TaskConfig) -> None:
     issues: list[str] = []
     if task_config.weight != 0.0:
         issues.append("set weight=0.0")
@@ -164,7 +169,7 @@ def _build_task_loss(
 
     def _build_loss_term(term_config: ComponentConfig, term_path: str) -> nn.Module:
         context = _resolve_task_context(term_config, loss_kwargs, term_path)
-        return _instantiate_task_module(term_config, registry, path=term_path, context=context)
+        return instantiate_module(term_config, registry, path=term_path, context=context)
 
     if isinstance(loss_config, ComponentConfig):
         return _build_loss_term(loss_config, path)
@@ -195,7 +200,7 @@ def _build_task_metrics(
         # A metric may omit dimension hints, but must handle every ignored target it receives.
         ignore_index = context.pop("ignore_index", None)
         required = {} if ignore_index is None else {"ignore_index": ignore_index}
-        metric = _instantiate_task_module(metric_config, metric_registry, path=path, context=context, **required)
+        metric = instantiate_module(metric_config, metric_registry, path=path, context=context, **required)
         if not has_tracking and is_native_plot(metric):
             raise ConfigError(f"{path} requires tracking. Configure a tracker or choose a scalar metric.")
         validate_curve_options(metric, path=path)
@@ -212,15 +217,15 @@ def _resolve_task_context(component_config: ComponentConfig, context: Mapping[st
     return {key: value for key, value in context.items() if key not in params}
 
 
-def _instantiate_task_module(
+def instantiate_module(
     component_config: ComponentConfig,
     registry: Registry[Any],
     *,
     path: str,
-    context: Mapping[str, Any],
+    context: Mapping[str, Any] | None = None,
     **required: Any,
 ) -> nn.Module:
-    """Build a loss or metric and report constructor errors at its declaration."""
+    """Build a module and report constructor errors at its declaration."""
     # ConfigError and DataError both inherit from (FrameworkError, ValueError); re-raise other framework errors intact.
     try:
         built = instantiate(component_config, registry, context=context, **required)

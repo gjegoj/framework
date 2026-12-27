@@ -20,6 +20,21 @@ from mlfw.losses import ArcFaceLoss
 from mlfw.tasks import MetricLearningTask
 
 
+def test_descriptor_without_ids_exports_but_cannot_train_against_identities() -> None:
+    task = MetricLearningTask(TargetInfo("descriptor", has_target=False), embedding_dim=2, weight=0.0)
+    assert task.output_info == TensorInfo(Layout.GLOBAL, 2)
+    assert task.loss is None and not list(task.parameters())
+    postprocess = task.export_postprocess()
+    assert postprocess is not None
+    torch.testing.assert_close(postprocess(torch.tensor([[3.0, 4.0]])), torch.tensor([[0.6, 0.8]]))
+    with pytest.raises(ConfigError, match="identit"):
+        task.set_loss()
+    with pytest.raises(ConfigError, match="identit"):
+        task.set_loss(torch.nn.MSELoss())
+    with pytest.raises(ConfigError, match="identit"):
+        task.metric_kwargs()
+
+
 def test_metric_learning_task_open_set_train_val_and_normalized_predictions() -> None:
     info = TargetInfo(name="identity", classes=("p0", "p1", "p2", "p3"), open_set=True)
     task = MetricLearningTask(info, embedding_dim=12)

@@ -64,6 +64,7 @@ class Model(nn.Module, ABC):
         self.projection: nn.Module | None = None
         self._projection_out_features: int | None = None
         self._model_hooks: FeatureHooks | None = None
+        self._exposed_features: tuple[str, ...] = ()
         self._head_routes: dict[str, _HeadRoute] = {}
 
     @property
@@ -143,6 +144,14 @@ class Model(nn.Module, ABC):
             self._model_hooks.remove()
         self._model_hooks = hooks
 
+    def expose_features(self, names: Sequence[str]) -> None:
+        """Include additional declared model features in ``ModelOutput.features`` on every forward pass."""
+        known = self.available_features
+        unknown = sorted(set(names) - set(known))
+        if unknown:
+            raise ConfigError(f"Unknown model feature(s) {unknown}. Available: {sorted(map(str, known))}.")
+        self._exposed_features = tuple(dict.fromkeys((*self._exposed_features, *names)))
+
     def refresh_feature_hooks(self) -> None:
         """Re-attach model and head feature hooks after in-place submodule replacement (e.g. adapter attach/merge)."""
         if self._model_hooks is not None:
@@ -180,7 +189,7 @@ class Model(nn.Module, ABC):
         self._head_routes[name] = _HeadRoute(source=source, expected_in_features=in_features, hooks=hooks)
 
     def forward(self, inputs: Mapping[str, Any]) -> ModelOutput:
-        """Run feature extraction, projection, hooks, and all attached task heads."""
+        """Run all heads and include configured hooks and exposed features from the same pass."""
         features = self.forward_features(inputs)
         outputs: dict[str, Tensor] = {}
         head_features: dict[str, dict[str, Tensor]] = {}
@@ -269,6 +278,11 @@ class Model(nn.Module, ABC):
             selected[FeatureKey.EMBEDDING] = features[FeatureKey.EMBEDDING]
         if self.projection is not None and FeatureKey.POOLED in features:
             selected[FeatureKey.POOLED] = features[FeatureKey.POOLED]
+        for name in self._exposed_features:
+            if name not in features:
+                available = sorted(map(str, features))
+                raise ModelError(f"Unknown exposed feature '{name}'. Available: {available}.")
+            selected[name] = features[name]
         return selected
 
 
@@ -304,7 +318,8 @@ class ImageModel(Model):
     batch in row order. Only the head outputs regain the group axis.
 
     Use ``forward_features`` to inspect all available features. Calling the model
-    returns task outputs and a selection of features.
+    returns task outputs and a selection of features. Call ``expose_features`` to
+    include additional names from ``available_features`` on every forward pass.
 
     Example:
         >>> class MeanRGB(ImageModel):
@@ -316,6 +331,8 @@ class ImageModel(Model):
         >>> inputs = {"image": torch.rand(4, 3, 16, 16)}
         >>> assert model.forward_features(inputs)["pooled"].shape == (4, 3)
         >>> assert model(inputs).features["embedding"].shape == (4, 3)
+        >>> model.expose_features(("pooled",))
+        >>> assert model(inputs).features["pooled"].shape == (4, 3)
     """
 
     inputs: tuple[str, ...] = ("image",)

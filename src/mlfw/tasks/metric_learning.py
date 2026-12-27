@@ -32,7 +32,8 @@ class MetricLearningTask(Task):
 
     Pairs naturally with ``IdentityEncoder`` (``open_set=True``) and ``GroupSplit`` so held-out
     identities are evaluated via gallery retrieval metrics (``recall_at_k``, ``map``, ``verification``)
-    while exported models ship only the backbone and embedding projection.
+    while exported models ship only the backbone and embedding projection. A descriptor without labels
+    needs only the embedding dimension and can learn from a teacher without identity prototypes.
 
     Args:
         target_info (TargetInfo): Target metadata from ``IdentityEncoder`` or ``LabelEncoder``.
@@ -50,7 +51,7 @@ class MetricLearningTask(Task):
             )
         if target_info.geometry is not Geometry.NONE:
             raise ConfigError(f"{self._context} requires a global target.")
-        if target_info.num_classes is None or target_info.num_classes < 2:
+        if (target_info.has_target or target_info.classes is not None) and (target_info.num_classes or 0) < 2:
             raise ConfigError(f"{self._context} requires a target_encoder with at least 2 identities.")
         if target_info.num_outputs is not None:
             raise ConfigError(f"{self._context} requires one identity index per sample.")
@@ -60,10 +61,22 @@ class MetricLearningTask(Task):
     def output_info(self) -> TensorInfo:
         return TensorInfo(Layout.GLOBAL, self.embedding_dim)
 
+    def _require_identities(self) -> int:
+        if not self.target_info.has_target or self.target_info.num_classes is None:
+            raise ConfigError(f"{self._context} requires identity labels for loss and metrics.")
+        return self.target_info.num_classes
+
+    def _validate_loss(self, loss: nn.Module) -> None:
+        self._require_identities()
+        super()._validate_loss(loss)
+
+    def validate_metric_view(self, view: str | None) -> None:
+        self._require_identities()
+        super().validate_metric_view(view)
+
     def default_loss(self) -> nn.Module:
-        assert self.target_info.num_classes is not None
         return ArcFaceLoss(
-            num_classes=self.target_info.num_classes,
+            num_classes=self._require_identities(),
             embedding_dim=self.embedding_dim,
             ignore_index=self.target_info.ignore_index,
         )

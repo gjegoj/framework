@@ -26,21 +26,27 @@ class IdentityEncoder(TargetEncoder):
 
     Args:
         name (str): Task key supplied by the experiment builder.
-        column (str): Table column containing identity labels.
+        column (str | None): Table column containing identity labels, or None for a descriptor without labels.
     """
 
-    def __init__(self, name: str, column: str) -> None:
+    def __init__(self, name: str, column: str | None) -> None:
         self.name = name
         self._context = f"IdentityEncoder '{name}'"
-        self.column = validate_column(column, context=self._context)
+        self.column = None if column is None else validate_column(column, context=self._context)
         self.classes: tuple[str, ...] = ()
         self._train_to_idx: dict[str, int] = {}
         self._eval_to_idx: dict[str, int] = {}
 
+    @property
+    def has_column(self) -> bool:
+        return self.column is not None
+
+    def describe(self) -> TargetInfo:
+        """Describe the embedding head without fitting the training-only identity vocabulary."""
+        return TargetInfo(self.name, has_target=False)
+
     def fit(self, train_frame: pd.DataFrame) -> TargetInfo:
         """Discover sorted unique identities strictly from ``train_frame``."""
-        require_columns(train_frame, (self.column,), context=self._context)
-
         identities = sorted(self._read_column_identities(train_frame))
         if not identities:
             raise DataError(f"{self._context}: no identities found in training split.")
@@ -58,9 +64,8 @@ class IdentityEncoder(TargetEncoder):
     def validate(self, frame: pd.DataFrame) -> None:
         """Assign indices to unseen evaluation IDs before workers spawn."""
         if not self._train_to_idx:
+            self._require_column()
             raise ConfigError(f"{self._context} must be fitted before validate().")
-        require_columns(frame, (self.column,), context=self._context)
-
         unseen = sorted(
             identity
             for identity in self._read_column_identities(frame)
@@ -74,11 +79,12 @@ class IdentityEncoder(TargetEncoder):
 
     def load(self, row: Mapping[str, Any]) -> str:
         """Read and normalize one identity cell from ``row``."""
-        return self._require_identity(read_cell(row, self.column, context=self._context, allow_missing=True))
+        return self._require_identity(read_cell(row, self._require_column(), context=self._context, allow_missing=True))
 
     def encode(self, value: Any) -> torch.Tensor:
         """Encode one normalized identity into its scalar ``int64`` index tensor."""
         if not self._train_to_idx:
+            self._require_column()
             raise ConfigError(f"{self._context} must be fitted before encoding.")
         identity = self._require_identity(value)
         idx = self._train_to_idx.get(identity, self._eval_to_idx.get(identity))
@@ -88,8 +94,15 @@ class IdentityEncoder(TargetEncoder):
             )
         return torch.tensor(idx, dtype=torch.long)
 
+    def _require_column(self) -> str:
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
+        return self.column
+
     def _read_column_identities(self, frame: pd.DataFrame) -> set[str]:
-        return {self._require_identity(raw) for raw in frame[self.column].tolist()}
+        column = self._require_column()
+        require_columns(frame, (column,), context=self._context)
+        return {self._require_identity(raw) for raw in frame[column].tolist()}
 
     def _require_identity(self, raw: Any) -> str:
         if is_missing(raw):

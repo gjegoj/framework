@@ -11,6 +11,7 @@ from torch.optim.optimizer import ParamsT
 
 from mlfw.config import ExperimentConfig, SchedulerConfig, instantiate, resolve_callable
 from mlfw.core import Category, ComponentCatalog, ConfigError, RegistryError
+from mlfw.pipeline.tasks import validate_loss_monitor
 from mlfw.training import WarmupCosineLR
 from mlfw.training.optimization import OptimizerFactory, SchedulerFactory, TrainingDuration
 
@@ -133,6 +134,7 @@ def _validate_plateau(config: ExperimentConfig, scheduler: SchedulerConfig) -> N
         raise ConfigError(f"training.scheduler ({scheduler.target}) reacts to epoch metrics and needs interval: epoch.")
 
     monitor = scheduler.monitor.strip()
+    validate_loss_monitor(config, monitor, path="training.scheduler")
     if not monitor.startswith("val/"):
         return
 

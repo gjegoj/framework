@@ -3,8 +3,24 @@
 import pandas as pd
 import pytest
 
-from mlfw.core import ConfigError, DataError
+from mlfw.core import ConfigError, DataError, TargetInfo
 from mlfw.data.encoders import IdentityEncoder, target_registry
+
+
+def test_identity_schema_does_not_need_the_training_vocabulary() -> None:
+    schema = TargetInfo("person", has_target=False)
+    teacher = IdentityEncoder("person", "person_id")
+    assert teacher.has_column and teacher.describe() == schema
+    encoder = IdentityEncoder("person", None)
+    assert not encoder.has_column and encoder.describe() == schema
+    with pytest.raises(ConfigError, match="column is None"):
+        encoder.fit(pd.DataFrame())
+    with pytest.raises(ConfigError, match="column is None"):
+        encoder.load({})
+    with pytest.raises(ConfigError, match="column is None"):
+        encoder.validate(pd.DataFrame())
+    with pytest.raises(ConfigError, match="column is None"):
+        encoder.encode("alice")
 
 
 def test_identity_encoder_learns_train_ids_and_interns_unseen_eval_ids() -> None:

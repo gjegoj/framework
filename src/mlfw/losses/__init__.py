@@ -6,6 +6,7 @@ from mlfw.core import ConfigError
 from mlfw.losses.classification import BinaryCrossEntropyLoss, CrossEntropyLoss, FocalLoss
 from mlfw.losses.composite import CompositeLoss, iter_loss_terms
 from mlfw.losses.contrastive import ContrastiveLoss, InfoNCELoss, NTXentLoss, TripletMarginLoss
+from mlfw.losses.distillation import CosineDistanceLoss, DistillationLoss, LogitKLLoss
 from mlfw.losses.metric_learning import ArcFaceLoss, CosineArcFaceLoss
 from mlfw.losses.ranking import MarginRankingLoss, RankingLoss, RankNetLoss
 from mlfw.losses.registry import loss_registry
@@ -25,11 +26,14 @@ __all__ = [
     "CompositeLoss",
     "ContrastiveLoss",
     "CosineArcFaceLoss",
+    "CosineDistanceLoss",
     "CrossEntropyLoss",
+    "DistillationLoss",
     "ExpectationLoss",
     "FocalLoss",
     "HLGaussLoss",
     "InfoNCELoss",
+    "LogitKLLoss",
     "MarginRankingLoss",
     "NTXentLoss",
     "RankNetLoss",
@@ -40,8 +44,25 @@ __all__ = [
     "expected_bin_value",
     "iter_loss_terms",
     "loss_registry",
+    "validate_distillation_loss",
     "validate_supervised_loss",
 ]
+
+
+_SYMMETRIC_TORCH_DISTANCES = (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss)
+
+
+def validate_distillation_loss(loss: nn.Module, *, path: str) -> None:
+    """Accept ``DistillationLoss`` subclasses and symmetric PyTorch distances with scalar reduction."""
+    if not isinstance(loss, (DistillationLoss, *_SYMMETRIC_TORCH_DISTANCES)):
+        hint = (
+            " Use '_target_: logit_kl' instead."
+            if isinstance(loss, nn.KLDivLoss)
+            else " Subclass mlfw.losses.DistillationLoss for custom distillation losses."
+        )
+        raise ConfigError(f"{path}: {type(loss).__name__} is not a compatible distillation loss.{hint}")
+    if hasattr(loss, "reduction") and loss.reduction not in ("mean", "sum"):
+        raise ConfigError(f"{path}.reduction must produce a scalar. Use 'mean' or 'sum'.")
 
 
 def validate_supervised_loss(loss: nn.Module, *, context: str, binary: bool = False) -> None:
@@ -53,6 +74,7 @@ def validate_supervised_loss(loss: nn.Module, *, context: str, binary: bool = Fa
             (
                 BinnedRegressionLoss,
                 ContrastiveLoss,
+                DistillationLoss,
                 RankingLoss,
                 nn.TripletMarginLoss,
                 nn.TripletMarginWithDistanceLoss,
