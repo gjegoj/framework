@@ -1,5 +1,5 @@
 fail_fast: true
-exclude: ^\.claude/
+exclude: ^\.agents/
 
 default_install_hook_types:
 -   pre-commit
