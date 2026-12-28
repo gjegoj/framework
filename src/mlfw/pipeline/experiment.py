@@ -41,6 +41,7 @@ from mlfw.pipeline.export import EXPORT_DIRNAME, EXPORT_STEM, export_assembled_m
 from mlfw.pipeline.logging import (
     configure_logging,
     global_rank,
+    log_exception,
     log_renderable,
     render_config_panel,
     render_export_table,
@@ -89,6 +90,9 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
                 metrics=metrics,
                 exported=exported,
             )
+    except BaseException as exc:
+        log_exception(log, exc)
+        raise
     finally:
         reset_logging()
 
@@ -196,7 +200,11 @@ def _build_trainer(
 def _tracking_session(config: ExperimentConfig, loggers: Sequence[TrackerLogger]) -> Generator[None, None, None]:
     """Own one session across fit and test, including partially started destinations."""
     if not loggers or global_rank() != 0:
-        yield
+        try:
+            yield
+        except BaseException as exc:
+            log_exception(log, exc)
+            raise
         return
 
     snapshot = config.model_dump(mode="json", by_alias=True)
@@ -206,6 +214,9 @@ def _tracking_session(config: ExperimentConfig, loggers: Sequence[TrackerLogger]
         _start_trackers(loggers, snapshot, attempted)
         yield
         failed = False
+    except BaseException as exc:
+        log_exception(log, exc)
+        raise
     finally:
         error = _finish_trackers(attempted, failed=failed)
     if error is not None:

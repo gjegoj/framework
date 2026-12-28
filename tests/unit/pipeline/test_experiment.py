@@ -114,6 +114,75 @@ def test_invalid_declaration_preserves_random_state_and_creates_no_run_directory
     assert not config.run.output_dir.exists()
 
 
+def test_run_experiment_logs_failure_before_closing_tracker_and_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import patch
+
+    from unit.pipeline.test_tracking import RecordingTracker
+
+    events: list[str] = []
+    tracker = RecordingTracker()
+    original_finish = tracker.finish
+
+    def record_finish(*, failed: bool) -> None:
+        events.append(f"finish:{failed}")
+        original_finish(failed=failed)
+
+    monkeypatch.setattr(tracker, "finish", record_finish)
+
+    catalog = load_builtin_packages(ComponentCatalog())
+    catalog.registry(Category.TRACKING).register("record")(lambda: tracker)
+    config = make_config(tmp_path)
+    config.tracking["team"] = ComponentConfig(target="record")
+
+    original_log = logging.Logger.log
+
+    def capture_log(self: logging.Logger, level: int, msg: object, *args: object, **kwargs: object) -> None:
+        if level >= logging.ERROR:
+            events.append("log_error")
+        original_log(self, level, msg, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(logging.Logger, "log", capture_log)
+
+    with (
+        patch("lightning.Trainer.fit", side_effect=RuntimeError("boom during fit")),
+        pytest.raises(RuntimeError, match="boom during fit"),
+    ):
+        run_experiment(config, catalog=catalog)
+
+    assert "log_error" in events
+    assert "finish:True" in events
+    assert events.index("log_error") < events.index("finish:True")
+    run_log = (config.run.output_dir / "run.log").read_text(encoding="utf-8")
+    assert "RuntimeError: boom during fit" in run_log
+    assert "Traceback (most recent call last)" in run_log
+
+
+def test_run_experiment_logs_keyboard_interrupt_and_marks_tracker_failed(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from unit.pipeline.test_tracking import RecordingTracker
+
+    tracker = RecordingTracker()
+    catalog = load_builtin_packages(ComponentCatalog())
+    catalog.registry(Category.TRACKING).register("record")(lambda: tracker)
+    config = make_config(tmp_path)
+    config.tracking["team"] = ComponentConfig(target="record")
+
+    with (
+        patch("lightning.Trainer.fit", side_effect=KeyboardInterrupt()),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_experiment(config, catalog=catalog)
+
+    assert tracker.finishes == [True]
+    run_log = (config.run.output_dir / "run.log").read_text(encoding="utf-8")
+    assert "Run interrupted by user." in run_log
+    assert "Traceback" not in run_log
+
+
 def test_failed_retry_preserves_config_and_checkpoint(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     config.callbacks["checkpoint"] = ComponentConfig(

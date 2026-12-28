@@ -416,3 +416,55 @@ training:
     assert "test/y/acc" in res.output
     assert "0.900000" in res.output
     assert res.output.index("test/loss") < res.output.index("test/y/acc")
+
+
+def test_cli_train_does_not_duplicate_logged_runtime_or_interrupt_errors(
+    isolated_cli: typer.Typer,
+    write_yaml: Callable[[str, str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlfw.pipeline import log_exception
+
+    exp_path = write_yaml(
+        "train_fail.yaml",
+        """
+run: { name: train-fail }
+data:
+  source: { _target_: table, path: train.csv }
+  split: { _target_: random }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, name: resnet18 }
+tasks:
+  y:
+    _target_: classification
+    target_encoder: { _target_: label, column: label, classes: [cat, dog] }
+training:
+  optimizer: { _target_: AdamW, lr: 0.001 }
+""",
+    )
+
+    def fail_runtime(config: object, catalog: object = None) -> None:
+        del config, catalog
+        import logging
+
+        exc = RuntimeError("already logged boom")
+        log_exception(logging.getLogger("mlfw.test"), exc)
+        raise exc
+
+    def fail_interrupt(config: object, catalog: object = None) -> None:
+        del config, catalog
+        import logging
+
+        exc = KeyboardInterrupt()
+        log_exception(logging.getLogger("mlfw.test"), exc)
+        raise exc
+
+    monkeypatch.setattr("mlfw.cli.run_experiment", fail_runtime)
+    res_err = runner.invoke(isolated_cli, ["train", str(exp_path)])
+    assert res_err.exit_code == 1
+    assert res_err.exception is None or isinstance(res_err.exception, SystemExit)
+
+    monkeypatch.setattr("mlfw.cli.run_experiment", fail_interrupt)
+    res_int = runner.invoke(isolated_cli, ["train", str(exp_path)])
+    assert res_int.exit_code == 130
+    assert res_int.output.strip() == ""

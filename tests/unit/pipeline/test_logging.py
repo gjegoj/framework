@@ -12,7 +12,7 @@ from rich.table import Table
 
 from mlfw.config import RunConfig
 from mlfw.core import ConfigError
-from mlfw.pipeline import configure_logging, log_renderable, reset_logging
+from mlfw.pipeline import configure_logging, is_exception_logged, log_exception, log_renderable, reset_logging
 
 
 def test_configure_logging_writes_to_file_without_duplicating_on_reconfigure(tmp_path: Path) -> None:
@@ -143,7 +143,7 @@ def test_log_renderable_writes_rich_to_console_and_plain_text_to_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     buffer = io.StringIO()
-    console = Console(file=buffer, width=120, no_color=True)
+    console = Console(file=buffer, width=160, no_color=True)
     monkeypatch.setattr("mlfw.pipeline.logging.get_console", lambda: console)
     log_file = tmp_path / "run.log"
     table = Table(title="Demo")
@@ -174,7 +174,7 @@ def test_log_renderable_is_suppressed_on_non_zero_rank(
     from lightning.pytorch.utilities.rank_zero import rank_zero_only
 
     buffer = io.StringIO()
-    console = Console(file=buffer, width=120, no_color=True)
+    console = Console(file=buffer, width=160, no_color=True)
     monkeypatch.setattr("mlfw.pipeline.logging.get_console", lambda: console)
     monkeypatch.setattr(rank_zero_only, "rank", 1)
     table = Table(title="Hidden")
@@ -187,3 +187,72 @@ def test_log_renderable_is_suppressed_on_non_zero_rank(
 
     assert buffer.getvalue() == ""
     assert not (tmp_path / "run.log").exists()
+
+
+def test_log_exception_formats_runtime_framework_and_interrupt_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = io.StringIO()
+    console = Console(file=buffer, width=160, no_color=True)
+    monkeypatch.setattr("mlfw.pipeline.logging.get_console", lambda: console)
+    log_file = tmp_path / "run.log"
+    logger = logging.getLogger("mlfw.err")
+
+    try:
+        configure_logging("INFO", log_file=log_file)
+
+        def _boom() -> None:
+            raise RuntimeError("worker crashed")
+
+        try:
+            _boom()
+        except RuntimeError as runtime_exc:
+            log_exception(logger, runtime_exc)
+            log_exception(logger, runtime_exc)
+            assert is_exception_logged(runtime_exc) is True
+
+        framework_exc = ConfigError("bad lr")
+        log_exception(logger, framework_exc)
+        log_exception(logger, framework_exc)
+        assert is_exception_logged(framework_exc) is True
+
+        interrupt_exc = KeyboardInterrupt()
+        log_exception(logger, interrupt_exc)
+        log_exception(logger, interrupt_exc)
+        assert is_exception_logged(interrupt_exc) is True
+
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+    finally:
+        reset_logging()
+
+    file_out = log_file.read_text(encoding="utf-8")
+    console_out = buffer.getvalue()
+    assert file_out.count("[ERROR][mlfw.err] - RuntimeError: worker crashed") == 1
+    assert "Traceback (most recent call last)" in file_out
+    tb_header = next(line for line in file_out.splitlines() if "Traceback (most recent call last)" in line)
+    assert len(tb_header) == 120
+    assert console_out.startswith("\n")
+    console_tb_header = next(line for line in console_out.splitlines() if "Traceback (most recent call last)" in line)
+    assert len(console_tb_header) == 120
+    assert "Traceback (most recent call last)" in console_out
+    assert "\x1b[" not in file_out
+    assert file_out.count("[ERROR][mlfw.err] - Config error: bad lr") == 1
+    assert file_out.count("[WARNING][mlfw.err] - Run interrupted by user.") == 1
+
+
+def test_render_config_panel_omits_default_background_ansi_code() -> None:
+    from mlfw.pipeline.logging import render_config_panel
+
+    buffer = io.StringIO()
+    Console(file=buffer, force_terminal=True, color_system="truecolor", width=160).print(
+        render_config_panel("project: pet\nmax_epochs: 3\n")
+    )
+    rendered = buffer.getvalue()
+    assert "project" in rendered
+    assert "49m" not in rendered
+
+    plain = io.StringIO()
+    Console(file=plain, no_color=True, width=160).print(render_config_panel("project: pet\nmax_epochs: 3\n"))
+    assert len(plain.getvalue().splitlines()[0]) == 120

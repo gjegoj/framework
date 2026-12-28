@@ -12,6 +12,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar
 
+import lightning
 from lightning.pytorch.utilities.rank_zero import rank_zero_only
 from rich import get_console
 from rich.console import Console, RenderableType
@@ -22,8 +23,9 @@ from rich.panel import Panel
 from rich.style import Style
 from rich.syntax import ANSISyntaxTheme, Syntax
 from rich.table import Table
+from rich.traceback import Traceback
 
-from mlfw.core import ConfigError
+from mlfw.core import ConfigError, FrameworkError
 from mlfw.export import ExportManifest
 
 
@@ -49,7 +51,8 @@ YAML_THEME = ANSISyntaxTheme(
 
 _LOG_FORMAT = "[%(asctime)s][%(levelname)s][%(name)s] - %(message)s"
 _DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
-_PLAIN_RENDER_WIDTH = 120
+_RENDER_WIDTH = 120
+_LOGGED_ATTR = "_mlfw_logged"
 _DEFAULT_NOISY_LOGGERS: tuple[str, ...] = ("PIL", "urllib3", "matplotlib")
 _CAPTURED_LOGGERS: tuple[str, ...] = ("lightning", "lightning.fabric", "lightning.pytorch")
 _LEVEL_STYLES: dict[int, str] = {
@@ -121,12 +124,12 @@ def render_config_panel(yaml_text: str) -> Panel:
             yaml_text,
             "yaml",
             theme=YAML_THEME,
-            background_color="default",
+            background_color=None,
             word_wrap=True,
         ),
         title="Run",
         border_style=Palette.MUTED,
-        expand=False,
+        width=_RENDER_WIDTH,
     )
 
 
@@ -160,6 +163,7 @@ class _ConsoleHandler(RichHandler):
     def __init__(self) -> None:
         super().__init__(
             rich_tracebacks=True,
+            tracebacks_code_width=None,
             show_time=False,
             show_path=False,
             show_level=False,
@@ -170,7 +174,11 @@ class _ConsoleHandler(RichHandler):
     def emit(self, record: logging.LogRecord) -> None:
         renderable = getattr(record, "renderable", None)
         if renderable is not None:
-            get_console().print(renderable)
+            console = get_console()
+            if isinstance(renderable, Traceback):
+                # Start on a fresh line so an un-terminated cursor-restore escape from RichProgressBar doesn't shift it.
+                console.line()
+            console.print(renderable)
             return
         self.console = get_console()
         super().emit(record)
@@ -187,7 +195,7 @@ class _FileFormatter(logging.Formatter):
         prefix = f"[{timestamp}][{record.levelname}][{record.name}]"
         header = record.getMessage()
         buffer = io.StringIO()
-        Console(file=buffer, no_color=True, width=_PLAIN_RENDER_WIDTH, force_terminal=False).print(renderable)
+        Console(file=buffer, no_color=True, width=_RENDER_WIDTH, force_terminal=False).print(renderable)
         rendered = buffer.getvalue().rstrip("\n")
         return f"{prefix} - {header}\n{rendered}" if header else f"{prefix}\n{rendered}"
 
@@ -225,6 +233,34 @@ def log_renderable(
 ) -> None:
     """Emit a Rich renderable through the unified console and ``run.log`` logging handlers."""
     logger.log(level, message, extra={"renderable": renderable})
+
+
+def is_exception_logged(exc: BaseException) -> bool:
+    """Return whether ``exc`` has already been emitted through ``log_exception``."""
+    return bool(getattr(exc, _LOGGED_ATTR, False))
+
+
+def log_exception(logger: logging.Logger, exc: BaseException) -> None:
+    """Log a terminal exception once through unified console and ``run.log`` handlers."""
+    if is_exception_logged(exc):
+        return
+    if isinstance(exc, KeyboardInterrupt):
+        logger.warning("Run interrupted by user.")
+    elif isinstance(exc, FrameworkError):
+        logger.error("%s: %s", exc.label, exc)
+    else:
+        traceback = Traceback.from_exception(
+            type(exc),
+            exc,
+            exc.__traceback__,
+            width=_RENDER_WIDTH,
+            code_width=None,
+            show_locals=False,
+            max_frames=20,
+            suppress=[lightning],
+        )
+        log_renderable(logger, traceback, f"{type(exc).__name__}: {exc}", level=logging.ERROR)
+    setattr(exc, _LOGGED_ATTR, True)
 
 
 def reset_logging() -> None:

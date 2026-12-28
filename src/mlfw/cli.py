@@ -22,6 +22,7 @@ from mlfw.pipeline import (
     evaluate_checkpoint,
     export_checkpoint,
     global_rank,
+    is_exception_logged,
     load_builtin_packages,
     render_config_panel,
     render_export_table,
@@ -35,9 +36,18 @@ from mlfw.pipeline import (
 def _exit_on_error(console: Console) -> Generator[None, None, None]:
     try:
         yield
+    except KeyboardInterrupt as exc:
+        if not is_exception_logged(exc):
+            console.print(f"[{Palette.WARNING}]Run interrupted by user.[/{Palette.WARNING}]")
+        raise typer.Exit(code=130) from exc
     except FrameworkError as exc:
-        console.print(f"[{Palette.ERROR}]{exc.label}:[/{Palette.ERROR}] {escape(str(exc))}")
+        if not is_exception_logged(exc):
+            console.print(f"[{Palette.ERROR}]{exc.label}:[/{Palette.ERROR}] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        if is_exception_logged(exc):
+            raise typer.Exit(code=1) from exc
+        raise
 
 
 def _resolve_catalog(catalog: ComponentCatalog | None) -> ComponentCatalog:
