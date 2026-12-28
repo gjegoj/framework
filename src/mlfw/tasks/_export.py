@@ -1,4 +1,4 @@
-"""Reusable postprocessing modules returned by ``Task.export_postprocess``."""
+"""Reusable postprocessing modules returned by ``Task.resolve_export``."""
 
 from __future__ import annotations
 

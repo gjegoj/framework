@@ -445,3 +445,23 @@ def test_multilabel_task_contracts_soft_targets_and_torchmetrics() -> None:
             Batch(inputs={}, size=2, targets={"tags": targets}),
             Stage.TRAIN,
         )
+
+
+def test_task_logit_mode_and_zero_loss_contract() -> None:
+    assert ClassificationTask.logit_mode == "multiclass"
+    assert BinaryClassificationTask.logit_mode == "binary"
+    assert MultilabelTask.logit_mode == "multilabel"
+    assert SegmentationTask.logit_mode == "multiclass"
+    assert BinarySegmentationTask.logit_mode == "binary"
+
+    task = ClassificationTask(TargetInfo("cls", classes=("a", "b")))
+    output = torch.randn(2, 2, requires_grad=True)
+    with pytest.raises(ConfigError, match="set_loss"):
+        task.zero_loss(output)
+    task.set_loss()
+    result = task.zero_loss(output)
+    assert result.loss.item() == 0.0
+    assert result.loss.requires_grad
+    result.loss.backward()
+    assert output.grad is not None
+    assert torch.equal(output.grad, torch.zeros_like(output))

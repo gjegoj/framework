@@ -11,7 +11,7 @@ from torchmetrics.wrappers import ClasswiseWrapper
 from mlfw.core import Batch, ConfigError, DataError, ModelOutput, Stage
 from mlfw.data.sources import SOURCE_COLUMN
 from mlfw.metrics.results import MetricResults, is_native_plot
-from mlfw.tasks import Task
+from mlfw.tasks import MetricInputs, Task
 
 type TaskMetricGroups = Mapping[str | None, MetricCollection | Mapping[str, Metric]]
 type SourceGroups = tuple[list[str], dict[str, list[int]]]
@@ -200,9 +200,7 @@ class StageMetrics:
                 name=name,
                 view=view,
                 batch_size=len(batch),
-                preds=prepared.preds,
-                target=prepared.target,
-                row_indices=prepared.row_indices,
+                inputs=prepared,
                 source_groups=resolved_groups,
             )
             ignore_index = task.target_info.ignore_index if view is None else None
@@ -225,23 +223,26 @@ class StageMetrics:
         name: str,
         view: str | None,
         batch_size: int,
-        preds: torch.Tensor,
-        target: torch.Tensor,
-        row_indices: torch.Tensor | None,
+        inputs: MetricInputs,
         source_groups: SourceGroups,
     ) -> dict[str, list[int]]:
         row_sources, indices_by_source = source_groups
-        if row_indices is None:
-            if preds.ndim == 0 or preds.shape[0] != batch_size or target.ndim == 0 or target.shape[0] != batch_size:
+        if inputs.row_indices is None:
+            if (
+                inputs.preds.ndim == 0
+                or inputs.preds.shape[0] != batch_size
+                or inputs.target.ndim == 0
+                or inputs.target.shape[0] != batch_size
+            ):
                 view_label = view or "default"
                 raise DataError(
                     f"Split '{self.stage}', task '{name}' (view '{view_label}'): metric tensors must match "
-                    f"batch size {batch_size} or return row_indices (got preds={tuple(preds.shape)}, "
-                    f"target={tuple(target.shape)})."
+                    f"batch size {batch_size} or return row_indices (got preds={tuple(inputs.preds.shape)}, "
+                    f"target={tuple(inputs.target.shape)})."
                 )
             return indices_by_source
         positions: dict[str, list[int]] = {}
-        for pos, row_idx in enumerate(row_indices.tolist()):
+        for pos, row_idx in enumerate(inputs.row_indices.tolist()):
             positions.setdefault(row_sources[row_idx], []).append(pos)
         return positions
 

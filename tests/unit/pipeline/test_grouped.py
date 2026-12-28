@@ -304,6 +304,24 @@ def test_project_task_can_accept_views_without_an_encoder(tmp_path: Path, views:
     assert task.compute_loss(model(batch.inputs), batch, Stage.VAL).loss.item() == 431.5
 
 
+def test_targetless_task_overriding_public_metric_inputs_passes_validation() -> None:
+    class PublicMetricOverrideTask(EnergyTask):
+        def metric_inputs(
+            self,
+            model_output: ModelOutput,
+            batch: Batch,
+            stage: Stage,
+            *,
+            view: str | None = None,
+        ) -> MetricInputs | None:
+            del stage, view
+            scores = self._require_output(model_output, batch)
+            return MetricInputs(scores, torch.zeros_like(scores))
+
+    task = PublicMetricOverrideTask(TargetInfo("score", has_target=False))
+    task.validate_metric_view(None)
+
+
 @pytest.mark.parametrize("derive_target", [False, True])
 def test_metrics_without_an_encoder_require_a_task_supplied_reference(tmp_path: Path, derive_target: bool) -> None:
     class ZeroReferenceTask(EnergyTask):

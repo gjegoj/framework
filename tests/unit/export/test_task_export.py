@@ -342,3 +342,28 @@ def test_task_rejects_invalid_export_modes_declaration() -> None:
 
                 def predict(self, output: Tensor) -> Tensor:
                     return output
+
+
+def test_resolve_export_returns_task_export_and_is_called_once() -> None:
+    from unittest.mock import patch
+
+    from mlfw.tasks import TaskExport
+
+    binned = BinnedRegressionTask(TargetInfo("age", num_outputs=2, value_range=(0.0, 2.0)), num_bins=3)
+    expected = binned.resolve_export("expected")
+    assert isinstance(expected, TaskExport)
+    assert expected.mode == "expected"
+    assert expected.metadata == {"semantics": "regression"}
+    assert isinstance(expected.postprocess, nn.Module)
+
+    raw = binned.resolve_export("raw")
+    assert raw.postprocess is None
+    assert raw.metadata["num_outputs"] == 2
+
+    cls_task = ClassificationTask(TargetInfo("breed", classes=("a", "b")))
+    with patch.object(cls_task, "resolve_export", wraps=cls_task.resolve_export) as spy:
+        mode, post, meta = resolve_task_export(cls_task, "softmax")
+    assert spy.call_count == 1
+    assert mode == "softmax"
+    assert isinstance(post, nn.Module)
+    assert meta == {"semantics": "multiclass", "classes": ["a", "b"]}

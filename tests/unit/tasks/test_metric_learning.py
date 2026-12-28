@@ -24,7 +24,7 @@ def test_descriptor_without_ids_exports_but_cannot_train_against_identities() ->
     task = MetricLearningTask(TargetInfo("descriptor", has_target=False), embedding_dim=2, weight=0.0)
     assert task.output_info == TensorInfo(Layout.GLOBAL, 2)
     assert task.loss is None and not list(task.parameters())
-    postprocess = task.export_postprocess()
+    postprocess = task.resolve_export().postprocess
     assert postprocess is not None
     torch.testing.assert_close(postprocess(torch.tensor([[3.0, 4.0]])), torch.tensor([[0.6, 0.8]]))
     with pytest.raises(ConfigError, match="identit"):

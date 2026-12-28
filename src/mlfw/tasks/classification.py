@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import torch
 from torch import Tensor, nn
@@ -21,7 +21,7 @@ from mlfw.core import (
 )
 from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, validate_supervised_loss
 from mlfw.tasks._export import Sigmoid, Softmax
-from mlfw.tasks.base import MetricInputs, Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskExport, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -34,6 +34,7 @@ class ClassificationTask(Task):
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
+    logit_mode: ClassVar[Literal["binary", "multiclass", "multilabel"] | None] = "multiclass"
     export_modes: ClassVar[tuple[str, ...]] = ("softmax", "raw")
     preview_kind: ClassVar[str | None] = "classification"
 
@@ -57,10 +58,6 @@ class ClassificationTask(Task):
         ignore_index = self.target_info.ignore_index
         return CrossEntropyLoss() if ignore_index is None else CrossEntropyLoss(ignore_index=ignore_index)
 
-    def loss_kwargs(self) -> dict[str, Any]:
-        """Inject ``mode='multiclass'`` alongside standard target facts."""
-        return {**super().loss_kwargs(), "mode": "multiclass"}
-
     def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted classification loss."""
         logits, target = self._prepare_batch(model_output, batch)
@@ -70,17 +67,10 @@ class ClassificationTask(Task):
         """Convert raw class logits to class probabilities via softmax."""
         return output.softmax(dim=1, dtype=torch.float32)
 
-    def _export_postprocess(self, mode: str) -> nn.Module | None:
+    def _resolve_export(self, mode: str) -> TaskExport:
         if mode == "softmax":
-            return Softmax(dim=1)
-        return super()._export_postprocess(mode)
-
-    def _export_metadata(self, mode: str) -> dict[str, Any]:
-        del mode
-        meta: dict[str, Any] = {"semantics": "multiclass"}
-        if self.target_info.classes is not None:
-            meta["classes"] = list(self.target_info.classes)
-        return meta
+            return TaskExport(mode=mode, postprocess=Softmax(dim=1), metadata=self._default_export_metadata())
+        return super()._resolve_export(mode)
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide ``num_classes`` and optional ``ignore_index`` to TorchMetrics."""
@@ -132,6 +122,7 @@ class BinaryClassificationTask(Task):
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
+    logit_mode: ClassVar[Literal["binary", "multiclass", "multilabel"] | None] = "binary"
     export_modes: ClassVar[tuple[str, ...]] = ("sigmoid", "raw")
     preview_kind: ClassVar[str | None] = "binary_classification"
 
@@ -155,10 +146,6 @@ class BinaryClassificationTask(Task):
     def default_loss(self) -> nn.Module:
         return BinaryCrossEntropyLoss(ignore_index=self.target_info.ignore_index)
 
-    def loss_kwargs(self) -> dict[str, Any]:
-        """Inject ``mode='binary'`` alongside standard target facts."""
-        return {**super().loss_kwargs(), "mode": "binary"}
-
     def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted binary classification loss over ``(B, 1)`` logits."""
         logits, target = self._prepare_batch(model_output, batch)
@@ -168,17 +155,10 @@ class BinaryClassificationTask(Task):
         """Return positive-class probabilities in FP32."""
         return output.float().sigmoid()
 
-    def _export_postprocess(self, mode: str) -> nn.Module | None:
+    def _resolve_export(self, mode: str) -> TaskExport:
         if mode == "sigmoid":
-            return Sigmoid()
-        return super()._export_postprocess(mode)
-
-    def _export_metadata(self, mode: str) -> dict[str, Any]:
-        del mode
-        meta: dict[str, Any] = {"semantics": "binary"}
-        if self.target_info.classes is not None:
-            meta["classes"] = list(self.target_info.classes)
-        return meta
+            return TaskExport(mode=mode, postprocess=Sigmoid(), metadata=self._default_export_metadata())
+        return super()._resolve_export(mode)
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide optional ``ignore_index`` without ``num_classes`` for binary TorchMetrics."""
@@ -233,6 +213,7 @@ class MultilabelTask(Task):
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
+    logit_mode: ClassVar[Literal["binary", "multiclass", "multilabel"] | None] = "multilabel"
     export_modes: ClassVar[tuple[str, ...]] = ("sigmoid", "raw")
     preview_kind: ClassVar[str | None] = "multilabel"
 
@@ -257,10 +238,6 @@ class MultilabelTask(Task):
     def default_loss(self) -> nn.Module:
         return nn.BCEWithLogitsLoss()
 
-    def loss_kwargs(self) -> dict[str, Any]:
-        """Inject ``mode='multilabel'`` alongside standard target facts."""
-        return {**super().loss_kwargs(), "mode": "multilabel"}
-
     def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted multilabel loss after checking ``(B, C)`` shape agreement."""
         logits, target = self._prepare_batch(model_output, batch)
@@ -272,17 +249,10 @@ class MultilabelTask(Task):
         """Return independent label probabilities in FP32."""
         return output.float().sigmoid()
 
-    def _export_postprocess(self, mode: str) -> nn.Module | None:
+    def _resolve_export(self, mode: str) -> TaskExport:
         if mode == "sigmoid":
-            return Sigmoid()
-        return super()._export_postprocess(mode)
-
-    def _export_metadata(self, mode: str) -> dict[str, Any]:
-        del mode
-        meta: dict[str, Any] = {"semantics": "multilabel"}
-        if self.target_info.classes is not None:
-            meta["classes"] = list(self.target_info.classes)
-        return meta
+            return TaskExport(mode=mode, postprocess=Sigmoid(), metadata=self._default_export_metadata())
+        return super()._resolve_export(mode)
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide the number of independent labels to TorchMetrics."""

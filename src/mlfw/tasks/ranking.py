@@ -20,7 +20,7 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.losses import RankingLoss
-from mlfw.tasks.base import MetricInputs, Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskExport, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -84,9 +84,9 @@ class RankingTask(Task):
         """Return per-image scores of shape (B, 1) or (B, N, 1) for a group of N images."""
         return output
 
-    def _export_metadata(self, mode: str) -> dict[str, Any]:
-        del mode
-        return {"semantics": "score"}
+    def _resolve_export(self, mode: str) -> TaskExport:
+        resolved = super()._resolve_export(mode)
+        return TaskExport(mode=resolved.mode, postprocess=resolved.postprocess, metadata={"semantics": "score"})
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None

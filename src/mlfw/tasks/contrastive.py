@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import torch
 from torch import Tensor, nn
@@ -10,7 +10,7 @@ from torch import Tensor, nn
 from mlfw.core import Batch, ConfigError, DataError, Layout, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.losses import ContrastiveLoss
 from mlfw.tasks._export import L2Normalize
-from mlfw.tasks.base import MetricInputs, Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskExport, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -72,14 +72,12 @@ class ContrastiveTask(Task):
         """Preserve magnitude for distance-based retrieval."""
         return output
 
-    def _export_postprocess(self, mode: str) -> nn.Module | None:
+    def _resolve_export(self, mode: str) -> TaskExport:
+        metadata = {"semantics": "embedding"}
         if mode == "normalize":
-            return L2Normalize(dim=-1)
-        return super()._export_postprocess(mode)
-
-    def _export_metadata(self, mode: str) -> dict[str, Any]:
-        del mode
-        return {"semantics": "embedding"}
+            return TaskExport(mode=mode, postprocess=L2Normalize(dim=-1), metadata=metadata)
+        resolved = super()._resolve_export(mode)
+        return TaskExport(mode=resolved.mode, postprocess=resolved.postprocess, metadata=metadata)
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None

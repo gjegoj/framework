@@ -281,8 +281,8 @@ def _validate_pair(path: str, student: _Source, teacher: _Source) -> str | None:
         return None
     if isinstance(left, RegressionTask):
         return None
-    mode = left.loss_kwargs().get("mode")
-    if mode not in _LOGIT_MODES or mode != right.loss_kwargs().get("mode"):
+    mode = left.logit_mode
+    if mode not in _LOGIT_MODES or mode != right.logit_mode:
         raise ConfigError(
             f"{path}: unsupported or incompatible task output modes for {left.name!r} and {right.name!r}."
         )

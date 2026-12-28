@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import torch
 from torch import Tensor, nn
@@ -21,7 +21,7 @@ from mlfw.core import (
 )
 from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, validate_supervised_loss
 from mlfw.tasks._export import Sigmoid, Softmax
-from mlfw.tasks.base import MetricInputs, Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskExport, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -34,6 +34,7 @@ class SegmentationTask(Task):
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
+    logit_mode: ClassVar[Literal["binary", "multiclass", "multilabel"] | None] = "multiclass"
     export_modes: ClassVar[tuple[str, ...]] = ("softmax", "raw")
     preview_kind: ClassVar[str | None] = "segmentation"
 
@@ -53,33 +54,21 @@ class SegmentationTask(Task):
         ignore_index = self.target_info.ignore_index
         return CrossEntropyLoss() if ignore_index is None else CrossEntropyLoss(ignore_index=ignore_index)
 
-    def loss_kwargs(self) -> dict[str, Any]:
-        """Inject ``mode='multiclass'`` alongside standard target facts for SMP/custom losses."""
-        return {**super().loss_kwargs(), "mode": "multiclass"}
-
     def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted segmentation loss, validating spatial shapes and guarding all-ignored masks."""
         logits, mask = self._prepare_batch(model_output, batch)
         if self.target_info.ignore_index is not None and not (mask != self.target_info.ignore_index).any():
-            self.require_loss()
-            return TaskResult(loss=(logits * 0.0).sum())
+            return self.zero_loss(logits)
         return self.apply_loss(logits, mask)
 
     def predict(self, output: Tensor) -> Tensor:
         """Convert spatial class logits ``(B, C, H, W)`` to per-pixel class probabilities."""
         return output.softmax(dim=1, dtype=torch.float32)
 
-    def _export_postprocess(self, mode: str) -> nn.Module | None:
+    def _resolve_export(self, mode: str) -> TaskExport:
         if mode == "softmax":
-            return Softmax(dim=1)
-        return super()._export_postprocess(mode)
-
-    def _export_metadata(self, mode: str) -> dict[str, Any]:
-        del mode
-        meta: dict[str, Any] = {"semantics": "multiclass"}
-        if self.target_info.classes is not None:
-            meta["classes"] = list(self.target_info.classes)
-        return meta
+            return TaskExport(mode=mode, postprocess=Softmax(dim=1), metadata=self._default_export_metadata())
+        return super()._resolve_export(mode)
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide ``num_classes`` and optional ``ignore_index`` to TorchMetrics."""
@@ -111,6 +100,7 @@ class BinarySegmentationTask(Task):
         weight (float): Nonnegative loss weight. Defaults to ``1.0``.
     """
 
+    logit_mode: ClassVar[Literal["binary", "multiclass", "multilabel"] | None] = "binary"
     export_modes: ClassVar[tuple[str, ...]] = ("sigmoid", "raw")
     preview_kind: ClassVar[str | None] = "binary_segmentation"
 
@@ -130,33 +120,21 @@ class BinarySegmentationTask(Task):
     def default_loss(self) -> nn.Module:
         return BinaryCrossEntropyLoss(ignore_index=self.target_info.ignore_index)
 
-    def loss_kwargs(self) -> dict[str, Any]:
-        """Inject ``mode='binary'`` alongside standard target facts for SMP/custom losses."""
-        return {**super().loss_kwargs(), "mode": "binary"}
-
     def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted binary segmentation loss, validating shapes and guarding all-ignored masks."""
         logits, mask = self._prepare_batch(model_output, batch)
         if self.target_info.ignore_index is not None and not (mask != self.target_info.ignore_index).any():
-            self.require_loss()
-            return TaskResult(loss=(logits * 0.0).sum())
+            return self.zero_loss(logits)
         return self.apply_loss(logits, mask)
 
     def predict(self, output: Tensor) -> Tensor:
         """Convert single-channel spatial logits ``(B, 1, H, W)`` to FP32 foreground probabilities."""
         return output.float().sigmoid()
 
-    def _export_postprocess(self, mode: str) -> nn.Module | None:
+    def _resolve_export(self, mode: str) -> TaskExport:
         if mode == "sigmoid":
-            return Sigmoid()
-        return super()._export_postprocess(mode)
-
-    def _export_metadata(self, mode: str) -> dict[str, Any]:
-        del mode
-        meta: dict[str, Any] = {"semantics": "binary"}
-        if self.target_info.classes is not None:
-            meta["classes"] = list(self.target_info.classes)
-        return meta
+            return TaskExport(mode=mode, postprocess=Sigmoid(), metadata=self._default_export_metadata())
+        return super()._resolve_export(mode)
 
     def _metric_kwargs(self, *, view: str | None) -> dict[str, Any]:
         """Provide optional ``ignore_index`` without ``num_classes`` for binary TorchMetrics."""

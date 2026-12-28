@@ -22,7 +22,7 @@ from mlfw.core import (
 )
 from mlfw.losses import ArcFaceLoss
 from mlfw.tasks._export import L2Normalize
-from mlfw.tasks.base import MetricInputs, Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskExport, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -90,22 +90,19 @@ class MetricLearningTask(Task):
         embeddings, target = self._prepare_batch(model_output, batch)
         # Training prototypes do not cover unseen identities.
         if self.target_info.open_set and stage is not Stage.TRAIN:
-            self.require_loss()
-            return TaskResult(loss=(embeddings * 0.0).sum())
+            return self.zero_loss(embeddings)
         return self.apply_loss(embeddings, target)
 
     def predict(self, output: Tensor) -> Tensor:
         """Return unit-length L2-normalized embedding directions (float32-safe for fp16 inputs)."""
         return F.normalize(output.float(), dim=1).to(dtype=output.dtype)
 
-    def _export_postprocess(self, mode: str) -> nn.Module | None:
+    def _resolve_export(self, mode: str) -> TaskExport:
+        metadata = {"semantics": "embedding"}
         if mode == "normalize":
-            return L2Normalize(dim=-1)
-        return super()._export_postprocess(mode)
-
-    def _export_metadata(self, mode: str) -> dict[str, Any]:
-        del mode
-        return {"semantics": "embedding"}
+            return TaskExport(mode=mode, postprocess=L2Normalize(dim=-1), metadata=metadata)
+        resolved = super()._resolve_export(mode)
+        return TaskExport(mode=resolved.mode, postprocess=resolved.postprocess, metadata=metadata)
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None

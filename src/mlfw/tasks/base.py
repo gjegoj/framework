@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from torch import Tensor, nn
 
@@ -34,18 +34,29 @@ class MetricInputs:
     row_indices: Tensor | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class TaskExport:
+    """Resolved export mode, optional postprocessor module, and manifest metadata for one task."""
+
+    mode: str
+    postprocess: nn.Module | None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
 class Task(nn.Module, ABC):
     """Define the head output, training objective and predictions for one task.
 
     Implement ``output_info``, ``compute_loss`` and ``predict``. Use ``apply_loss`` inside ``compute_loss``
-    to check the scalar result and log composite terms. Metrics use ``predict`` by default.
+    to check the scalar result and log composite terms, and ``zero_loss`` when skipping a batch while
+    keeping the autograd graph intact. Metrics use ``predict`` by default.
     Override ``_metric_inputs`` to derive a target without an encoder, align shapes or filter examples.
     Use ``_metric_kwargs`` for metric parameters.
 
     The builder passes ``target_info`` and supplies ``weight`` when explicitly named in the constructor
     or factory. In Python, call ``set_loss()`` for the default or ``set_loss(module)`` before training.
-    To customize export behavior, declare ``export_modes`` (first entry is the default) and override
-    ``_export_postprocess`` and ``_export_metadata``.
+    Declare ``logit_mode`` for classification/segmentation tasks so losses, export metadata, and
+    distillation share one source of truth. To customize export behavior, declare ``export_modes``
+    (first entry is the default) and override ``_resolve_export``.
 
     Args:
         target_info (TargetInfo): Task name and metadata for the corresponding batch target, if present.
@@ -54,6 +65,9 @@ class Task(nn.Module, ABC):
 
     metric_views: ClassVar[tuple[str, ...]] = ()
     """Additional metric views selectable by name; omitting ``view`` uses the task default."""
+
+    logit_mode: ClassVar[Literal["binary", "multiclass", "multilabel"] | None] = None
+    """Optional logit semantics shared by loss construction, export metadata, and distillation."""
 
     export_modes: ClassVar[tuple[str, ...]] = ("predict", "raw")
     """Supported ``tasks.<name>.export`` modes; the first entry is the default."""
@@ -117,40 +131,32 @@ class Task(nn.Module, ABC):
             return ("predict", *modes)
         return modes
 
-    def resolve_export_mode(self, mode: str | None = None) -> str:
-        """Validate ``mode`` against ``allowed_export_modes()`` or return the default."""
+    def resolve_export(self, mode: str | None = None) -> TaskExport:
+        """Validate ``mode`` against ``allowed_export_modes()`` and return the resolved export bundle."""
         allowed = type(self).allowed_export_modes()
         resolved = allowed[0] if mode is None else mode
         if resolved not in allowed:
             raise ConfigError(
                 f"tasks.{self.name}.export: {type(self).__name__} supports {list(allowed)}, got {resolved!r}."
             )
-        return resolved
+        return self._resolve_export(resolved)
 
-    def export_postprocess(self, mode: str | None = None) -> nn.Module | None:
-        """Return an ``nn.Module`` postprocessor for ``mode``, or ``None`` for raw head outputs."""
-        resolved = self.resolve_export_mode(mode)
-        if resolved == "raw":
-            return None
-        if resolved == "predict":
-            return TaskPredict(self)
-        return self._export_postprocess(resolved)
-
-    def _export_postprocess(self, mode: str) -> nn.Module | None:
-        """Override to supply built-in postprocessors for custom declared ``export_modes``."""
-        raise ConfigError(f"tasks.{self.name}.export: {type(self).__name__} has no postprocessor for mode {mode!r}.")
-
-    def export_metadata(self, mode: str | None = None) -> dict[str, Any]:
-        """Return JSON-serializable manifest metadata describing the exported output for ``mode``."""
-        resolved = self.resolve_export_mode(mode)
-        return self._export_metadata(resolved)
-
-    def _export_metadata(self, mode: str) -> dict[str, Any]:
-        """Override to customize semantics or omit training-only metadata from ``model.json``."""
-        del mode
+    def _default_export_metadata(self) -> dict[str, Any]:
+        """Build default manifest metadata from ``logit_mode`` and fitted class names."""
+        metadata: dict[str, Any] = {}
+        if self.logit_mode is not None:
+            metadata["semantics"] = self.logit_mode
         if self.target_info.classes is not None:
-            return {"classes": list(self.target_info.classes)}
-        return {}
+            metadata["classes"] = list(self.target_info.classes)
+        return metadata
+
+    def _resolve_export(self, mode: str) -> TaskExport:
+        """Override to supply built-in postprocessors and manifest metadata for custom ``export_modes``."""
+        if mode == "raw":
+            return TaskExport(mode=mode, postprocess=None, metadata=self._default_export_metadata())
+        if mode == "predict":
+            return TaskExport(mode=mode, postprocess=TaskPredict(self), metadata=self._default_export_metadata())
+        raise ConfigError(f"tasks.{self.name}.export: {type(self).__name__} has no postprocessor for mode {mode!r}.")
 
     def default_loss(self) -> nn.Module:
         """Build a fresh default loss when the task has one."""
@@ -168,7 +174,14 @@ class Task(nn.Module, ABC):
             kwargs["ignore_index"] = self.target_info.ignore_index
         if self.target_info.num_classes is not None:
             kwargs["num_classes"] = self.target_info.num_classes
+        if self.logit_mode is not None:
+            kwargs["mode"] = self.logit_mode
         return kwargs
+
+    def zero_loss(self, output: Tensor) -> TaskResult:
+        """Return a zero loss preserving the computation graph for intentionally skipped batches."""
+        self.require_loss()
+        return TaskResult(loss=(output * 0.0).sum())
 
     def apply_loss(self, *inputs: Tensor | None) -> TaskResult:
         """Run the configured loss and return its scalar value and any unweighted component logs."""
@@ -224,7 +237,11 @@ class Task(nn.Module, ABC):
 
     def validate_metric_view(self, view: str | None) -> None:
         """Check that the task can supply a metric target and supports the requested view."""
-        if not self.target_info.has_target and type(self)._metric_inputs is Task._metric_inputs:
+        if (
+            not self.target_info.has_target
+            and type(self)._metric_inputs is Task._metric_inputs
+            and type(self).metric_inputs is Task.metric_inputs
+        ):
             raise ConfigError(f"{self._context}: metrics require a target_encoder or an override of _metric_inputs().")
         if view is None or view in self.metric_views:
             return

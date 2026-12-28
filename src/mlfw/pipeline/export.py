@@ -96,15 +96,14 @@ def resolve_task_export(
 ) -> tuple[str, nn.Module | None, dict[str, Any]]:
     """Resolve export mode, postprocessing module, and manifest metadata for ``task``."""
     outputs_cosines = bool(getattr(head, "outputs_cosines", False))
-    if requested is None and outputs_cosines and "raw" in type(task).allowed_export_modes():
-        mode = "raw"
-    else:
-        mode = task.resolve_export_mode(requested)
-    postprocessor = task.export_postprocess(mode)
-    metadata = task.export_metadata(mode)
-    if outputs_cosines and mode == "raw":
+    requested_mode = (
+        "raw" if requested is None and outputs_cosines and "raw" in type(task).allowed_export_modes() else requested
+    )
+    resolved = task.resolve_export(requested_mode)
+    metadata = resolved.metadata
+    if outputs_cosines and resolved.mode == "raw":
         metadata = {**metadata, "cosines": True}
-    return mode, postprocessor, metadata
+    return resolved.mode, resolved.postprocess, metadata
 
 
 def select_eval_dataset(datasets: Mapping[str, TableDataset], *, warn_on_train: bool = False) -> TableDataset:
