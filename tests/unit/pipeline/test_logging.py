@@ -8,10 +8,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 from rich.console import Console
+from rich.table import Table
 
 from mlfw.config import RunConfig
 from mlfw.core import ConfigError
-from mlfw.pipeline import configure_logging, reset_logging
+from mlfw.pipeline import configure_logging, log_renderable, reset_logging
 
 
 def test_configure_logging_writes_to_file_without_duplicating_on_reconfigure(tmp_path: Path) -> None:
@@ -135,3 +136,54 @@ def test_run_config_log_level_validation() -> None:
 
     with pytest.raises(ValidationError):
         RunConfig.model_validate({"log_level": "INVALID"})
+
+
+def test_log_renderable_writes_rich_to_console_and_plain_text_to_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = io.StringIO()
+    console = Console(file=buffer, width=120, no_color=True)
+    monkeypatch.setattr("mlfw.pipeline.logging.get_console", lambda: console)
+    log_file = tmp_path / "run.log"
+    table = Table(title="Demo")
+    table.add_column("Metric")
+    table.add_column("Value")
+    table.add_row("loss", "0.5000")
+
+    try:
+        configure_logging("INFO", log_file=log_file)
+        log_renderable(logging.getLogger("mlfw.demo"), table, "Summary:")
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+    finally:
+        reset_logging()
+
+    console_out = buffer.getvalue()
+    file_out = log_file.read_text(encoding="utf-8")
+    assert "Demo" in console_out and "0.5000" in console_out
+    assert "[INFO][mlfw.demo] - Summary:" in file_out
+    assert "Demo" in file_out and "0.5000" in file_out
+    assert "\x1b[" not in file_out
+
+
+def test_log_renderable_is_suppressed_on_non_zero_rank(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lightning.pytorch.utilities.rank_zero import rank_zero_only
+
+    buffer = io.StringIO()
+    console = Console(file=buffer, width=120, no_color=True)
+    monkeypatch.setattr("mlfw.pipeline.logging.get_console", lambda: console)
+    monkeypatch.setattr(rank_zero_only, "rank", 1)
+    table = Table(title="Hidden")
+
+    try:
+        configure_logging("INFO", log_file=tmp_path / "run.log")
+        log_renderable(logging.getLogger("mlfw.demo"), table, "Summary:")
+    finally:
+        reset_logging()
+
+    assert buffer.getvalue() == ""
+    assert not (tmp_path / "run.log").exists()

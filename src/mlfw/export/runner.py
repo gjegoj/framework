@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -210,7 +210,7 @@ def _build_manifest(
 
 
 @contextmanager
-def _export_context(graph: DeployableModel) -> Iterator[None]:
+def _export_context(graph: DeployableModel) -> Generator[None, None, None]:
     """Run export in CPU eval mode and restore caller device and training flags."""
     tensor: Tensor | None = next(graph.parameters(), None)
     if tensor is None:

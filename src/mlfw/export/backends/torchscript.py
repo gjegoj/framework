@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, ClassVar, cast
@@ -18,7 +18,7 @@ from mlfw.export.registry import export_registry
 
 
 @contextmanager
-def _suppress_jit_deprecation() -> Iterator[None]:
+def _suppress_jit_deprecation() -> Generator[None, None, None]:
     """Silence PyTorch's `torch.jit` authoring deprecation warnings when TorchScript was explicitly requested."""
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r"`torch\.jit\.", category=DeprecationWarning)

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+import shlex
+import sys
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -36,7 +38,14 @@ from mlfw.pipeline.build import (
     validate_test,
 )
 from mlfw.pipeline.export import EXPORT_DIRNAME, EXPORT_STEM, export_assembled_model
-from mlfw.pipeline.logging import configure_logging, global_rank, log_file_only, reset_logging
+from mlfw.pipeline.logging import (
+    configure_logging,
+    global_rank,
+    log_renderable,
+    render_config_panel,
+    render_export_table,
+    reset_logging,
+)
 from mlfw.training import TrackerLogger
 
 log = logging.getLogger(__name__)
@@ -60,13 +69,19 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
         trainer = _build_trainer(config, built.callbacks, loggers)
 
         with _tracking_session(config, loggers):
+            if sys.argv and sys.argv[0]:
+                command = shlex.join((Path(sys.argv[0]).name or sys.argv[0], *sys.argv[1:]))
+                log.info("Command: %s", command)
             _persist_resolved_config(config, loggers)
             trainer.fit(built.training_module, datamodule=built.data, ckpt_path=config.run.resume)
             metrics = _extract_scalar_metrics(trainer.callback_metrics)
             best_checkpoint = _best_checkpoint_path(built.callbacks)
             if config.run.test:
                 metrics.update(_evaluate_test_split(trainer, built, best_checkpoint))
-            _record_run_outputs(metrics, best_checkpoint, loggers)
+            if best_checkpoint is not None:
+                log.info("Best checkpoint: %s", best_checkpoint)
+                for logger in loggers:
+                    logger.log_artifact(best_checkpoint, kind=ArtifactKind.CHECKPOINT)
             exported = _run_post_fit_export(config, built, loggers, best_checkpoint)
             return RunResult(
                 run_dir=config.run.output_dir,
@@ -178,7 +193,7 @@ def _build_trainer(
 
 
 @contextmanager
-def _tracking_session(config: ExperimentConfig, loggers: Sequence[TrackerLogger]) -> Iterator[None]:
+def _tracking_session(config: ExperimentConfig, loggers: Sequence[TrackerLogger]) -> Generator[None, None, None]:
     """Own one session across fit and test, including partially started destinations."""
     if not loggers or global_rank() != 0:
         yield
@@ -232,7 +247,7 @@ def _persist_resolved_config(config: ExperimentConfig, loggers: Sequence[Tracker
     config.run.output_dir.mkdir(parents=True, exist_ok=True)
     config_path = config.run.output_dir / "config.yaml"
     config_path.write_text(rendered_config, encoding="utf-8")
-    log_file_only(log, f"Resolved config:\n{rendered_config.rstrip()}")
+    log_renderable(log, render_config_panel(rendered_config), "Resolved config:")
     for logger in loggers:
         logger.log_artifact(config_path, kind=ArtifactKind.CONFIG)
 
@@ -273,21 +288,6 @@ def _extract_scalar_metrics(raw_metrics: Mapping[str, Any]) -> dict[str, float]:
     }
 
 
-def _record_run_outputs(
-    metrics: Mapping[str, float],
-    best_checkpoint: Path | None,
-    loggers: Sequence[TrackerLogger],
-) -> None:
-    if metrics:
-        summary = "\n".join(f"  {name}: {value:.6f}" for name, value in sorted(metrics.items()))
-        log_file_only(log, f"Final metrics:\n{summary}")
-    if best_checkpoint is None:
-        return
-    log.info("Best checkpoint: %s", best_checkpoint)
-    for logger in loggers:
-        logger.log_artifact(best_checkpoint, kind=ArtifactKind.CHECKPOINT)
-
-
 def _run_post_fit_export(
     config: ExperimentConfig,
     built: BuiltExperiment,
@@ -298,6 +298,7 @@ def _run_post_fit_export(
         return {}
     destination = _export_destination(config)
     manifest = _export_built(config, built, destination=destination, checkpoint=best_checkpoint)
+    log_renderable(log, render_export_table(manifest), "Exported:")
     _upload_export_artifacts(loggers, destination, manifest)
     export_dir = destination.parent
     return {record.name: export_dir / record.file for record in manifest.artifacts}

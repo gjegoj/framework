@@ -290,18 +290,15 @@ def test_cli_list_and_inspect_export_and_task_modes() -> None:
     assert "softmax (default), raw" in inspected_task.stdout
 
 
-def test_cli_train_prints_export_table_when_exports_present(
+def test_cli_export_prints_export_table(
     isolated_cli: typer.Typer,
     write_yaml: Callable[[str, str], Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mlfw.core import RunResult
     from mlfw.export import ArtifactRecord, ExportManifest, InputRecord, OutputRecord
     from mlfw.export.verify import Parity
 
-    run_dir = tmp_path / "run"
-    export_dir = run_dir / "export"
     manifest = ExportManifest(
         inputs=(InputRecord(name="image", shape=(3, 16, 16), dtype="float32"),),
         outputs=(OutputRecord(name="y", mode="softmax", shape=(2,), dtype="float32"),),
@@ -316,29 +313,28 @@ def test_cli_train_prints_export_table_when_exports_present(
             ),
         ),
     )
-    manifest.save(export_dir / "model.json")
     exp_path = write_yaml(
-        "train_export.yaml",
-        f"""
-run: {{ name: train-export, output_dir: {run_dir} }}
+        "export_ok.yaml",
+        """
+run: { name: export-ok }
 data:
-  source: {{ _target_: table, path: train.csv }}
-  split: {{ _target_: random }}
-  inputs: {{ image: {{ _target_: image, column: path }} }}
-model: {{ _target_: timm, name: resnet18 }}
+  source: { _target_: table, path: train.csv }
+  split: { _target_: random }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, name: resnet18 }
 tasks:
   y:
     _target_: classification
-    target_encoder: {{ _target_: label, column: label, classes: [cat, dog] }}
+    target_encoder: { _target_: label, column: label, classes: [cat, dog] }
 training:
-  optimizer: {{ _target_: AdamW, lr: 0.001 }}
+  optimizer: { _target_: AdamW, lr: 0.001 }
 """,
     )
-    monkeypatch.setattr(
-        "mlfw.cli.run_experiment",
-        lambda config, catalog=None: RunResult(run_dir=run_dir, exported={"onnx": export_dir / "model.onnx"}),
+    monkeypatch.setattr("mlfw.cli.export_checkpoint", lambda *args, **kwargs: manifest)
+    res = runner.invoke(
+        isolated_cli,
+        ["export", "--checkpoint", str(tmp_path / "best.ckpt"), "--config", str(exp_path)],
     )
-    res = runner.invoke(isolated_cli, ["train", str(exp_path)])
     assert res.exit_code == 0, res.output
     assert "Exported" in res.output
     assert "Tol. used" in res.output

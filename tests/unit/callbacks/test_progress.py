@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import io
+import logging
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import lightning
 import pytest
 import torch
+from lightning.pytorch.trainer.states import TrainerFn
+from rich.console import Console
+from rich.table import Table
 
 from mlfw.callbacks import MetricsProgressBar
 from mlfw.callbacks.progress import MetricHistory, render_metrics_table
 from mlfw.core import ConfigError, Stage
+from mlfw.pipeline import configure_logging, reset_logging
 
 
 def test_metric_history_tracks_directions_deltas_best_and_loss_terms() -> None:
@@ -132,3 +139,123 @@ def test_metrics_progress_bar_observes_at_stage_boundaries_and_keeps_refresh_rea
     bar_all._trainer = t
     bar_all.on_validation_end(t, m)
     assert (Stage.VAL, "cls/per_class_acc_0") in bar_all.history.current
+
+
+def test_metrics_progress_bar_prints_table_once_per_epoch_and_at_eval_boundaries() -> None:
+    class _RecordingConsole:
+        def __init__(self) -> None:
+            self.tables: list[Table] = []
+
+        def print(self, obj: object) -> None:
+            assert isinstance(obj, Table)
+            self.tables.append(obj)
+
+    bar = MetricsProgressBar()
+    console = _RecordingConsole()
+    bar._console = cast(Console, console)
+    pl_module = SimpleNamespace(metric_directions=lambda: {"cls/acc": True}, class_metric_keys=set)
+    trainer = SimpleNamespace(
+        sanity_checking=True,
+        current_epoch=0,
+        max_epochs=2,
+        max_steps=-1,
+        num_training_batches=2,
+        state=SimpleNamespace(fn=TrainerFn.FITTING),
+        lightning_module=pl_module,
+        callback_metrics={
+            "train/loss": torch.tensor(0.9),
+            "val/loss": torch.tensor(0.5),
+            "val/cls/acc": torch.tensor(0.9),
+            "test/loss": torch.tensor(0.4),
+        },
+    )
+    t = cast(lightning.Trainer, trainer)
+    m = cast(lightning.LightningModule, pl_module)
+    bar._trainer = t
+
+    # Sanity checks and bar refreshes emit no tables.
+    bar.on_validation_end(t, m)
+    bar.refresh()
+    assert not console.tables
+
+    # During fit, validation hides the train bar, records val without printing; epoch start prints Train + Val once.
+    updates: list[tuple[object, bool | None]] = []
+    fake_progress = SimpleNamespace(
+        console=console,
+        update=lambda task_id, **kwargs: updates.append((task_id, kwargs.get("visible"))),
+        reset=lambda *args, **kwargs: None,
+        refresh=lambda: None,
+    )
+    trainer.sanity_checking = False
+    bar.progress = fake_progress  # type: ignore[assignment]
+    bar.train_progress_bar_id = 7  # type: ignore[assignment]
+    bar.on_validation_start(t, m)
+    assert updates == [(7, False)]
+    bar.progress = None
+    bar.train_progress_bar_id = None
+    bar.on_validation_end(t, m)
+    assert not console.tables
+    trainer.current_epoch = 1
+    bar.on_train_epoch_start(t, m)
+    assert len(console.tables) == 1
+    assert [col.header for col in console.tables[0].columns] == ["Metric", "Train", "Best (train)", "Val", "Best (val)"]
+
+    # Final epoch prints on train end (Lightning increments current_epoch before calling on_train_end).
+    trainer.current_epoch = 2
+    bar.on_train_end(t, m)
+    assert len(console.tables) == 2
+    bar.on_test_end(t, m)
+    assert len(console.tables) == 3
+    assert "Test" in [col.header for col in console.tables[2].columns]
+
+    # Standalone validation prints once.
+    trainer.state.fn = TrainerFn.VALIDATING
+    bar.on_validation_end(t, m)
+    assert len(console.tables) == 4
+
+    # Disabled bar prints nothing.
+    bar.disable()
+    bar.on_train_end(t, m)
+    bar.on_test_end(t, m)
+    bar.on_validation_end(t, m)
+    assert len(console.tables) == 4
+
+
+def test_metrics_progress_bar_routes_table_through_unified_logger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = io.StringIO()
+    console = Console(file=buffer, width=120, no_color=True)
+    monkeypatch.setattr("mlfw.pipeline.logging.get_console", lambda: console)
+    log_file = tmp_path / "run.log"
+    bar = MetricsProgressBar()
+    pl_module = SimpleNamespace(metric_directions=lambda: {"cls/acc": True}, class_metric_keys=set)
+    trainer = SimpleNamespace(
+        sanity_checking=False,
+        current_epoch=1,
+        max_epochs=2,
+        max_steps=-1,
+        num_training_batches=2,
+        state=SimpleNamespace(fn=TrainerFn.FITTING),
+        lightning_module=pl_module,
+        callback_metrics={"train/loss": torch.tensor(0.9), "val/cls/acc": torch.tensor(0.8)},
+    )
+    t = cast(lightning.Trainer, trainer)
+    m = cast(lightning.LightningModule, pl_module)
+    bar._trainer = t
+
+    try:
+        configure_logging("INFO", log_file=log_file)
+        bar.on_validation_end(t, m)
+        bar.on_train_epoch_start(t, m)
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+    finally:
+        reset_logging()
+
+    file_out = log_file.read_text(encoding="utf-8")
+    console_out = buffer.getvalue()
+    assert "cls/acc" in console_out and "0.8000" in console_out
+    assert "cls/acc" in file_out and "0.8000" in file_out
+    assert "\x1b[" not in file_out

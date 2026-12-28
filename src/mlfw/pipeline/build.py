@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 
 from mlfw.config import ExperimentConfig, instantiate, validate_experiment_components
 from mlfw.core import Category, ComponentCatalog, ConfigError, ExperimentTracker, Stage
-from mlfw.data import PreparedData, TableDataset, collate_batch
+from mlfw.data import PreparedData, collate_batch
 from mlfw.data.registry import TARGET_PARAMS
 from mlfw.export import Exporter
 from mlfw.models import Adapter, Model, load_weights
@@ -307,7 +307,7 @@ def build_export(config: ExperimentConfig, *, catalog: ComponentCatalog | None =
         config,
         catalog,
         available_inputs=prepared.info.inputs,
-        example_inputs=lambda: _probe_inputs_from_datasets(prepared.datasets),
+        example_inputs=lambda: collate_batch([select_eval_dataset(prepared.datasets)[0]]).inputs,
         task_outputs=task_outputs,
         grouping=grouping,
         load_initial_weights=False,
@@ -382,7 +382,3 @@ def _build_trackers(config: ExperimentConfig, catalog: ComponentCatalog) -> dict
             raise ConfigError(f"tracking.{name} must build an ExperimentTracker, got {type(tracker).__name__}.")
         trackers[name] = tracker
     return trackers
-
-
-def _probe_inputs_from_datasets(datasets: Mapping[str, TableDataset]) -> Mapping[str, Any]:
-    return collate_batch([select_eval_dataset(datasets)[0]]).inputs

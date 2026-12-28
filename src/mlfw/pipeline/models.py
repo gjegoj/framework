@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -197,7 +197,7 @@ def _plan_heads(
 
 
 @contextmanager
-def probe_mode(model: Model) -> Iterator[None]:
+def probe_mode(model: Model) -> Generator[None, None, None]:
     """Inspect example outputs without gradients or updates to running statistics."""
     modes = {module: module.training for module in model.modules()}
     try:

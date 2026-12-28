@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any, override
 
 import lightning
 from lightning.pytorch.callbacks import RichProgressBar
-from rich.console import Group, RenderableType
+from lightning.pytorch.trainer.states import TrainerFn
 from rich.table import Table
 from rich.text import Text
 
 from mlfw.callbacks.registry import callback_registry
 from mlfw.core import ConfigError, Stage, normalize_input_names
 
-_STAGES = frozenset(Stage)
+log = logging.getLogger(__name__)
+
 _COLUMNS: tuple[tuple[Stage, bool], ...] = (
     (Stage.TRAIN, False),
     (Stage.TRAIN, True),
@@ -32,7 +34,7 @@ _MISSING = Text("—", style="dim")
 
 def _parse_stage_key(logged: str) -> tuple[Stage, str] | None:
     stage_name, separator, series = logged.partition("/")
-    if not separator or not series or stage_name not in _STAGES:
+    if not separator or not series or stage_name not in Stage:
         return None
     return Stage(stage_name), series
 
@@ -147,7 +149,11 @@ def render_metrics_table(history: MetricHistory, *, header_style: str = _DEFAULT
 
 @callback_registry.register("progress")
 class MetricsProgressBar(RichProgressBar):
-    """Lightning ``RichProgressBar`` with a live per-stage metrics table rendered beneath the bar.
+    """Lightning ``RichProgressBar`` that prints a per-stage metrics table once per completed epoch.
+
+    The progress bar itself stays single-line during training; the table is emitted once per
+    completed epoch and after test or standalone validation so non-interactive logs (such as
+    ClearML Console) stay compact.
 
     Args:
         metric_filters (str | Sequence[str] | None): Optional substring filter(s); only metrics whose
@@ -196,48 +202,53 @@ class MetricsProgressBar(RichProgressBar):
         del trainer, pl_module
         return {}
 
-    @override
-    def _init_progress(self, trainer: lightning.Trainer) -> None:
-        super()._init_progress(trainer)
-        if self.progress is not None:
-            self.progress.live._get_renderable = self._renderable
-
-    def _renderable(self) -> RenderableType:
-        assert self.progress is not None
-        bar = self.progress.get_renderable()
+    def _print_table(self) -> None:
+        if self.is_disabled:
+            return
         table = render_metrics_table(self._history, header_style=self._header_style)
-        return bar if table is None else Group(bar, table)
+        if table is None:
+            return
+        if any(getattr(handler, "supports_renderable", False) for handler in logging.getLogger().handlers):
+            log.info("", extra={"renderable": table})
+            return
+        console = self.progress.console if self.progress is not None else self._console
+        if console is not None:
+            console.print(table)
 
     @override
     def on_train_epoch_start(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule) -> None:
         # TrainingModule publishes train epoch metrics after ordinary callbacks' on_train_epoch_end.
         if trainer.current_epoch > 0:
             self._observe_stage(trainer, pl_module, Stage.TRAIN)
+            self._print_table()
         super().on_train_epoch_start(trainer, pl_module)
+
+    @override
+    def on_validation_start(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule) -> None:
+        super().on_validation_start(trainer, pl_module)
+        if self.is_enabled and self.progress is not None and self.train_progress_bar_id is not None:
+            # Keep the live display single-line during validation so non-interactive logs do not repeat the train bar.
+            self.progress.update(self.train_progress_bar_id, visible=False)
 
     @override
     def on_validation_end(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule) -> None:
         if not trainer.sanity_checking:
             self._observe_stage(trainer, pl_module, Stage.VAL)
         super().on_validation_end(trainer, pl_module)
-        self.refresh()
+        if not trainer.sanity_checking and trainer.state.fn != TrainerFn.FITTING:
+            self._print_table()
 
     @override
     def on_train_end(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule) -> None:
         self._observe_stage(trainer, pl_module, Stage.TRAIN)
         super().on_train_end(trainer, pl_module)
-        self.refresh(hard=True)
+        self._print_table()
 
     @override
     def on_test_end(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule) -> None:
         self._observe_stage(trainer, pl_module, Stage.TEST)
         super().on_test_end(trainer, pl_module)
-        self.refresh(hard=True)
-
-    @override
-    def teardown(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule, stage: str) -> None:
-        self.refresh(hard=True)
-        super().teardown(trainer, pl_module, stage)
+        self._print_table()
 
     def _observe_stage(
         self,

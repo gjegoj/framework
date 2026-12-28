@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -168,7 +168,7 @@ def _validate_eval_targets(frames: Mapping[str, pd.DataFrame], targets: Mapping[
 
 
 @contextmanager
-def _encoder_context(stage: str, role: str, name: str) -> Iterator[None]:
+def _encoder_context(stage: str, role: str, name: str) -> Generator[None, None, None]:
     try:
         yield
     except (ConfigError, DataError) as exc:

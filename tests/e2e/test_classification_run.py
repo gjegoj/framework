@@ -55,8 +55,8 @@ def test_cli_train_runs_same_config_and_installed_command_is_available(
     assert result.exit_code == 0, result.output
     assert "best.ckpt" in result.output
     run_log = (config_path.parent / "output" / "run.log").read_text(encoding="utf-8")
-    assert "Final metrics:" in run_log
-    assert "train/loss:" in run_log
+    assert "Resolved config:" in run_log
+    assert "Final metrics:" not in run_log
 
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
@@ -317,3 +317,7 @@ def test_classification_run_with_metrics_progress_bar_auto_enables_and_hides_per
     assert not any("label_smoothing" in series for _, series in history.current)
     assert result.metrics["schedule/shade/label_smoothing"] == pytest.approx(0.0)
     assert math.isfinite(result.metrics["test/loss"])
+    run_log = (result.run_dir / "run.log").read_text(encoding="utf-8")
+    assert "Metric" in run_log
+    assert "shade/accuracy" in run_log
+    assert "\x1b[" not in run_log

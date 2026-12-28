@@ -188,7 +188,7 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 
 ## 2026-12-24
 
-### Log CLI Launch Command
+### Log CLI Launch Command (DONE)
 - **Why:** Recording the exact shell command used to start a run (and optionally working directory) makes experiments easier to reproduce and audit alongside `run.log` and remote tracker runs.
 - **What's needed:** Log `shlex.join(sys.argv)` (and optional `cwd`) on rank 0 in `run_experiment` so it lands in `run.log` (and ClearML Console via captured streams), and optionally expose it in ClearML task metadata without polluting `ExperimentConfig` or saved `config.yaml`.
 

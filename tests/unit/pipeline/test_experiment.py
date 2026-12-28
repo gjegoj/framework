@@ -62,7 +62,13 @@ def test_checkpoint_uses_independent_binary_thresholds_after_sanity_validation(t
     assert checkpoint_state["best_model_score"].item() == 0.5
 
 
-def test_run_without_test_split_or_checkpoint_does_not_require_best_checkpoint(tmp_path: Path) -> None:
+def test_run_without_test_split_or_checkpoint_does_not_require_best_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["/venv/bin/mlfw", "train", "cfg.yaml"])
     config = make_config(tmp_path)
     result = run_experiment(config)
 
@@ -79,9 +85,10 @@ def test_run_without_test_split_or_checkpoint_does_not_require_best_checkpoint(t
     assert reloaded.run.name == config.run.name
 
     run_log = (result.run_dir / "run.log").read_text(encoding="utf-8")
+    assert "Command: mlfw train cfg.yaml" in run_log
     assert "Resolved config:" in run_log
-    assert "Final metrics:" in run_log
-    assert "train/loss:" in run_log
+    assert "project: default" in run_log
+    assert "Final metrics:" not in run_log
 
 
 def test_run_with_test_split_uses_fitted_weights_when_checkpoint_saves_nothing(tmp_path: Path) -> None:

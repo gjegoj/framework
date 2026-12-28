@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import re
 import warnings
@@ -9,17 +10,21 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from lightning.pytorch.utilities.rank_zero import rank_zero_only
 from rich import get_console
+from rich.console import Console, RenderableType
 from rich.highlighter import NullHighlighter
 from rich.logging import RichHandler
 from rich.markup import escape
+from rich.panel import Panel
 from rich.style import Style
-from rich.syntax import ANSISyntaxTheme
+from rich.syntax import ANSISyntaxTheme, Syntax
+from rich.table import Table
 
 from mlfw.core import ConfigError
+from mlfw.export import ExportManifest
 
 
 class Palette(StrEnum):
@@ -44,6 +49,7 @@ YAML_THEME = ANSISyntaxTheme(
 
 _LOG_FORMAT = "[%(asctime)s][%(levelname)s][%(name)s] - %(message)s"
 _DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+_PLAIN_RENDER_WIDTH = 120
 _DEFAULT_NOISY_LOGGERS: tuple[str, ...] = ("PIL", "urllib3", "matplotlib")
 _CAPTURED_LOGGERS: tuple[str, ...] = ("lightning", "lightning.fabric", "lightning.pytorch")
 _LEVEL_STYLES: dict[int, str] = {
@@ -64,7 +70,6 @@ _TOKEN_HIGHLIGHT_RE = re.compile(
 @dataclass(slots=True)
 class _LoggingState:
     handlers: list[logging.Handler] = field(default_factory=list)
-    file_handler: logging.FileHandler | None = None
     saved_loggers: dict[str, tuple[list[logging.Handler], bool]] = field(default_factory=dict)
     saved_formatwarning: Any = None
 
@@ -109,8 +114,48 @@ class _ConsoleFormatter(logging.Formatter):
         )
 
 
+def render_config_panel(yaml_text: str) -> Panel:
+    """Build the styled YAML configuration panel for console and ``run.log`` output."""
+    return Panel(
+        Syntax(
+            yaml_text,
+            "yaml",
+            theme=YAML_THEME,
+            background_color="default",
+            word_wrap=True,
+        ),
+        title="Run",
+        border_style=Palette.MUTED,
+        expand=False,
+    )
+
+
+def render_export_table(manifest: ExportManifest) -> Table:
+    """Build a compact Rich summary table of exported artifacts and verification parity."""
+    table = Table(title="Exported", border_style=Palette.MUTED)
+    table.add_column("Target", style=Palette.ACCENT)
+    table.add_column("File", style=Palette.SUCCESS)
+    table.add_column("Sidecars")
+    table.add_column("Batches", justify="right")
+    table.add_column("Max diff", justify="right")
+    table.add_column("Tol. used", justify="right")
+
+    for record in manifest.artifacts:
+        sidecars = ", ".join(record.sidecars) or "-"
+        if record.parity is None:
+            batches, max_diff, tolerance = "unverified", "-", "-"
+        else:
+            batches = ", ".join(str(size) for size in record.parity.batches)
+            max_diff = f"{record.parity.max_diff:.2e}"
+            tolerance = f"{record.parity.allowance_used:.1%}"
+        table.add_row(record.name, record.file, sidecars, batches, max_diff, tolerance)
+    return table
+
+
 class _ConsoleHandler(RichHandler):
     """Follows ``rich.get_console()`` dynamically so logs never collide with Lightning's ``RichProgressBar``."""
+
+    supports_renderable: ClassVar[bool] = True
 
     def __init__(self) -> None:
         super().__init__(
@@ -123,8 +168,28 @@ class _ConsoleHandler(RichHandler):
         )
 
     def emit(self, record: logging.LogRecord) -> None:
+        renderable = getattr(record, "renderable", None)
+        if renderable is not None:
+            get_console().print(renderable)
+            return
         self.console = get_console()
         super().emit(record)
+
+
+class _FileFormatter(logging.Formatter):
+    """Format standard log records and render attached Rich objects as plain UTF-8 text."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        renderable = getattr(record, "renderable", None)
+        if renderable is None:
+            return super().format(record)
+        timestamp = self.formatTime(record, self.datefmt)
+        prefix = f"[{timestamp}][{record.levelname}][{record.name}]"
+        header = record.getMessage()
+        buffer = io.StringIO()
+        Console(file=buffer, no_color=True, width=_PLAIN_RENDER_WIDTH, force_terminal=False).print(renderable)
+        rendered = buffer.getvalue().rstrip("\n")
+        return f"{prefix} - {header}\n{rendered}" if header else f"{prefix}\n{rendered}"
 
 
 def _compact_formatwarning(
@@ -151,12 +216,15 @@ def _attach_handler(
     _STATE.handlers.append(handler)
 
 
-def log_file_only(logger: logging.Logger, message: str, *, level: int = logging.INFO) -> None:
-    """Write a formatted log entry to ``run.log`` only (avoiding duplicate console prints)."""
-    if _STATE.file_handler is None or global_rank() != 0:
-        return
-    record = logger.makeRecord(logger.name, level, "", 0, message, (), None)
-    _STATE.file_handler.handle(record)
+def log_renderable(
+    logger: logging.Logger,
+    renderable: RenderableType,
+    message: str = "",
+    *,
+    level: int = logging.INFO,
+) -> None:
+    """Emit a Rich renderable through the unified console and ``run.log`` logging handlers."""
+    logger.log(level, message, extra={"renderable": renderable})
 
 
 def reset_logging() -> None:
@@ -167,7 +235,6 @@ def reset_logging() -> None:
             root.removeHandler(handler)
         handler.close()
     _STATE.handlers.clear()
-    _STATE.file_handler = None
 
     for name, (handlers, propagate) in _STATE.saved_loggers.items():
         logger = logging.getLogger(name)
@@ -202,8 +269,7 @@ def configure_logging(
     if log_file is not None and global_rank() == 0:
         log_file.parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
-        _attach_handler(root, file_handler, resolved_level, logging.Formatter(_LOG_FORMAT, datefmt=_DATE_FORMAT))
-        _STATE.file_handler = file_handler
+        _attach_handler(root, file_handler, resolved_level, _FileFormatter(_LOG_FORMAT, datefmt=_DATE_FORMAT))
 
     for name in _CAPTURED_LOGGERS:
         logger = logging.getLogger(name)

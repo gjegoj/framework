@@ -53,11 +53,18 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return task_class
 
 
-def test_task_init_start_and_finish_are_independent(sdk: Mock) -> None:
+def test_task_init_start_and_finish_are_independent(sdk: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
     from mlfw.tracking import ClearMLTracker
 
+    monkeypatch.setattr(sys, "argv", ["/venv/bin/mlfw", "train", "configs/classification.yaml"])
     tracker = ClearMLTracker("colors", "trial", tags=["resnet"])
-    config = {"training": {"optimizer": {"lr": 0.1}}, "transforms": {"train": {"steps": [{"_target_": "ToTensorV2"}]}}}
+    expected = {
+        "training": {"optimizer": {"lr": 0.1}},
+        "transforms": {"train": {"steps": [{"_target_": "ToTensorV2"}]}},
+    }
+    config = {**expected, "distillation": None, "export": {}}
     for failed in [False, True]:
         task = sdk.init.return_value
         tracker.start(config)
@@ -73,7 +80,8 @@ def test_task_init_start_and_finish_are_independent(sdk: Mock) -> None:
             auto_connect_streams=True,
         )
         task.get_logger.assert_called_once_with()
-        task.set_parameters_as_dict.assert_called_once_with(config)
+        task.set_parameters_as_dict.assert_called_once_with(expected)
+        task.set_user_properties.assert_called_once_with(command="mlfw train configs/classification.yaml")
         sdk.get_task.assert_called_once_with(task_id="task-id")
         tracker.finish(failed=failed)
         tracker.finish(failed=failed)
@@ -360,7 +368,7 @@ def test_clearml_log_artifact_respects_flags_sidecars_and_upload_failures(tmp_pa
     tracker.log_artifact(cfg, kind="config")
     tracker.log_artifact(ckpt, kind="checkpoint")
     tracker.log_artifact(onnx_file, sidecars=(sidecar,), kind="export")
-    task.connect_configuration.assert_called_once_with(cfg, name="config.yaml", ignore_remote_overrides=True)
+    task.connect_configuration.assert_called_once_with(cfg, name="config.yaml")
     assert task.upload_artifact.call_args_list == [
         call(name="config.yaml", artifact_object=cfg, wait_on_upload=True),
         call(name="model.onnx", artifact_object=onnx_file, wait_on_upload=True),

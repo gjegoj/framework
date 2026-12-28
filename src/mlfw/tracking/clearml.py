@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
+import shlex
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -108,7 +110,9 @@ class ClearMLTracker(ExperimentTracker):
             init_kwargs["output_uri"] = self.output_uri
         task: Task = Task.init(**init_kwargs)
         self._task = task
-        task.set_parameters_as_dict(dict(config))
+        parameters = {key: value for key, value in config.items() if value is not None and value != {}}
+        if parameters:
+            task.set_parameters_as_dict(parameters)
         if not Task.is_offline():
             # ClearML edits parameters with raise_on_errors=False and updates the local cache regardless.
             expected = task.get_parameters()
@@ -117,6 +121,9 @@ class ClearMLTracker(ExperimentTracker):
                 stored = remote.get_parameters()
                 if not stored or not expected.items() <= stored.items():
                     raise FrameworkError(f"ClearML configuration verification failed for task {task.id}.")
+        if sys.argv and sys.argv[0]:
+            command = shlex.join((Path(sys.argv[0]).name or sys.argv[0], *sys.argv[1:]))
+            task.set_user_properties(command=command)
         task.get_logger()
         log.info("ClearML task %s: %s", task.id, task.get_output_log_web_page())
 
@@ -194,7 +201,7 @@ class ClearMLTracker(ExperimentTracker):
 
         task = self._active_task
         if kind == ArtifactKind.CONFIG:
-            task.connect_configuration(path, name=path.name, ignore_remote_overrides=True)
+            task.connect_configuration(path, name=path.name)
         for file_path in (path, *sidecars):
             if not task.upload_artifact(name=file_path.name, artifact_object=file_path, wait_on_upload=True):
                 raise FrameworkError(f"ClearML task {task.id} declined upload of '{file_path.name}'.")

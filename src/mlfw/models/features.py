@@ -1,6 +1,6 @@
 """Forward-scoped PyTorch hooks for named intermediate activations."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial
@@ -45,7 +45,7 @@ class FeatureHooks:
         active[1][alias] = output.clone()
 
     @contextmanager
-    def collect(self) -> Iterator[dict[str, Tensor]]:
+    def collect(self) -> Generator[dict[str, Tensor], None, None]:
         values: dict[str, Tensor] = {}
         token = _active.set((self, values))
         try:

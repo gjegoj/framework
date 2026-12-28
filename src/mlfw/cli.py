@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
@@ -12,22 +12,19 @@ import typer
 from rich import get_console
 from rich.console import Console
 from rich.markup import escape
-from rich.panel import Panel
-from rich.syntax import Syntax
 from rich.table import Table
 
 from mlfw.config import ExperimentConfig, TaskConfig, format_config_yaml, inspect_callable, load_config
 from mlfw.core import Category, ComponentCatalog, FrameworkError, RegistryError
 from mlfw.pipeline import (
     FRAMEWORK_KWARGS,
-    YAML_THEME,
-    ExportManifest,
     Palette,
     evaluate_checkpoint,
     export_checkpoint,
-    export_manifest_path,
     global_rank,
     load_builtin_packages,
+    render_config_panel,
+    render_export_table,
     run_experiment,
     scheduler_param_sources,
     validate_experiment,
@@ -35,29 +32,12 @@ from mlfw.pipeline import (
 
 
 @contextmanager
-def _exit_on_error(console: Console) -> Iterator[None]:
+def _exit_on_error(console: Console) -> Generator[None, None, None]:
     try:
         yield
     except FrameworkError as exc:
         console.print(f"[{Palette.ERROR}]{exc.label}:[/{Palette.ERROR}] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
-
-
-def _show_config(experiment_config: ExperimentConfig, console: Console) -> None:
-    console.print(
-        Panel(
-            Syntax(
-                format_config_yaml(experiment_config),
-                "yaml",
-                theme=YAML_THEME,
-                background_color="default",
-                word_wrap=True,
-            ),
-            title="Run",
-            border_style=Palette.MUTED,
-            expand=False,
-        ),
-    )
 
 
 def _resolve_catalog(catalog: ComponentCatalog | None) -> ComponentCatalog:
@@ -132,28 +112,6 @@ def _render_component_inspect(catalog: ComponentCatalog, category: str, name: st
             console.print(f"[{Palette.ACCENT}]Export modes:[/{Palette.ACCENT}] {formatted}")
 
 
-def _render_export_table(manifest: ExportManifest) -> Table:
-    """Build a compact Rich summary table of exported artifacts and verification parity."""
-    table = Table(title="Exported", border_style=Palette.MUTED)
-    table.add_column("Target", style=Palette.ACCENT)
-    table.add_column("File", style=Palette.SUCCESS)
-    table.add_column("Sidecars")
-    table.add_column("Batches", justify="right")
-    table.add_column("Max diff", justify="right")
-    table.add_column("Tol. used", justify="right")
-
-    for record in manifest.artifacts:
-        sidecars = ", ".join(record.sidecars) or "-"
-        if record.parity is None:
-            batches, max_diff, tolerance = "unverified", "-", "-"
-        else:
-            batches = ", ".join(str(size) for size in record.parity.batches)
-            max_diff = f"{record.parity.max_diff:.2e}"
-            tolerance = f"{record.parity.allowance_used:.1%}"
-        table.add_row(record.name, record.file, sidecars, batches, max_diff, tolerance)
-    return table
-
-
 def _render_metrics_table(metrics: Mapping[str, float]) -> Table:
     """Build a compact Rich table of scalar evaluation metrics."""
     table = Table(title="Test Metrics", border_style=Palette.MUTED)
@@ -174,12 +132,6 @@ def _write_schema(output: Path | None) -> None:
     typer.echo(payload)
 
 
-def _print_train_exports(run_dir: Path, console: Console) -> None:
-    manifest_path = export_manifest_path(run_dir)
-    if manifest_path.is_file():
-        console.print(_render_export_table(ExportManifest.load(manifest_path)))
-
-
 def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
     """Build the `mlfw` Typer CLI using an explicit catalog (or bootstrapped global default)."""
     cli = typer.Typer(name="mlfw", help="ML Framework v3 CLI", no_args_is_help=True)
@@ -196,7 +148,7 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
             validate_experiment(experiment_config, catalog=catalog)
 
         console.print(f"[{Palette.SUCCESS}]Configuration and constructor signatures are valid.[/{Palette.SUCCESS}]")
-        _show_config(experiment_config, console)
+        console.print(render_config_panel(format_config_yaml(experiment_config)))
 
     @cli.command(name="list")
     def list_components(
@@ -233,11 +185,7 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
         console = get_console()
         with _exit_on_error(console):
             experiment_config = load_config(config, overrides=overrides)
-            if global_rank() == 0:
-                _show_config(experiment_config, console)
-            result = run_experiment(experiment_config, catalog=catalog)
-            if global_rank() == 0 and result.exported:
-                _print_train_exports(result.run_dir, console)
+            run_experiment(experiment_config, catalog=catalog)
 
     @cli.command()
     def test(
@@ -277,7 +225,7 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
                 output_dir=output_dir,
                 catalog=catalog,
             )
-            console.print(_render_export_table(manifest))
+            console.print(render_export_table(manifest))
 
     return cli
 
