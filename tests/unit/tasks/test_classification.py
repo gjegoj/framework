@@ -53,9 +53,9 @@ def test_multiclass_metrics_receive_probabilities_independent_of_batch_size(task
             batch = Batch(inputs={}, size=batch_size, targets={"label": target.float() if view == "bins" else target})
             pair = task.metric_inputs(ModelOutput({"label": output}), batch, Stage.VAL, view=view)
             assert pair is not None
-            torch.testing.assert_close(pair[0], output.float().softmax(dim=1))
-            torch.testing.assert_close(pair[1], target)
-            auc.update(*pair)
+            torch.testing.assert_close(pair.preds, output.float().softmax(dim=1))
+            torch.testing.assert_close(pair.target, target)
+            auc.update(pair.preds, pair.target)
         assert auc.compute().item() == 1.0
 
 
@@ -206,8 +206,9 @@ def test_classification_task_metric_inputs_handles_soft_targets_and_predict() ->
         Stage.TRAIN,
     )
     assert pair is not None
-    torch.testing.assert_close(pair[0], logits[:2].softmax(dim=1), rtol=0, atol=0)
-    assert pair[1].tolist() == [2, 0]
+    torch.testing.assert_close(pair.preds, logits[:2].softmax(dim=1), rtol=0, atol=0)
+    assert pair.target.tolist() == [2, 0]
+    assert pair.row_indices is not None and pair.row_indices.tolist() == [0, 1]
 
     # All-zeroed soft batch skips metric update cleanly.
     all_zero = Batch(inputs={}, size=3, targets={"breed": torch.zeros(3, 3)})
@@ -303,7 +304,7 @@ def test_binary_metrics_threshold_probabilities_without_truncation(shape: tuple[
     batch = Batch({}, size=3, targets={"defect": torch.tensor([0.8, 0.2, 0.5]).reshape(shape)})
     pair = task.metric_inputs(ModelOutput({"defect": torch.zeros(3, 1)}), batch, Stage.VAL)
     assert pair is not None
-    torch.testing.assert_close(pair[1], torch.tensor([1, 0, 1]))
+    torch.testing.assert_close(pair.target, torch.tensor([1, 0, 1]))
 
 
 def test_binary_classification_rejects_two_columns_of_hard_labels() -> None:
@@ -341,7 +342,7 @@ def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
         ModelOutput(outputs={"defect": logits}), Batch(inputs={}, size=3, targets={"defect": targets}), Stage.VAL
     )
     assert pair is not None
-    metric.update(*pair)
+    metric.update(pair.preds, pair.target)
     assert metric.compute().item() == 1.0
 
     # MixUp 2-column soft targets with zeroed ignore row.
@@ -350,8 +351,9 @@ def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
         ModelOutput(outputs={"defect": logits}), Batch(inputs={}, size=3, targets={"defect": soft}), Stage.TRAIN
     )
     assert soft_pair is not None
-    assert soft_pair[0].shape == (2,)
-    assert soft_pair[1].tolist() == [1, 0]
+    assert soft_pair.preds.shape == (2,)
+    assert soft_pair.target.tolist() == [1, 0]
+    assert soft_pair.row_indices is not None and soft_pair.row_indices.tolist() == [0, 1]
     assert torch.allclose(task.predict(logits), logits.sigmoid())
 
     # Logits inside [0, 1] (0.2, 0.3 -> sigmoid > 0.5) must still classify as positive 1, not as probs < 0.5.
@@ -363,7 +365,7 @@ def test_binary_classification_task_contracts_mixup_and_torchmetrics() -> None:
     )
     assert small_pair is not None
     acc_small = BinaryAccuracy(**task.metric_kwargs())
-    acc_small.update(*small_pair)
+    acc_small.update(small_pair.preds, small_pair.target)
     assert acc_small.compute().item() == 1.0
 
     # Raw torch.nn.BCEWithLogitsLoss is rejected directly and inside CompositeLoss.
@@ -420,7 +422,7 @@ def test_multilabel_task_contracts_soft_targets_and_torchmetrics() -> None:
         ModelOutput(outputs={"tags": logits}), Batch(inputs={}, size=2, targets={"tags": soft}), Stage.TRAIN
     )
     assert pair is not None
-    metric.update(*pair)
+    metric.update(pair.preds, pair.target)
     assert metric.compute().item() == 1.0
     assert torch.allclose(task.predict(logits), logits.sigmoid())
 
@@ -432,7 +434,7 @@ def test_multilabel_task_contracts_soft_targets_and_torchmetrics() -> None:
     )
     assert small_ml_pair is not None
     small_ml_metric = MultilabelAccuracy(**task.metric_kwargs())
-    small_ml_metric.update(*small_ml_pair)
+    small_ml_metric.update(small_ml_pair.preds, small_ml_pair.target)
     assert small_ml_metric.compute().item() == 1.0
 
     with pytest.raises(ConfigError, match="at least 1 label"):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from functools import partial
 from typing import Any, cast
@@ -21,6 +22,8 @@ from mlfw.training.optimization import (
     build_parameter_groups,
     training_duration,
 )
+
+log = logging.getLogger(__name__)
 
 
 class TrainingModule(lightning.LightningModule):
@@ -89,6 +92,7 @@ class TrainingModule(lightning.LightningModule):
         log_kwargs: Mapping[str, Any],
     ) -> Tensor | None:
         metrics = self.metrics[stage]
+        source_groups = metrics.group_batch_sources(batch)
         total: Tensor | None = None
         for name, module in self.tasks.items():
             task = cast(Task, module)
@@ -101,7 +105,7 @@ class TrainingModule(lightning.LightningModule):
                 key = f"{stage}/{name}/{log_name}"
                 metrics.record_log_key(key)
                 self.log(key, value, **log_kwargs)
-            metrics.update(name, task, model_output, batch)
+            metrics.update(name, task, model_output, batch, source_groups=source_groups)
         return total
 
     def training_step(self, batch: Batch, batch_idx: int) -> Tensor:
@@ -152,6 +156,19 @@ class TrainingModule(lightning.LightningModule):
     def on_validation_epoch_end(self) -> None:
         self._log_epoch_metrics(Stage.VAL)
 
+    def on_test_start(self) -> None:
+        datamodule = getattr(self._trainer, "datamodule", None) if self._trainer is not None else None
+        get_sources = getattr(datamodule, "split_sources", None)
+        sources = tuple(get_sources(Stage.TEST)) if callable(get_sources) else ()
+        if len(sources) > 1 and self._trainer is not None and self._trainer.world_size > 1:
+            log.warning(
+                "Disabling per-source test metrics under distributed evaluation (world_size=%d); "
+                "overall test metrics remain active.",
+                self._trainer.world_size,
+            )
+            sources = ()
+        self.metrics[Stage.TEST].set_sources(sources)
+
     def on_test_epoch_end(self) -> None:
         self._log_epoch_metrics(Stage.TEST)
 
@@ -162,6 +179,13 @@ class TrainingModule(lightning.LightningModule):
     def class_metric_keys(self) -> set[str]:
         """Return logged keys expanded from per-class metrics across stages."""
         return {key for stage_metrics in self.metrics.values() for key in stage_metrics.class_metric_keys()}
+
+    def hidden_metric_keys(self, *, show_per_class: bool = False) -> set[str]:
+        """Return logged keys hidden from headline tables and summaries."""
+        hidden = self.metrics[Stage.TEST].source_metric_keys()
+        if not show_per_class:
+            hidden |= self.class_metric_keys()
+        return hidden
 
     def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         # Lightning skips callback on_save_checkpoint hooks when save_weights_only=True;

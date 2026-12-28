@@ -13,13 +13,14 @@ from rich import get_console
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from mlfw.config import ExperimentConfig, TaskConfig, format_config_yaml, inspect_callable, load_config
 from mlfw.core import Category, ComponentCatalog, FrameworkError, RegistryError
 from mlfw.pipeline import (
     FRAMEWORK_KWARGS,
     Palette,
-    evaluate_checkpoint,
+    evaluate_checkpoint_report,
     export_checkpoint,
     global_rank,
     is_exception_logged,
@@ -128,8 +129,29 @@ def _render_metrics_table(metrics: Mapping[str, float]) -> Table:
     table.add_column("Metric", style=Palette.ACCENT)
     table.add_column("Value", style=Palette.SUCCESS, justify="right")
     for name, value in sorted(metrics.items()):
-        table.add_row(name, f"{value:.6f}")
+        table.add_row(Text(name), f"{value:.6f}")
     return table
+
+
+def _run_cli_test(
+    console: Console,
+    experiment_config: ExperimentConfig,
+    *,
+    checkpoint: Path,
+    catalog: ComponentCatalog | None,
+) -> None:
+    metrics, source_table, source_keys = evaluate_checkpoint_report(
+        experiment_config,
+        checkpoint=checkpoint,
+        catalog=catalog,
+        emit_table=False,
+    )
+    if global_rank() == 0:
+        headline = {key: value for key, value in metrics.items() if key not in source_keys}
+        if headline:
+            console.print(_render_metrics_table(headline))
+        if source_table is not None:
+            console.print(source_table)
 
 
 def _write_schema(output: Path | None) -> None:
@@ -207,9 +229,7 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
         console = get_console()
         with _exit_on_error(console):
             experiment_config = load_config(config, overrides=overrides)
-            metrics = evaluate_checkpoint(experiment_config, checkpoint=checkpoint, catalog=catalog)
-            if global_rank() == 0 and metrics:
-                console.print(_render_metrics_table(metrics))
+            _run_cli_test(console, experiment_config, checkpoint=checkpoint, catalog=catalog)
 
     @cli.command()
     def export(

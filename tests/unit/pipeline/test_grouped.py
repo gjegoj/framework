@@ -37,7 +37,7 @@ from mlfw.losses import InfoNCELoss, NTXentLoss, RankNetLoss, TripletMarginLoss
 from mlfw.models import ImageModel
 from mlfw.pipeline import load_builtin_packages
 from mlfw.pipeline.build import build_experiment
-from mlfw.tasks import ContrastiveTask, RankingTask, Task, TaskResult
+from mlfw.tasks import ContrastiveTask, MetricInputs, RankingTask, Task, TaskResult
 from unit.tasks.test_contrastive import PairMSE
 from unit.tasks.test_ranking import OrderedMarginLoss
 
@@ -309,9 +309,9 @@ def test_metrics_without_an_encoder_require_a_task_supplied_reference(tmp_path: 
     class ZeroReferenceTask(EnergyTask):
         def _metric_inputs(
             self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-        ) -> tuple[Tensor, Tensor]:
+        ) -> MetricInputs:
             scores = self._require_output(model_output, batch)
-            return scores, torch.zeros_like(scores)
+            return MetricInputs(scores, torch.zeros_like(scores))
 
     catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.TASKS).register("energy")(ZeroReferenceTask if derive_target else EnergyTask)

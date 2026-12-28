@@ -10,7 +10,7 @@ from torch import Tensor, nn
 from mlfw.core import Batch, ConfigError, DataError, Layout, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.losses import ContrastiveLoss
 from mlfw.tasks._export import L2Normalize
-from mlfw.tasks.base import Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -83,7 +83,7 @@ class ContrastiveTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Contrastive tasks monitor loss directly."""
         return None
 

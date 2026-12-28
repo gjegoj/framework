@@ -174,7 +174,11 @@ class ExperimentTracker(ABC):
 
     @abstractmethod
     def log_scalar(self, key: str, value: float, *, step: int, class_series: tuple[str, str] | None = None) -> None:
-        """Record the original key, optionally paired with its unindexed metric path and class name."""
+        """Record the original key, optionally paired with a ``(chart_title, series_name)`` route.
+
+        Used to group expanded per-class scalars under a class name or per-source test scalars
+        under ``test/<source>`` on the overall metric chart.
+        """
 
     @abstractmethod
     def log_curve(self, title: str, series: str, curve: Curve, *, step: int) -> None:

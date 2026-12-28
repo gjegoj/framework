@@ -259,3 +259,42 @@ def test_metrics_progress_bar_routes_table_through_unified_logger(
     assert "cls/acc" in console_out and "0.8000" in console_out
     assert "cls/acc" in file_out and "0.8000" in file_out
     assert "\x1b[" not in file_out
+
+
+@pytest.mark.parametrize("show_per_class", [False, True])
+def test_metrics_progress_bar_hides_source_keys_regardless_of_show_per_class(show_per_class: bool) -> None:
+    def hidden_metric_keys(*, show_per_class: bool = False) -> set[str]:
+        hidden = {"test/source/clinic/cls/acc", "test/source/web/cls/acc"}
+        if not show_per_class:
+            hidden.add("test/cls/per_class_acc_0")
+        return hidden
+
+    bar = MetricsProgressBar(show_per_class=show_per_class)
+    pl_module = SimpleNamespace(
+        metric_directions=lambda: {"cls/acc": True},
+        hidden_metric_keys=hidden_metric_keys,
+    )
+    trainer = SimpleNamespace(
+        sanity_checking=False,
+        current_epoch=0,
+        max_epochs=1,
+        max_steps=-1,
+        num_training_batches=1,
+        state=SimpleNamespace(fn=TrainerFn.TESTING),
+        lightning_module=pl_module,
+        callback_metrics={
+            "test/cls/acc": torch.tensor(0.9),
+            "test/cls/per_class_acc_0": torch.tensor(0.8),
+            "test/source/clinic/cls/acc": torch.tensor(0.85),
+            "test/source/web/cls/acc": torch.tensor(0.95),
+        },
+    )
+    t = cast(lightning.Trainer, trainer)
+    m = cast(lightning.LightningModule, pl_module)
+    bar._trainer = t
+    bar.on_test_end(t, m)
+
+    assert (Stage.TEST, "cls/acc") in bar.history.current
+    assert (Stage.TEST, "source/clinic/cls/acc") not in bar.history.current
+    assert (Stage.TEST, "source/web/cls/acc") not in bar.history.current
+    assert ((Stage.TEST, "cls/per_class_acc_0") in bar.history.current) is show_per_class

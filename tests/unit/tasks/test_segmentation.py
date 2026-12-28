@@ -154,7 +154,7 @@ def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None
     iou = BinaryJaccardIndex(**task.metric_kwargs())
     pair = task.metric_inputs(output, batch, Stage.VAL)
     assert pair is not None
-    iou.update(*pair)
+    iou.update(pair.preds, pair.target)
     assert iou.compute().item() == 1.0
     assert torch.allclose(task.predict(logits), logits.sigmoid())
 
@@ -174,7 +174,7 @@ def test_binary_segmentation_task_contracts_composite_and_torchmetrics() -> None
     )
     assert small_pair is not None
     small_iou = BinaryJaccardIndex(**task.metric_kwargs())
-    small_iou.update(*small_pair)
+    small_iou.update(small_pair.preds, small_pair.target)
     assert small_iou.compute().item() == 1.0
 
     with pytest.raises(ConfigError, match="_target_: bce"):

@@ -3,7 +3,7 @@
 from mlfw.export import ExportManifest
 from mlfw.pipeline.bootstrap import load_builtin_packages
 from mlfw.pipeline.build import FRAMEWORK_KWARGS, validate_experiment, validate_export
-from mlfw.pipeline.experiment import evaluate_checkpoint, export_checkpoint, run_experiment
+from mlfw.pipeline.experiment import evaluate_checkpoint, evaluate_checkpoint_report, export_checkpoint, run_experiment
 from mlfw.pipeline.export import export_manifest_path, resolve_task_export
 from mlfw.pipeline.logging import (
     YAML_THEME,
@@ -26,6 +26,7 @@ __all__ = [
     "Palette",
     "configure_logging",
     "evaluate_checkpoint",
+    "evaluate_checkpoint_report",
     "export_checkpoint",
     "export_manifest_path",
     "global_rank",

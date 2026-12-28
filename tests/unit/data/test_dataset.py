@@ -207,3 +207,13 @@ def test_table_dataset_loads_aux_for_transforms_and_drops_before_batch(tmp_path:
     batch = collate_batch([sample])
     assert set(batch.inputs) == {"image"}
     assert set(batch.targets) == {"seg"}
+
+
+def test_table_dataset_auto_includes_source_column_in_meta() -> None:
+    from mlfw.data.sources import SOURCE_COLUMN
+
+    frame = pd.DataFrame({"caption": ["a", "b", "c"], SOURCE_COLUMN: ["web", "clinic", "web"]})
+    dataset = TableDataset(frame, inputs={"caption": TextEncoder("caption")}, targets={})
+    assert dataset.source_names == ("web", "clinic")
+    batch = collate_batch([dataset[i] for i in range(len(dataset))])
+    assert batch.meta[SOURCE_COLUMN] == ["web", "clinic", "web"]

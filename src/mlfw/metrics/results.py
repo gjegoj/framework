@@ -10,7 +10,7 @@ from torch import Tensor
 from torchmetrics import Metric
 from torchmetrics import classification as tm
 
-from mlfw.core import ConfigError, Curve, Matrix
+from mlfw.core import ConfigError, Curve, DataError, Matrix
 
 log = logging.getLogger(__name__)
 
@@ -22,30 +22,52 @@ class MetricResults:
         self._used = reserved.copy()
         self.scalars: dict[str, Tensor | float] = {}
         self.class_series: dict[str, tuple[str, str]] = {}
+        self.source_series: dict[str, tuple[str, str]] = {}
         self._curves: list[tuple[str, str, Curve]] = []
         self._matrices: list[tuple[str, Matrix]] = []
         self.first_chart: str | None = None
+
+    @property
+    def scalar_series(self) -> dict[str, tuple[str, str]]:
+        """Combined ``(chart_title, series_name)`` routes for expanded class and per-source scalars."""
+        return {**self.class_series, **self.source_series}
 
     def _reserve(self, key: str) -> None:
         if key in self._used:
             raise ConfigError(f"Duplicate logged metric key '{key}'.")
         self._used.add(key)
 
-    def collect(self, path: str, metric: Metric, *, classes: tuple[str, ...] | None) -> None:
-        """Compute and expand one named metric, keeping each vector index available to checkpoint monitors."""
+    def _add_scalars(
+        self,
+        path: str,
+        entries: Mapping[str | None, Any],
+        *,
+        series_title: str | None = None,
+        series_name: str | None = None,
+    ) -> list[tuple[str, str]]:
+        added: list[tuple[str, str]] = []
+        for name, value in entries.items():
+            key = f"{path}/{name}" if name else path
+            self._reserve(key)
+            self.scalars[key] = value
+            if series_title is not None and series_name is not None:
+                title = f"{series_title}/{name}" if name else series_title
+                self.source_series[key] = (title, series_name)
+                added.append((key, title))
+        return added
+
+    def collect(self, path: str, metric: Metric, *, classes: tuple[str, ...] | None) -> bool:
+        """Compute and expand one named metric; return ``True`` when scalar output(s) were recorded."""
         raw = metric.compute()
         result = convert_native_plot(metric, raw, classes)
         if isinstance(result, Tensor) and result.ndim == 1:
             self._add_vector(path, result, class_series_names(metric, result, classes))
-            return
+            return False
 
         entries = _named_entries(path, result)
         if all(_is_scalar(value) for value in entries.values()):
-            for name, value in entries.items():
-                key = f"{path}/{name}" if name else path
-                self._reserve(key)
-                self.scalars[key] = value
-            return
+            self._add_scalars(path, entries)
+            return True
 
         if all(isinstance(value, Curve) for value in entries.values()):
             self._reserve(path)
@@ -67,6 +89,30 @@ class MetricResults:
             )
         if self.first_chart is None:
             self.first_chart = f"Metric '{path}' ({_describe(raw)})"
+        return False
+
+    def collect_scalars(
+        self,
+        path: str,
+        metric: Metric,
+        *,
+        series_title: str,
+        series_name: str,
+    ) -> list[tuple[str, str]]:
+        """Compute one per-source metric and return ``(logged_key, metric_path)`` pairs for scalar outputs."""
+        if is_native_plot(metric):
+            return []
+        try:
+            raw = metric.compute()
+        except DataError as exc:
+            log.warning("Skipping per-source metric '%s': %s", path, exc)
+            return []
+        if isinstance(raw, Tensor) and raw.ndim != 0:
+            return []
+        entries = _named_entries(path, raw)
+        if not all(_is_scalar(value) for value in entries.values()):
+            return []
+        return self._add_scalars(path, entries, series_title=series_title, series_name=series_name)
 
     def _add_vector(self, path: str, result: Tensor, names: tuple[str, ...] | None) -> None:
         if not _real_tensor(result, 1):

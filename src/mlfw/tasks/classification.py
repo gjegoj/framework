@@ -21,7 +21,7 @@ from mlfw.core import (
 )
 from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, validate_supervised_loss
 from mlfw.tasks._export import Sigmoid, Softmax
-from mlfw.tasks.base import Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -91,15 +91,18 @@ class ClassificationTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Convert soft MixUp/CutMix/Mosaic targets to hard class indices and skip zeroed ignore rows."""
+        del stage, view
         logits, target = self._prepare_batch(model_output, batch)
+        row_indices: Tensor | None = None
         if target.is_floating_point():
-            valid = target.sum(dim=1) > 0.0
-            if not valid.any():
+            valid_indices = (target.sum(dim=1) > 0.0).nonzero(as_tuple=False).squeeze(1)
+            if valid_indices.numel() == 0:
                 return None
-            logits, target = logits[valid], target[valid].argmax(dim=1)
-        return self.predict(logits), target
+            row_indices = valid_indices if valid_indices.numel() < len(batch) else None
+            logits, target = logits[valid_indices], target[valid_indices].argmax(dim=1)
+        return MetricInputs(self.predict(logits), target, row_indices=row_indices)
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
         logits = self._require_output(model_output, batch)
@@ -183,20 +186,23 @@ class BinaryClassificationTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Threshold soft labels at 0.5. Integer labels retain ignore_index, zeroed MixUp rows are skipped."""
+        del stage, view
         logits, target = self._prepare_batch(model_output, batch)
         probabilities = self.predict(logits).squeeze(1)
+        row_indices: Tensor | None = None
         if target.ndim == 2 and target.shape[1] == 2:
-            valid = target.sum(dim=1) > 0.0
-            if not valid.any():
+            valid_indices = (target.sum(dim=1) > 0.0).nonzero(as_tuple=False).squeeze(1)
+            if valid_indices.numel() == 0:
                 return None
-            probabilities, target = probabilities[valid], target[valid, 1]
+            row_indices = valid_indices if valid_indices.numel() < len(batch) else None
+            probabilities, target = probabilities[valid_indices], target[valid_indices, 1]
         elif target.ndim == 2:
             target = target.squeeze(1)
         if target.is_floating_point():
             target = target >= 0.5
-        return probabilities, target.long()
+        return MetricInputs(probabilities, target.long(), row_indices=row_indices)
 
     def _validate_loss(self, loss: nn.Module) -> None:
         validate_supervised_loss(loss, context=self._context, binary=True)
@@ -284,10 +290,10 @@ class MultilabelTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Threshold float multi-hot or soft MixUp targets to integer ``{0, 1}`` for TorchMetrics."""
         logits, target = self._prepare_batch(model_output, batch)
-        return self.predict(logits), (target >= 0.5).long()
+        return MetricInputs(self.predict(logits), (target >= 0.5).long())
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
         logits = self._require_output(model_output, batch)

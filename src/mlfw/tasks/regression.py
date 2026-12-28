@@ -21,7 +21,7 @@ from mlfw.core import (
 )
 from mlfw.losses import BinnedRegressionLoss, HLGaussLoss, as_bin_centers, expected_bin_value, iter_loss_terms
 from mlfw.tasks._export import BinnedExpected, BinnedSoftmax
-from mlfw.tasks.base import Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -67,9 +67,9 @@ class RegressionTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Return shape-aligned ``(predictions, targets)`` for regression metrics."""
-        return self._prepare_batch(model_output, batch, for_metrics=True)
+        return MetricInputs(*self._prepare_batch(model_output, batch, for_metrics=True))
 
     def _prepare_batch(
         self, model_output: ModelOutput, batch: Batch, *, for_metrics: bool = False
@@ -173,20 +173,26 @@ class BinnedRegressionTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Return decoded values vs. exact targets, or bin probabilities vs. the nearest bin."""
+        del stage
         output, target = self._prepare_batch(model_output, batch)
 
         if view == "bins":
             logits = output.reshape(-1, self.num_bins)
             centers = self.bin_centers.to(device=target.device, dtype=torch.float32)
             nearest_bins = (centers - target.reshape(-1, 1)).abs().argmin(dim=1)
-            return logits.softmax(dim=1, dtype=torch.float32), nearest_bins
+            row_indices = (
+                torch.arange(len(batch), device=target.device).repeat_interleave(self.num_outputs)
+                if self.num_outputs > 1
+                else None
+            )
+            return MetricInputs(logits.softmax(dim=1, dtype=torch.float32), nearest_bins, row_indices=row_indices)
 
         predictions = self.predict(output)
         if self.num_outputs == 1:
-            return predictions.squeeze(1), target.squeeze(1)
-        return predictions, target
+            return MetricInputs(predictions.squeeze(1), target.squeeze(1))
+        return MetricInputs(predictions, target)
 
     def _validate_loss(self, loss: nn.Module) -> None:
         expected_centers = self.bin_centers.cpu()

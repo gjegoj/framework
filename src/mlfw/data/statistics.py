@@ -99,14 +99,7 @@ def collect_dataset_statistics(prepared: PreparedData, *, include_masks: bool = 
 
 
 def _discover_sources(datasets: Mapping[str, TableDataset]) -> list[str]:
-    seen: dict[str, None] = {}
-    for dataset in datasets.values():
-        raw_sources = dataset.columns.get(SOURCE_COLUMN)
-        if raw_sources is None:
-            continue
-        for item in raw_sources:
-            seen[str(item)] = None
-    return list(seen)
+    return list(dict.fromkeys(src for dataset in datasets.values() for src in dataset.source_names))
 
 
 def _split_row_sources(dataset: TableDataset) -> tuple[str, ...] | None:

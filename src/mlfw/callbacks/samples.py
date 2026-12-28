@@ -153,6 +153,7 @@ class SampleGrid(Callback):
 
         self._image_input: str | None = None
         self._source_resolvers: dict[Stage, Callable[[int], str | None]] = {}
+        self._source_meta_key: str | None = None
         self._normalizations: dict[Stage, ImageNormalization] = {}
         self._tasks: tuple[TaskPreview, ...] = ()
         self._skipped_tasks: tuple[str, ...] = ()
@@ -191,6 +192,7 @@ class SampleGrid(Callback):
         *,
         image_input: str | None,
         source_resolvers: Mapping[Stage, Callable[[int], str | None]] | None = None,
+        source_meta_key: str | None = None,
         normalizations: Mapping[Stage, ImageNormalization] | None = None,
         tasks: Sequence[TaskPreview] = (),
         skipped_tasks: Sequence[str] = (),
@@ -200,6 +202,7 @@ class SampleGrid(Callback):
         """Wire resolved dataset metadata and task previews from the pipeline."""
         self._image_input = image_input
         self._source_resolvers = dict(source_resolvers or {})
+        self._source_meta_key = source_meta_key
         self._normalizations = dict(normalizations or {})
         self._tasks = tuple(tasks)
         self._skipped_tasks = tuple(skipped_tasks)
@@ -344,14 +347,15 @@ class SampleGrid(Callback):
         if not images:
             return
         count = len(images)
-        sources = _extract_sources(batch, self._source_resolvers.get(stage), count)
+        image_locations = _extract_sources(batch, self._source_resolvers.get(stage), count)
         dataset = _build_dataset(
             name=f"{self._title} · {stage}",
             images=images,
-            sources=sources,
+            image_locations=image_locations,
             batch=batch,
             predictions=predictions,
             tasks=self._tasks,
+            source_meta_key=self._source_meta_key,
         )
         page_html = render_html(
             dataset,
@@ -520,8 +524,8 @@ def _extract_sources(
 ) -> list[str | None]:
     if source_resolver is None:
         return [None] * count
-    indices = batch.meta.get("index")
-    if not isinstance(indices, Sequence) or isinstance(indices, (str, bytes)):
+    indices = _batch_meta_sequence(batch.meta, "index")
+    if indices is None:
         return [None] * count
     resolved: list[str | None] = []
     for pos in range(count):
@@ -533,25 +537,26 @@ def _extract_sources(
     return resolved
 
 
-def _build_dataset(
-    *,
-    name: str,
-    images: Sequence[np.ndarray],
-    sources: Sequence[str | None],
-    batch: Batch,
-    predictions: Mapping[str, _CapturedTask],
+def _batch_meta_sequence(meta: Mapping[str, Any], key: str | None) -> Sequence[Any] | None:
+    if key is None:
+        return None
+    values = meta.get(key)
+    return values if isinstance(values, Sequence) and not isinstance(values, (str, bytes)) else None
+
+
+def _build_schema_and_targets(
     tasks: Sequence[TaskPreview],
-) -> Dataset:
-    count = len(images)
+    predictions: Mapping[str, _CapturedTask],
+    batch: Batch,
+    count: int,
+) -> tuple[dict[str, FieldSchema], dict[str, np.ndarray]]:
     schema: dict[str, FieldSchema] = {}
     prepared_targets: dict[str, np.ndarray] = {}
-
     for task in tasks:
         if task.name not in predictions:
             continue
         if task.has_target and task.name in batch.targets:
             prepared_targets[task.name] = batch.targets[task.name][:count].detach().cpu().numpy()
-
         if task.kind == "regression":
             if task.has_target:
                 schema[f"{task.name}/gt"] = FieldSchema(group=task.name)
@@ -564,14 +569,31 @@ def _build_dataset(
                     palette_key=task.name,
                 )
             schema[f"{task.name}/pred"] = FieldSchema(classes=task.classes, group=task.name, palette_key=task.name)
+    return schema, prepared_targets
 
-    indices = batch.meta.get("index")
-    valid_indices = indices if isinstance(indices, Sequence) and not isinstance(indices, str) else None
+
+def _build_dataset(
+    *,
+    name: str,
+    images: Sequence[np.ndarray],
+    image_locations: Sequence[str | None],
+    batch: Batch,
+    predictions: Mapping[str, _CapturedTask],
+    tasks: Sequence[TaskPreview],
+    source_meta_key: str | None = None,
+) -> Dataset:
+    count = len(images)
+    schema, prepared_targets = _build_schema_and_targets(tasks, predictions, batch, count)
+
+    valid_indices = _batch_meta_sequence(batch.meta, "index")
+    source_names = _batch_meta_sequence(batch.meta, source_meta_key)
     samples: list[Sample] = []
     for i in range(count):
         sample_id = f"#{valid_indices[i]}" if valid_indices is not None and i < len(valid_indices) else f"#{i + 1}"
         fields: dict[str, Label] = {}
         metadata: dict[str, Scalar] = {}
+        if source_names is not None and i < len(source_names):
+            metadata["source"] = str(source_names[i])
         tags: dict[str, None] = {}
 
         for task in tasks:
@@ -591,7 +613,7 @@ def _build_dataset(
         samples.append(
             Sample(
                 id=sample_id,
-                image=Image(pixels=images[i], source=sources[i]),
+                image=Image(pixels=images[i], source=image_locations[i]),
                 fields=fields,
                 metadata=metadata,
                 tags=tuple(tags),

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import re
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -23,6 +24,7 @@ from rich.panel import Panel
 from rich.style import Style
 from rich.syntax import ANSISyntaxTheme, Syntax
 from rich.table import Table
+from rich.text import Text
 from rich.traceback import Traceback
 
 from mlfw.core import ConfigError, FrameworkError
@@ -152,6 +154,44 @@ def render_export_table(manifest: ExportManifest) -> Table:
             max_diff = f"{record.parity.max_diff:.2e}"
             tolerance = f"{record.parity.allowance_used:.1%}"
         table.add_row(record.name, record.file, sidecars, batches, max_diff, tolerance)
+    return table
+
+
+def render_test_by_source_table(
+    metrics: Mapping[str, float],
+    sources: Sequence[str],
+    source_entries: Mapping[str, tuple[str, str]],
+) -> Table | None:
+    """Build a compact Rich table comparing overall and per-source test scalar metrics."""
+    rows: dict[str, dict[str, float]] = {}
+    for key, (src, metric_path) in source_entries.items():
+        if key in metrics:
+            rows.setdefault(metric_path, {})[src] = metrics[key]
+    if not rows:
+        return None
+
+    table = Table(
+        title="Test by source",
+        show_header=True,
+        header_style=f"bold {Palette.ACCENT}",
+        border_style=Palette.MUTED,
+    )
+    table.add_column("Metric")
+    table.add_column("Overall", justify="right")
+    for src in sources:
+        table.add_column(Text(src), justify="right")
+
+    def _cell(value: float | None) -> Text:
+        if value is None or not math.isfinite(value):
+            return Text("—", style=Palette.MUTED)
+        return Text(f"{value:.4f}")
+
+    for metric_path in sorted(rows):
+        table.add_row(
+            Text(metric_path),
+            _cell(metrics.get(f"test/{metric_path}")),
+            *(_cell(rows[metric_path].get(src)) for src in sources),
+        )
     return table
 
 

@@ -49,7 +49,7 @@ def test_project_task_reuses_loss_reporting_and_metric_guards() -> None:
     assert result.logs == {"loss_absolute": 1.0, "loss_squared": 2.0}
     pair = task.metric_inputs(output, batch, Stage.VAL)
     assert pair is not None
-    torch.testing.assert_close(MeanAbsoluteError(**task.metric_kwargs())(*pair), torch.zeros(2))
+    torch.testing.assert_close(MeanAbsoluteError(**task.metric_kwargs())(pair.preds, pair.target), torch.zeros(2))
     assert task.metric_inputs(ModelOutput({}), batch, Stage.VAL) is None
     assert task.metric_inputs(output, Batch({}, size=1), Stage.VAL) is None
     with pytest.raises(ConfigError, match=r"distance.*view"):
@@ -75,7 +75,7 @@ def test_project_scalar_regression_aligns_targets_before_computing_loss(shape: t
     torch.testing.assert_close(scores.grad, torch.zeros_like(scores))
     pair = task.metric_inputs(ModelOutput({"distance": -scores}), batch, Stage.VAL)
     assert pair is not None
-    assert MeanAbsoluteError()(*pair).item() == 0.0
+    assert MeanAbsoluteError()(pair.preds, pair.target).item() == 0.0
 
 
 @pytest.mark.parametrize("inputs", [(torch.ones(2),), (torch.ones(2), None), (torch.ones(2),) * 3])
@@ -103,8 +103,8 @@ def test_regression_metrics_decode_predictions_before_aligning_scalar_targets() 
     assert task.compute_loss(output, batch, Stage.TRAIN).loss.item() == 0.0
     pair = task.metric_inputs(output, batch, Stage.VAL)
     assert pair is not None
-    torch.testing.assert_close(pair[0], torch.tensor([1.0, 3.0]))
-    assert MeanAbsoluteError()(*pair).item() == 0.0
+    torch.testing.assert_close(pair.preds, torch.tensor([1.0, 3.0]))
+    assert MeanAbsoluteError()(pair.preds, pair.target).item() == 0.0
 
 
 def test_binned_metrics_use_the_project_decoder_only_for_continuous_predictions() -> None:
@@ -118,10 +118,11 @@ def test_binned_metrics_use_the_project_decoder_only_for_continuous_predictions(
     batch = Batch({}, size=2, targets={"age": torch.tensor([0.0, 20.0])})
     pair = task.metric_inputs(output, batch, Stage.VAL)
     assert pair is not None
-    torch.testing.assert_close(pair[0], torch.tensor([0.0, 20.0]))
+    torch.testing.assert_close(pair.preds, torch.tensor([0.0, 20.0]))
     bins = task.metric_inputs(output, batch, Stage.VAL, view="bins")
     assert bins is not None
-    torch.testing.assert_close(bins, (probabilities, torch.tensor([0, 2])))
+    torch.testing.assert_close(bins.preds, probabilities)
+    torch.testing.assert_close(bins.target, torch.tensor([0, 2]))
     with pytest.raises(ModelError, match=r"age.*logits.*3.*2, 2"):
         task.metric_inputs(ModelOutput({"age": torch.ones(2, 2)}), batch, Stage.VAL)
 
@@ -173,8 +174,8 @@ def test_regression_task_scalar_aligns_1d_and_2d_targets_without_broadcasting_bu
         ModelOutput(outputs={"age": preds.detach()}), Batch(inputs={}, size=3, targets={"age": targets_1d}), Stage.VAL
     )
     assert pair is not None
-    mae.update(*pair)
-    r2.update(*pair)
+    mae.update(pair.preds, pair.target)
+    r2.update(pair.preds, pair.target)
     assert mae.compute().item() == pytest.approx(1.0 / 3.0, abs=1e-5)
     assert torch.isfinite(r2.compute())
 
@@ -198,7 +199,7 @@ def test_regression_preserves_target_precision_for_loss_gradient_and_metrics(dty
     result.loss.backward()
     torch.testing.assert_close(predictions.grad, torch.tensor([[-2 * offset]], dtype=dtype), rtol=0, atol=0)
     assert pair is not None
-    torch.testing.assert_close(MeanAbsoluteError()(*pair), torch.tensor(offset), rtol=0, atol=0)
+    torch.testing.assert_close(MeanAbsoluteError()(pair.preds, pair.target), torch.tensor(offset), rtol=0, atol=0)
 
 
 def test_regression_task_multi_output_and_validation() -> None:
@@ -219,7 +220,7 @@ def test_regression_task_multi_output_and_validation() -> None:
         ModelOutput(outputs={"coords": preds}), Batch(inputs={}, size=2, targets={"coords": targets}), Stage.VAL
     )
     assert pair is not None
-    mae.update(*pair)
+    mae.update(pair.preds, pair.target)
     assert mae.compute().shape == (3,)
 
     with pytest.raises(ConfigError, match="without classes"):
@@ -292,17 +293,16 @@ def test_binned_regression_acceptance_pins_hl_gauss_predict_expectation_mae_and_
     mae = MeanAbsoluteError(**task.metric_kwargs())
     reg_pair = task.metric_inputs(model_output, batch, Stage.VAL)
     assert reg_pair is not None
-    mae.update(*reg_pair)
+    mae.update(reg_pair.preds, reg_pair.target)
     assert mae.compute().item() == pytest.approx(1.84395, abs=1e-3)
 
     # 4. view="bins" yields nearest bin index 0 and works with MulticlassAccuracy.
     bins_pair = task.metric_inputs(model_output, batch, Stage.VAL, view="bins")
     assert bins_pair is not None
-    bin_probabilities, bin_target = bins_pair
-    torch.testing.assert_close(bin_probabilities, q_hl.unsqueeze(0))
-    assert bin_target.tolist() == [0]
+    torch.testing.assert_close(bins_pair.preds, q_hl.unsqueeze(0))
+    assert bins_pair.target.tolist() == [0]
     acc = MulticlassAccuracy(average="micro", **task.metric_kwargs(view="bins"))
-    acc.update(bin_probabilities, bin_target)
+    acc.update(bins_pair.preds, bins_pair.target)
     assert acc.compute().item() == pytest.approx(1.0)
 
 
@@ -352,7 +352,7 @@ def test_binned_regression_multi_output_and_composite_loss() -> None:
         Batch(inputs={}, size=2, targets={"pose": target}),
         Stage.VAL,
     )
-    assert reg_pair is not None and reg_pair[0].shape == (2, 3) and reg_pair[1].shape == (2, 3)
+    assert reg_pair is not None and reg_pair.preds.shape == (2, 3) and reg_pair.target.shape == (2, 3)
 
     bins_pair = task.metric_inputs(
         ModelOutput(outputs={"pose": logits.detach()}),
@@ -361,8 +361,9 @@ def test_binned_regression_multi_output_and_composite_loss() -> None:
         view="bins",
     )
     assert bins_pair is not None
-    assert bins_pair[0].shape == (6, 19)
-    assert bins_pair[1].tolist() == [0, 9, 18, 4, 10, 13]
+    assert bins_pair.preds.shape == (6, 19)
+    assert bins_pair.target.tolist() == [0, 9, 18, 4, 10, 13]
+    assert bins_pair.row_indices is not None and bins_pair.row_indices.tolist() == [0, 0, 0, 1, 1, 1]
     assert task.state_dict() == {}
 
 

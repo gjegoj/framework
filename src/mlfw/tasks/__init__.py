@@ -1,6 +1,6 @@
 """Trainable task definitions."""
 
-from mlfw.tasks.base import Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskResult
 from mlfw.tasks.classification import BinaryClassificationTask, ClassificationTask, MultilabelTask
 from mlfw.tasks.contrastive import ContrastiveTask
 from mlfw.tasks.metric_learning import MetricLearningTask
@@ -15,6 +15,7 @@ __all__ = [
     "BinnedRegressionTask",
     "ClassificationTask",
     "ContrastiveTask",
+    "MetricInputs",
     "MetricLearningTask",
     "MultilabelTask",
     "RankingTask",

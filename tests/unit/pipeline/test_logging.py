@@ -256,3 +256,39 @@ def test_render_config_panel_omits_default_background_ansi_code() -> None:
     plain = io.StringIO()
     Console(file=plain, no_color=True, width=160).print(render_config_panel("project: pet\nmax_epochs: 3\n"))
     assert len(plain.getvalue().splitlines()[0]) == 120
+
+
+def test_render_test_by_source_table_uses_exact_source_entries_and_escapes_brackets() -> None:
+    from mlfw.pipeline.logging import render_test_by_source_table
+
+    assert render_test_by_source_table({"test/cls/acc": 0.9}, ("a", "b"), {}) is None
+
+    table = render_test_by_source_table(
+        {
+            "test/age/mae": 10.0,
+            "test/source/web/age/mae": 0.0,
+            "test/source/web%2Feu/age/mae": 30.0,
+            "test/source/web[test]/age/mae": 12.5,
+            "test/cls/acc": 0.9,
+            "test/source/web/cls/acc": 0.95,
+        },
+        ("web", "web/eu", "web[test]"),
+        {
+            "test/source/web/age/mae": ("web", "age/mae"),
+            "test/source/web%2Feu/age/mae": ("web/eu", "age/mae"),
+            "test/source/web[test]/age/mae": ("web[test]", "age/mae"),
+            "test/source/web/cls/acc": ("web", "cls/acc"),
+        },
+    )
+    assert table is not None
+    console = Console(width=140, no_color=True, force_terminal=False)
+    with console.capture() as capture:
+        console.print(table)
+    rendered = capture.get()
+    assert "Test by source" in rendered
+    assert "web/eu" in rendered
+    assert "web[test]" in rendered
+    assert "eu/age/mae" not in rendered
+    assert "30.0000" in rendered
+    assert "12.5000" in rendered
+    assert "—" in rendered

@@ -15,6 +15,7 @@ from torch.utils.data import Dataset, default_collate
 from mlfw.core import Batch, ConfigError, DataError, InputEncoder, Sample, SampleTransform, TargetEncoder
 from mlfw.data.encoders import to_contiguous_tensor
 from mlfw.data.encoders.image import ImageEncoder
+from mlfw.data.sources import SOURCE_COLUMN
 
 
 def _require_matching_keys(mappings: Sequence[Mapping[str, Any]], *, section: str) -> tuple[str, ...]:
@@ -78,11 +79,18 @@ class TableDataset(Dataset[Sample]):
             )
         self._length = len(frame)
         self._columns: dict[str, tuple[Any, ...]] = {str(col): tuple(frame[col].tolist()) for col in frame.columns}
+        raw_sources = self._columns.get(SOURCE_COLUMN)
+        self.source_names: tuple[str, ...] = (
+            tuple(dict.fromkeys(str(item) for item in raw_sources)) if raw_sources is not None else ()
+        )
         self._inputs = dict(inputs)
         self._targets = dict(targets)
         self._aux = dict(aux or {})
         self.transforms = tuple(transforms)
-        self._meta_columns = tuple(meta_columns)
+        resolved_meta = list(dict.fromkeys(meta_columns))
+        if SOURCE_COLUMN in self._columns and SOURCE_COLUMN not in resolved_meta:
+            resolved_meta.append(SOURCE_COLUMN)
+        self._meta_columns = tuple(resolved_meta)
 
     @property
     def columns(self) -> Mapping[str, tuple[Any, ...]]:

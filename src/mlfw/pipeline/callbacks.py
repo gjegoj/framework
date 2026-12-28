@@ -41,7 +41,7 @@ from mlfw.core import (
     Modality,
     Stage,
 )
-from mlfw.data import PreparedData, collect_dataset_statistics
+from mlfw.data import SOURCE_COLUMN, PreparedData, collect_dataset_statistics
 from mlfw.losses import CompositeLoss
 from mlfw.models import Adapter, ImageModel, Model
 from mlfw.pipeline.tasks import validate_loss_monitor
@@ -477,9 +477,17 @@ def _attach_sample_grid(
     callback.attach(
         image_input=image_input,
         source_resolvers=source_resolvers,
+        source_meta_key=_multi_source_meta_key(prepared),
         normalizations=normalizations,
         tasks=previews,
         skipped_tasks=skipped,
         seed=seed,
         state_name=name,
     )
+
+
+def _multi_source_meta_key(prepared: PreparedData | None) -> str | None:
+    if prepared is None:
+        return None
+    distinct = {src for dataset in prepared.datasets.values() for src in dataset.source_names}
+    return SOURCE_COLUMN if len(distinct) > 1 else None

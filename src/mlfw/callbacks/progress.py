@@ -256,8 +256,12 @@ class MetricsProgressBar(RichProgressBar):
         pl_module: lightning.LightningModule,
         target_stage: Stage,
     ) -> None:
-        get_class_keys = getattr(pl_module, "class_metric_keys", None)
-        hidden_keys: set[str] = get_class_keys() if (not self._show_per_class and callable(get_class_keys)) else set()
+        get_hidden_keys = getattr(pl_module, "hidden_metric_keys", None)
+        if callable(get_hidden_keys):
+            hidden_keys: set[str] = get_hidden_keys(show_per_class=self._show_per_class)
+        else:
+            get_class_keys = getattr(pl_module, "class_metric_keys", None)
+            hidden_keys = get_class_keys() if (not self._show_per_class and callable(get_class_keys)) else set()
 
         for logged, value in trainer.callback_metrics.items():
             if logged in hidden_keys:

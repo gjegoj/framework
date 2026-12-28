@@ -14,6 +14,7 @@ from typing import Any
 import lightning
 import torch
 from lightning.pytorch.callbacks import Callback, ModelCheckpoint, ProgressBar
+from rich.table import Table
 from torch import Tensor
 
 from mlfw.config import ExperimentConfig, format_config_yaml
@@ -46,9 +47,10 @@ from mlfw.pipeline.logging import (
     log_renderable,
     render_config_panel,
     render_export_table,
+    render_test_by_source_table,
     reset_logging,
 )
-from mlfw.training import TrackerLogger
+from mlfw.training import TrackerLogger, TrainingModule
 
 log = logging.getLogger(__name__)
 
@@ -82,12 +84,19 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
                 has_test = built.data.dataset_info.split_sizes.get(Stage.TEST, 0) > 0
                 if has_test:
                     metrics.update(_evaluate_test_split(trainer, built, best_checkpoint))
-                _log_summary_metrics(
-                    metrics,
-                    stage=Stage.TEST if has_test else Stage.VAL,
-                    hidden_keys=built.training_module.class_metric_keys(),
-                    loggers=loggers,
-                )
+                    _finalize_test_evaluation(
+                        metrics,
+                        module=built.training_module,
+                        loggers=loggers,
+                        emit_table=True,
+                    )
+                else:
+                    _log_summary_metrics(
+                        metrics,
+                        stage=Stage.VAL,
+                        hidden_keys=built.training_module.hidden_metric_keys(),
+                        loggers=loggers,
+                    )
             if best_checkpoint is not None:
                 log.info("Best checkpoint: %s", best_checkpoint)
                 for logger in loggers:
@@ -106,13 +115,14 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
         reset_logging()
 
 
-def evaluate_checkpoint(
+def evaluate_checkpoint_report(
     config: ExperimentConfig,
     *,
     checkpoint: Path,
     catalog: ComponentCatalog | None = None,
-) -> dict[str, float]:
-    """Build the model and evaluation pipeline from ``config``, load ``checkpoint``, and run the test split."""
+    emit_table: bool = False,
+) -> tuple[dict[str, float], Table | None, set[str]]:
+    """Build the evaluation pipeline from ``config``, load ``checkpoint``, and return metrics with table metadata."""
     checkpoint_path = Path(checkpoint)
     if not checkpoint_path.is_file():
         raise ConfigError(f"Checkpoint file not found: '{checkpoint_path}'.")
@@ -133,13 +143,30 @@ def evaluate_checkpoint(
         )
         trainer.test(built.training_module, datamodule=built.data, verbose=False)
         metrics = _extract_scalar_metrics(trainer.callback_metrics)
-        _log_summary_metrics(
+        source_table = _finalize_test_evaluation(
             metrics,
-            stage=Stage.TEST,
-            hidden_keys=built.training_module.class_metric_keys(),
+            module=built.training_module,
             loggers=loggers,
+            emit_table=emit_table,
         )
-        return metrics
+        source_keys = built.training_module.metrics[Stage.TEST].source_metric_keys()
+        return metrics, source_table, source_keys
+
+
+def evaluate_checkpoint(
+    config: ExperimentConfig,
+    *,
+    checkpoint: Path,
+    catalog: ComponentCatalog | None = None,
+) -> dict[str, float]:
+    """Build the model and evaluation pipeline from ``config``, load ``checkpoint``, and run the test split."""
+    metrics, _table, _source_keys = evaluate_checkpoint_report(
+        config,
+        checkpoint=checkpoint,
+        catalog=catalog,
+        emit_table=True,
+    )
+    return metrics
 
 
 def _validate_resume_checkpoint(path: Path) -> None:
@@ -313,6 +340,30 @@ def _extract_scalar_metrics(raw_metrics: Mapping[str, Any]) -> dict[str, float]:
         name: float(value.detach().cpu().item()) if isinstance(value, Tensor) else float(value)
         for name, value in raw_metrics.items()
     }
+
+
+def _finalize_test_evaluation(
+    metrics: Mapping[str, float],
+    *,
+    module: TrainingModule,
+    loggers: Sequence[TrackerLogger],
+    emit_table: bool,
+) -> Table | None:
+    test_metrics = module.metrics[Stage.TEST]
+    table = (
+        render_test_by_source_table(metrics, test_metrics.sources, test_metrics.source_metric_entries())
+        if test_metrics.sources
+        else None
+    )
+    if emit_table and table is not None:
+        log_renderable(log, table)
+    _log_summary_metrics(
+        metrics,
+        stage=Stage.TEST,
+        hidden_keys=module.hidden_metric_keys(),
+        loggers=loggers,
+    )
+    return table
 
 
 def _log_summary_metrics(

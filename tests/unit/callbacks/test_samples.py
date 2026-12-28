@@ -806,3 +806,43 @@ def test_sample_grid_rejects_unknown_preview_kind_and_warns_ambiguous_model(
     grid = next(cb for cb in callbacks if isinstance(cb, SampleGrid))
     assert grid._image_input is None
     assert "ambiguous image inputs" in caplog.text
+
+
+def test_sample_grid_populates_source_metadata_when_configured() -> None:
+    from mlfw.callbacks.samples import _build_dataset, _CapturedTask
+    from mlfw.data import SOURCE_COLUMN
+
+    task = TaskPreview(
+        name="cls",
+        kind="classification",
+        predict=lambda x: x.softmax(dim=1),
+        classes=("cat", "dog"),
+    )
+    batch = Batch(
+        inputs={},
+        size=2,
+        targets={"cls": torch.tensor([0, 1])},
+        meta={"index": [10, 11], SOURCE_COLUMN: ["oxford", "clinic"]},
+    )
+    preds = {"cls": _CapturedTask(values=np.array([[0.9, 0.1], [0.2, 0.8]]), finite=np.array([True, True]))}
+    images = [np.zeros((8, 8, 3), dtype=np.uint8), np.zeros((8, 8, 3), dtype=np.uint8)]
+    ds_with = _build_dataset(
+        name="t",
+        images=images,
+        image_locations=[None, None],
+        batch=batch,
+        predictions=preds,
+        tasks=[task],
+        source_meta_key=SOURCE_COLUMN,
+    )
+    assert [s.metadata["source"] for s in ds_with.samples] == ["oxford", "clinic"]
+
+    ds_without = _build_dataset(
+        name="t",
+        images=images,
+        image_locations=[None, None],
+        batch=batch,
+        predictions=preds,
+        tasks=[task],
+    )
+    assert all("source" not in s.metadata for s in ds_without.samples)

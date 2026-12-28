@@ -20,7 +20,7 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.losses import RankingLoss
-from mlfw.tasks.base import Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -90,7 +90,7 @@ class RankingTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Ranking tasks monitor loss directly and emit no paired metric tensors."""
         return None
 

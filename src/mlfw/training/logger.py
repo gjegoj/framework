@@ -130,7 +130,7 @@ def publish_epoch(module: LightningModule, stage: Stage, results: MetricResults)
 
     for logger in loggers:
         # Lightning delivers reduced scalars after the epoch hook, sometimes after another stage.
-        logger.set_class_series(stage, results.class_series)
+        logger.set_class_series(stage, results.scalar_series)
     for key, value in results.scalars.items():
         module.log(key, value, prog_bar=False)
     if module.global_rank != 0:

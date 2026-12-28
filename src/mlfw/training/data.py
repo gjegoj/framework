@@ -16,7 +16,7 @@ from lightning.pytorch.trainer.states import TrainerFn
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from mlfw.core import Batch, BatchTransform, ConfigError, DataError, DatasetInfo, Sample, Stage
-from mlfw.data import collate_batch, single_threaded_cv2
+from mlfw.data import SOURCE_COLUMN, collate_batch, single_threaded_cv2
 
 log = logging.getLogger(__name__)
 
@@ -93,6 +93,20 @@ class TrainingData(lightning.LightningDataModule):
         if not isinstance(transformed, Batch):
             raise DataError(f"Batch transform must return Batch, got {type(transformed).__name__}.")
         return transformed
+
+    def split_sources(self, stage: Stage) -> tuple[str, ...]:
+        """Return ordered unique ``_source`` names present in ``stage`` (including single-source splits)."""
+        dataset = self._datasets.get(stage)
+        source_names = getattr(dataset, "source_names", None)
+        if isinstance(source_names, tuple):
+            return source_names
+        columns = getattr(dataset, "columns", None)
+        if not isinstance(columns, Mapping):
+            return ()
+        raw_sources = columns.get(SOURCE_COLUMN)
+        if raw_sources is None:
+            return ()
+        return tuple(dict.fromkeys(str(item) for item in raw_sources))
 
     def example_inputs(self) -> Mapping[str, Any]:
         """Get a single collated example (preferring deterministic val transforms) without starting workers."""

@@ -22,7 +22,7 @@ from mlfw.core import (
 )
 from mlfw.losses import ArcFaceLoss
 from mlfw.tasks._export import L2Normalize
-from mlfw.tasks.base import Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -109,18 +109,20 @@ class MetricLearningTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Skip training gallery updates; return L2-normalized embeddings and valid labels on evaluation."""
+        del view
         if stage is Stage.TRAIN:
             return None
         embeddings, target = self._prepare_batch(model_output, batch)
+        row_indices: Tensor | None = None
         if self.target_info.ignore_index is not None:
-            valid = target != self.target_info.ignore_index
-            if not valid.any():
+            valid_indices = (target != self.target_info.ignore_index).nonzero(as_tuple=False).squeeze(1)
+            if valid_indices.numel() == 0:
                 return None
-            if not valid.all():
-                embeddings, target = embeddings[valid], target[valid]
-        return self.predict(embeddings), target
+            row_indices = valid_indices if valid_indices.numel() < len(batch) else None
+            embeddings, target = embeddings[valid_indices], target[valid_indices]
+        return MetricInputs(self.predict(embeddings), target, row_indices=row_indices)
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
         embeddings = self._require_output(model_output, batch)

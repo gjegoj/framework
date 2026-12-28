@@ -22,6 +22,18 @@ class TaskResult:
     logs: dict[str, float | Tensor] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class MetricInputs:
+    """Prepared predictions, targets, and optional source row positions for one metric view.
+
+    ``row_indices=None`` means the leading axis aligns 1-to-1 with ``0..len(batch) - 1``.
+    """
+
+    preds: Tensor
+    target: Tensor
+    row_indices: Tensor | None = None
+
+
 class Task(nn.Module, ABC):
     """Define the head output, training objective and predictions for one task.
 
@@ -193,8 +205,8 @@ class Task(nn.Module, ABC):
         stage: Stage,
         *,
         view: str | None = None,
-    ) -> tuple[Tensor, Tensor] | None:
-        """Return predictions and targets for one metric view, or ``None`` to skip the update."""
+    ) -> MetricInputs | None:
+        """Return predictions, targets, and optional source row indices, or ``None`` to skip the update."""
         self.validate_metric_view(view)
         if self.name not in model_output.outputs:
             return None
@@ -204,11 +216,11 @@ class Task(nn.Module, ABC):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
-        """Override to align targets, filter examples, or provide an alternative view."""
+    ) -> MetricInputs | None:
+        """Override to align targets, filter examples, emit row indices, or provide an alternative view."""
         output = self._require_output(model_output, batch)
         target = self._require_target(batch)
-        return self.predict(output), target
+        return MetricInputs(self.predict(output), target)
 
     def validate_metric_view(self, view: str | None) -> None:
         """Check that the task can supply a metric target and supports the requested view."""

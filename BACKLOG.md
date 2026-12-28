@@ -29,11 +29,10 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **What's needed:**
   - Add `SwitchTransform(ImageTransformPipeline)` taking `column` (e.g., `_source` from `TableSource`, or any CSV column) + `branches` (+ optional `default`, with `null` branch = passthrough), reading the routing key from `sample.meta` (auto-collecting required `meta_columns` in `pipeline/build.py`) and forwarding `resolve_targets(...)` to every child branch.
 
-### Per-Source Evaluation Metrics (`val` / `test` Breakdown by `_source`)
+### Per-Source Evaluation Metrics (`val` / `test` Breakdown by `_source`) (DONE for `test`; `val` deferred)
 - **Why:** Track aggregate metrics alongside per-source metrics (e.g., `open_source` vs. `local` production data) so strong scores on one source cannot hide regressions on another.
-- **What's needed:**
-  - Read `batch.meta["_source"]` (already populated by `TableSource` and `prepare_table_data`) in `StageMetrics` during `val` / `test` when a split has multiple sources, updating cloned per-source `MetricCollection` instances in a single forward pass without splitting into multiple Lightning `DataLoader`s.
-  - Keep `MetricsProgressBar` focused on aggregate metrics (hiding per-source breakdowns the same way it hides per-class expansions) and print a dedicated post-test Rich breakdown table (`Metric | Overall | <source_1> | <source_2>`) alongside tracker logging.
+- **Done (`test`):** Automatic single-pass per-source scalar metrics on `Stage.TEST` when a split has `> 1` `_source`, routed onto overall metric charts as `test/<source>`, summarized overall-only in `SummaryTracker`, hidden from `MetricsProgressBar`, and rendered in a `Test by source` Rich table (`mlfw train` and `mlfw test`).
+- **Deferred:** Extending per-source breakdown to `Stage.VAL` if needed.
 
 ### Revisit Top-Level Package Layout After Core Capability Modules Settle
 - **Why:** Reduce top-level package sprawl once `models/`, `losses/`, `metrics/`, `tasks/`, `training/`, and `callbacks/` reach their real scope without introducing package dependency cycles.
@@ -48,6 +47,7 @@ Deferred ideas and future features tracked here to avoid adding code without an 
   2. Standard `DistributedSampler` pads indivisible eval splits with duplicate sample indices; `EmbeddingMetric` currently drops only the diagonal self-match, so duplicated samples become trivial perfect neighbors.
 - **What's needed:**
   - Coordinate metric collection skip decisions globally across ranks (or allow empty local gallery states to enter `dist_reduce_fx="cat"` cleanly) during the `training/` DDP pass.
+  - Lift the temporary `world_size > 1` guard in `TrainingModule.on_test_start` once per-source test metrics synchronize empty local states in a single agreed `(source, task, view, alias)` order across ranks.
   - Define how to report metrics when every target in a split is ignored despite the view receiving updates.
   - Propagate sample indices into `EmbeddingMetric` under DDP and deduplicate padded indices after `all_gather` before computing retrieval/verification scores.
 

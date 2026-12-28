@@ -63,9 +63,9 @@ def test_metric_learning_task_open_set_train_val_and_normalized_predictions() ->
     assert task.metric_inputs(train_out, train_batch, Stage.TRAIN) is None
     pair = task.metric_inputs(train_out, val_batch, Stage.VAL)
     assert pair is not None
-    norms = pair[0].norm(dim=1)
+    norms = pair.preds.norm(dim=1)
     assert torch.allclose(norms, torch.ones(4), atol=1e-5)
-    assert pair[1].tolist() == [4, 4, 5, 5]
+    assert pair.target.tolist() == [4, 4, 5, 5]
     assert torch.allclose(task.predict(embeddings).norm(dim=1), torch.ones(4), atol=1e-5)
     # Zero fp16 embedding stays finite in predict().
     assert torch.isfinite(task.predict(torch.zeros(2, 12, dtype=torch.float16))).all()
@@ -96,8 +96,9 @@ def test_metric_learning_task_closed_set_loss_and_ignore_index_filtering() -> No
     # metric_inputs filters out -100 so ignored samples never collapse into a fake shared identity.
     pair = task.metric_inputs(output, batch, Stage.VAL)
     assert pair is not None
-    assert pair[0].shape == (3, 8)
-    assert pair[1].tolist() == [0, 1, 2]
+    assert pair.preds.shape == (3, 8)
+    assert pair.target.tolist() == [0, 1, 2]
+    assert pair.row_indices is not None and pair.row_indices.tolist() == [0, 1, 3]
 
     all_ignored = Batch(inputs={}, size=4, targets={"identity": torch.tensor([-100, -100, -100, -100])})
     assert task.metric_inputs(output, all_ignored, Stage.VAL) is None

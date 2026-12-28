@@ -21,7 +21,7 @@ from mlfw.core import (
 )
 from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, validate_supervised_loss
 from mlfw.tasks._export import Sigmoid, Softmax
-from mlfw.tasks.base import Task, TaskResult
+from mlfw.tasks.base import MetricInputs, Task, TaskResult
 from mlfw.tasks.registry import task_registry
 
 
@@ -90,10 +90,10 @@ class SegmentationTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Return per-pixel class probabilities and mask indices."""
         logits, mask = self._prepare_batch(model_output, batch)
-        return self.predict(logits), mask
+        return MetricInputs(self.predict(logits), mask)
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
         logits = self._require_output(model_output, batch)
@@ -164,10 +164,10 @@ class BinarySegmentationTask(Task):
 
     def _metric_inputs(
         self, model_output: ModelOutput, batch: Batch, stage: Stage, *, view: str | None
-    ) -> tuple[Tensor, Tensor] | None:
+    ) -> MetricInputs | None:
         """Squeeze channel dimension ``(B, 1, H, W) -> (B, H, W)`` to match binary segmentation metrics."""
         logits, mask = self._prepare_batch(model_output, batch)
-        return self.predict(logits).squeeze(1), mask
+        return MetricInputs(self.predict(logits).squeeze(1), mask)
 
     def _validate_loss(self, loss: nn.Module) -> None:
         validate_supervised_loss(loss, context=self._context, binary=True)

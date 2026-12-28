@@ -22,7 +22,7 @@ from torchmetrics.wrappers import BootStrapper, ClasswiseWrapper
 
 from mlfw.core import Batch, ConfigError, Curve, Layout, Matrix, ModelOutput, Stage, TargetInfo, TensorInfo
 from mlfw.losses import CompositeLoss
-from mlfw.tasks import BinnedRegressionTask, ClassificationTask, MetricLearningTask, Task, TaskResult
+from mlfw.tasks import BinnedRegressionTask, ClassificationTask, MetricInputs, MetricLearningTask, Task, TaskResult
 from mlfw.training import TaskMetricGroups, TrackerLogger, TrainingModule
 from unit.pipeline.test_tracking import RecordingTracker
 
@@ -525,9 +525,9 @@ def test_training_module_routes_metric_views_once_per_group_and_validates_invari
             stage: Stage,
             *,
             view: str | None,
-        ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        ) -> MetricInputs | None:
             self.calls.append(view)
-            return model_output.outputs[self.name], batch.targets[self.name]
+            return MetricInputs(model_output.outputs[self.name], batch.targets[self.name])
 
     task = _MultiViewTask()
     module = TrainingModule(

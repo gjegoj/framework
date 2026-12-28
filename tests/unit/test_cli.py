@@ -402,8 +402,12 @@ training:
 """,
     )
     monkeypatch.setattr(
-        "mlfw.cli.evaluate_checkpoint",
-        lambda config, checkpoint, catalog=None: {"test/loss": 0.25, "test/y/acc": 0.9},
+        "mlfw.cli.evaluate_checkpoint_report",
+        lambda config, checkpoint, catalog=None, emit_table=False: (
+            {"test/loss": 0.25, "test/y/acc": 0.9},
+            None,
+            set(),
+        ),
     )
     res = runner.invoke(
         isolated_cli,
@@ -468,3 +472,95 @@ training:
     res_int = runner.invoke(isolated_cli, ["train", str(exp_path)])
     assert res_int.exit_code == 130
     assert res_int.output.strip() == ""
+
+
+def test_cli_test_preserves_bracket_markup_in_metric_names(
+    isolated_cli: typer.Typer,
+    write_yaml: Callable[[str, str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    exp_path = write_yaml(
+        "test_brackets.yaml",
+        """
+run: { name: test-brackets }
+data:
+  source: { _target_: table, path: train.csv }
+  split: { _target_: random }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, name: resnet18 }
+tasks:
+  y:
+    _target_: classification
+    target_encoder: { _target_: label, column: label, classes: [cat, dog] }
+training:
+  optimizer: { _target_: AdamW, lr: 0.001 }
+""",
+    )
+    monkeypatch.setattr(
+        "mlfw.cli.evaluate_checkpoint_report",
+        lambda config, checkpoint, catalog=None, emit_table=False: (
+            {
+                "test/source/clinic[test]/y/acc": 0.9,
+                "test/source/clinic[/]/y/acc": 0.8,
+            },
+            None,
+            set(),
+        ),
+    )
+    res = runner.invoke(
+        isolated_cli,
+        ["test", "--checkpoint", str(tmp_path / "best.ckpt"), "--config", str(exp_path)],
+    )
+    assert res.exit_code == 0, res.output
+    assert "clinic[test]" in res.output
+    assert "clinic[/]" in res.output
+
+
+def test_cli_test_separates_headline_and_test_by_source_tables(
+    isolated_cli: typer.Typer,
+    write_yaml: Callable[[str, str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from rich.table import Table
+
+    exp_path = write_yaml(
+        "test_by_source.yaml",
+        """
+run: { name: test-by-source }
+data:
+  source: { _target_: table, path: train.csv }
+  split: { _target_: random }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, name: resnet18 }
+tasks:
+  y:
+    _target_: classification
+    target_encoder: { _target_: label, column: label, classes: [cat, dog] }
+training:
+  optimizer: { _target_: AdamW, lr: 0.001 }
+""",
+    )
+    source_table = Table(title="Test by source")
+    source_table.add_column("Metric")
+    source_table.add_column("Overall")
+    source_table.add_column("clinic")
+    source_table.add_row("y/acc", "0.9000", "0.8500")
+    monkeypatch.setattr(
+        "mlfw.cli.evaluate_checkpoint_report",
+        lambda config, checkpoint, catalog=None, emit_table=False: (
+            {"test/y/acc": 0.9, "test/source/clinic/y/acc": 0.85},
+            source_table,
+            {"test/source/clinic/y/acc"},
+        ),
+    )
+    res = runner.invoke(
+        isolated_cli,
+        ["test", "--checkpoint", str(tmp_path / "best.ckpt"), "--config", str(exp_path)],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Test Metrics" in res.output
+    assert "Test by source" in res.output
+    assert "test/y/acc" in res.output
+    assert "test/source/clinic/y/acc" not in res.output
