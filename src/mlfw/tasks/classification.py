@@ -35,6 +35,7 @@ class ClassificationTask(Task):
     """
 
     export_modes: ClassVar[tuple[str, ...]] = ("softmax", "raw")
+    preview_kind: ClassVar[str | None] = "classification"
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
@@ -129,6 +130,7 @@ class BinaryClassificationTask(Task):
     """
 
     export_modes: ClassVar[tuple[str, ...]] = ("sigmoid", "raw")
+    preview_kind: ClassVar[str | None] = "binary_classification"
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
@@ -226,6 +228,7 @@ class MultilabelTask(Task):
     """
 
     export_modes: ClassVar[tuple[str, ...]] = ("sigmoid", "raw")
+    preview_kind: ClassVar[str | None] = "multilabel"
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)

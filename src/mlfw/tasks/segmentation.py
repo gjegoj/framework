@@ -35,6 +35,7 @@ class SegmentationTask(Task):
     """
 
     export_modes: ClassVar[tuple[str, ...]] = ("softmax", "raw")
+    preview_kind: ClassVar[str | None] = "segmentation"
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
@@ -111,6 +112,7 @@ class BinarySegmentationTask(Task):
     """
 
     export_modes: ClassVar[tuple[str, ...]] = ("sigmoid", "raw")
+    preview_kind: ClassVar[str | None] = "binary_segmentation"
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)

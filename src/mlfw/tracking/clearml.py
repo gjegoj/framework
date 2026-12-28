@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 import shlex
@@ -83,6 +84,7 @@ class ClearMLTracker(ExperimentTracker):
         self.upload_checkpoints = upload_checkpoints
         self.output_uri = output_uri
         self._task: Task | None = None
+        self._media_destination_configured = False
 
     def start(self, config: Mapping[str, Any]) -> None:
         """Initialize a new ClearML task without changing the seed or patching ML frameworks."""
@@ -110,6 +112,7 @@ class ClearMLTracker(ExperimentTracker):
             init_kwargs["output_uri"] = self.output_uri
         task: Task = Task.init(**init_kwargs)
         self._task = task
+        self._media_destination_configured = False
         parameters = {key: value for key, value in config.items() if value is not None and value != {}}
         if parameters:
             task.set_parameters_as_dict(parameters)
@@ -124,7 +127,6 @@ class ClearMLTracker(ExperimentTracker):
         if sys.argv and sys.argv[0]:
             command = shlex.join((Path(sys.argv[0]).name or sys.argv[0], *sys.argv[1:]))
             task.set_user_properties(command=command)
-        task.get_logger()
         log.info("ClearML task %s: %s", task.id, task.get_output_log_web_page())
 
     @property
@@ -183,6 +185,23 @@ class ClearMLTracker(ExperimentTracker):
             extra_layout=extra_layout,
         )
 
+    def log_html(self, title: str, series: str, html: str, *, step: int) -> None:
+        """Upload a self-contained HTML report as media so ClearML renders it inline in Debug Samples."""
+        logger = self._active_task.get_logger()
+        if not self._media_destination_configured and isinstance(self.output_uri, str):
+            from clearml import Task
+
+            if not Task.is_offline():
+                logger.set_default_upload_destination(self.output_uri)
+            self._media_destination_configured = True
+        logger.report_media(
+            title=title,
+            series=series,
+            iteration=step,
+            stream=io.StringIO(html),
+            file_extension="html",
+        )
+
     def log_artifact(
         self,
         path: Path,
@@ -210,6 +229,7 @@ class ClearMLTracker(ExperimentTracker):
     def finish(self, *, failed: bool) -> None:
         """Drain outstanding events and close even if a status update fails."""
         task, self._task = self._task, None
+        self._media_destination_configured = False
         if task is None:
             return
         try:

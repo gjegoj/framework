@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -12,6 +13,7 @@ from torch.utils.data import Dataset, default_collate
 
 from mlfw.core import Batch, ConfigError, DataError, InputEncoder, Sample, SampleTransform, TargetEncoder
 from mlfw.data.encoders import to_contiguous_tensor
+from mlfw.data.encoders.image import ImageEncoder
 
 
 def _require_matching_keys(mappings: Sequence[Mapping[str, Any]], *, section: str) -> tuple[str, ...]:
@@ -80,6 +82,22 @@ class TableDataset(Dataset[Sample]):
         self._aux = dict(aux or {})
         self.transforms = tuple(transforms)
         self._meta_columns = tuple(meta_columns)
+
+    def resolve_source(self, input_name: str, row_index: int) -> str | None:
+        """Return the source path or URL for ``input_name`` at ``row_index`` without decoding pixels."""
+        encoder = self._inputs.get(input_name)
+        if not isinstance(encoder, ImageEncoder) or row_index < 0 or row_index >= self._length:
+            return None
+        values = self._columns.get(encoder.column)
+        if values is None:
+            return None
+        item = values[row_index]
+        if not isinstance(item, str) or not item.strip():
+            return None
+        cleaned = item.strip()
+        if cleaned.startswith(("http://", "https://")) or Path(cleaned).is_absolute() or encoder.root_dir is None:
+            return cleaned
+        return str(encoder.root_dir / cleaned)
 
     def __len__(self) -> int:
         return self._length

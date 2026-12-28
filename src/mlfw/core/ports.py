@@ -200,3 +200,10 @@ class ArtifactTracker(Protocol):
         sidecars: Sequence[Path] = (),
         kind: ArtifactKind | str = ArtifactKind.ARTIFACT,
     ) -> None: ...
+
+
+@runtime_checkable
+class HtmlTracker(Protocol):
+    """Tracker destination capable of rendering self-contained HTML pages inline."""
+
+    def log_html(self, title: str, series: str, html: str, *, step: int) -> None: ...

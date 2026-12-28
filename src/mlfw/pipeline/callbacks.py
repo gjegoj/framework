@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any
+from functools import partial
+from typing import Any, cast
 
 from lightning.pytorch.callbacks import (
     Callback,
@@ -17,14 +19,35 @@ from lightning.pytorch.callbacks import (
 )
 from torch import nn
 
-from mlfw.callbacks import Anneal, Freeze
+from mlfw.callbacks import (
+    SUPPORTED_PREVIEW_KINDS,
+    Anneal,
+    Freeze,
+    ImageNormalization,
+    PreviewKind,
+    SampleGrid,
+    TaskPreview,
+)
 from mlfw.callbacks._schedule import resolve_epoch_threshold
 from mlfw.config import ExperimentConfig, instantiate, resolve_callable
-from mlfw.core import Category, CheckpointWeights, ComponentCatalog, ConfigError
+from mlfw.core import (
+    Category,
+    CheckpointWeights,
+    ComponentCatalog,
+    ConfigError,
+    ExperimentTracker,
+    HtmlTracker,
+    Modality,
+    Stage,
+)
+from mlfw.data import PreparedData
 from mlfw.losses import CompositeLoss
-from mlfw.models import Adapter, Model
+from mlfw.models import Adapter, ImageModel, Model
 from mlfw.pipeline.tasks import validate_loss_monitor
 from mlfw.tasks import Task
+from mlfw.transforms import extract_normalization
+
+log = logging.getLogger(__name__)
 
 _SINGLETON_CALLBACKS: tuple[tuple[type[Callback], str], ...] = (
     (WeightAveraging, "weight averaging"),
@@ -60,6 +83,8 @@ def build_callbacks(
     tasks_without_loss: Sequence[str] = (),
     carryover_tasks: Sequence[str] | None = None,
     adapter: Adapter | None = None,
+    trackers: Mapping[str, ExperimentTracker] | None = None,
+    prepared: PreparedData | None = None,
 ) -> list[Callback]:
     """Instantiate, validate, wire, and order configured Lightning callbacks."""
     registry = catalog.lookup(Category.CALLBACKS)
@@ -112,6 +137,17 @@ def build_callbacks(
                 annealed_targets,
                 tasks_without_loss=tasks_without_loss,
             )
+        if isinstance(callback, SampleGrid):
+            _attach_sample_grid(
+                name,
+                callback,
+                model=model,
+                tasks=tasks,
+                tasks_without_loss=tasks_without_loss,
+                trackers=trackers or {},
+                prepared=prepared,
+                seed=config.run.seed,
+            )
         callbacks.append(callback)
 
     _validate_averaging_checkpoints(
@@ -147,7 +183,7 @@ def _validate_callback_environment(
 ) -> None:
     if issubclass(callback_type, (ModelCheckpoint, EarlyStopping)):
         validate_loss_monitor(config, monitor, path=f"callbacks.{name}")
-    if not config.tracking and issubclass(callback_type, LearningRateMonitor):
+    if not config.tracking and issubclass(callback_type, (LearningRateMonitor, SampleGrid)):
         raise ConfigError(f"callbacks.{name} ({target_label}) requires tracking. Configure a tracker or remove it.")
     if config.training.extra_kwargs().get("enable_progress_bar") is False and issubclass(callback_type, ProgressBar):
         raise ConfigError(
@@ -356,3 +392,85 @@ def _validate_averaging_checkpoints(
             "with raw training weights during trainer.test(ckpt_path='best'). "
             "Use '_target_: ema' for EMA averaging.",
         )
+
+
+def _attach_sample_grid(
+    name: str,
+    callback: SampleGrid,
+    *,
+    model: Model,
+    tasks: Mapping[str, Task],
+    tasks_without_loss: Sequence[str],
+    trackers: Mapping[str, ExperimentTracker],
+    prepared: PreparedData | None,
+    seed: int = 0,
+) -> None:
+    if not any(isinstance(tracker, HtmlTracker) for tracker in trackers.values()):
+        raise ConfigError(
+            f"callbacks.{name} (SampleGrid) requires at least one tracker supporting HTML rendering "
+            "(for example, clearml).",
+        )
+    image_input: str | None = None
+    source_resolvers: dict[Stage, Callable[[int], str | None]] = {}
+    normalizations: dict[Stage, ImageNormalization] = {}
+    if prepared is not None:
+        image_keys = [key for key, info in prepared.info.inputs.items() if info.modality == Modality.IMAGE]
+        if isinstance(model, ImageModel):
+            image_input = model.inputs[0] if model.inputs else None
+        elif len(image_keys) == 1:
+            image_input = image_keys[0]
+        elif len(image_keys) > 1:
+            log.warning(
+                "callbacks.%s (SampleGrid) skipped image selection because model %s has ambiguous image inputs %s.",
+                name,
+                type(model).__name__,
+                image_keys,
+            )
+        if image_input is not None:
+            for stage_name, dataset in prepared.datasets.items():
+                stage = Stage(stage_name)
+                source_resolvers[stage] = partial(dataset.resolve_source, image_input)
+                stats = extract_normalization(dataset.transforms).get(image_input)
+                if stats is not None:
+                    normalizations[stage] = ImageNormalization(
+                        mean=tuple(stats["mean"]),
+                        std=tuple(stats["std"]),
+                    )
+
+    previews: list[TaskPreview] = []
+    skipped: list[str] = []
+    no_loss_set = set(tasks_without_loss)
+    for task_name, task in tasks.items():
+        raw_kind = task.preview_kind
+        if raw_kind is None:
+            skipped.append(task_name)
+            continue
+        if raw_kind not in SUPPORTED_PREVIEW_KINDS:
+            valid = sorted(SUPPORTED_PREVIEW_KINDS)
+            raise ConfigError(
+                f"tasks.{task_name} ({type(task).__name__}) declares unknown preview_kind {raw_kind!r}; "
+                f"expected one of {valid} or None."
+            )
+        kind = cast(PreviewKind, raw_kind)
+        classes = task.target_info.classes or ()
+        if kind in {"binary_classification", "binary_segmentation"} and len(classes) != 2:
+            classes = ("0", "1")
+        previews.append(
+            TaskPreview(
+                name=task_name,
+                kind=kind,
+                predict=task.predict,
+                classes=classes,
+                ignore_index=task.target_info.ignore_index,
+                has_target=task.target_info.has_target and task_name not in no_loss_set,
+            )
+        )
+    callback.attach(
+        image_input=image_input,
+        source_resolvers=source_resolvers,
+        normalizations=normalizations,
+        tasks=previews,
+        skipped_tasks=skipped,
+        seed=seed,
+        state_name=name,
+    )

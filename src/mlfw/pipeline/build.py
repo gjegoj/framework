@@ -279,6 +279,8 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
             tasks_without_loss=tasks_without_loss,
             carryover_tasks=carryover_tasks,
             adapter=adapter,
+            trackers=trackers,
+            prepared=prepared,
         ),
         trackers=trackers,
         exporters=exporters,

@@ -46,6 +46,14 @@ class Task(nn.Module, ABC):
     export_modes: ClassVar[tuple[str, ...]] = ("predict", "raw")
     """Supported ``tasks.<name>.export`` modes; the first entry is the default."""
 
+    preview_kind: ClassVar[str | None] = None
+    """Optional ``SampleGrid`` visualization family.
+
+    Supported values are ``"classification"``, ``"binary_classification"``, ``"multilabel"``,
+    ``"segmentation"``, ``"binary_segmentation"``, and ``"regression"`` (for example,
+    ``BinnedRegressionTask`` uses ``"regression"``). Set to ``None`` to skip preview rendering.
+    """
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         if "export_modes" in cls.__dict__:

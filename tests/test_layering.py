@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "mlfw"
+MLVIZ_ROOT = Path(__file__).resolve().parents[1] / "src" / "mlviz"
 
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "core": set(),
@@ -65,6 +66,7 @@ THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
     "onnxruntime": {"export"},
     "MNN": {"export"},
     "peft": {"models"},
+    "mlviz": {"callbacks"},
 }
 
 
@@ -186,6 +188,19 @@ def test_visualization_is_isolated_to_stdlib_and_numpy() -> None:
             root = mod.split(".")[0]
             if root not in allowed_roots:
                 violations.append(f"{path.relative_to(SRC_ROOT)}: forbidden import '{mod}' in visualization")
+    assert not violations, "\n".join(violations)
+
+
+def test_mlviz_is_isolated_to_stdlib_numpy_and_pillow() -> None:
+    if not MLVIZ_ROOT.exists():
+        return
+    allowed_roots = set(sys.stdlib_module_names) | {"numpy", "PIL", "mlviz", "__future__"}
+    violations: list[str] = []
+    for path in sorted(MLVIZ_ROOT.rglob("*.py")):
+        for mod in _extract_imports(path):
+            root = mod.split(".")[0]
+            if root not in allowed_roots:
+                violations.append(f"{path.relative_to(MLVIZ_ROOT)}: forbidden import '{mod}' in mlviz")
     assert not violations, "\n".join(violations)
 
 

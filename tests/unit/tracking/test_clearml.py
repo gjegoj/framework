@@ -79,7 +79,7 @@ def test_task_init_start_and_finish_are_independent(sdk: Mock, monkeypatch: pyte
             auto_resource_monitoring=True,
             auto_connect_streams=True,
         )
-        task.get_logger.assert_called_once_with()
+        task.get_logger.assert_not_called()
         task.set_parameters_as_dict.assert_called_once_with(expected)
         task.set_user_properties.assert_called_once_with(command="mlfw train configs/classification.yaml")
         sdk.get_task.assert_called_once_with(task_id="task-id")
@@ -501,3 +501,66 @@ def test_failed_config_upload_warns_without_silencing_metrics(
     assert task.get_logger.return_value.report_scalar.call_count > 0
     task.mark_failed.assert_not_called()
     task.mark_completed.assert_called_once()
+
+
+def test_log_html_configures_upload_destination_lazily_and_skips_offline(sdk: Mock) -> None:
+    import io
+
+    from mlfw.tracking import ClearMLTracker
+
+    tracker = ClearMLTracker("colors", "html-run", output_uri="s3://bucket/clearml")
+    tracker.start({"training": {"epochs": 1}})
+    logger = sdk.init.return_value.get_logger.return_value
+    logger.set_default_upload_destination.assert_not_called()
+
+    html = "<!doctype html><html><body>demo</body></html>"
+    tracker.log_html("samples", "val", html, step=12)
+    tracker.log_html("samples", "test", html, step=16)
+    logger.set_default_upload_destination.assert_called_once_with("s3://bucket/clearml")
+    assert logger.report_media.call_count == 2
+    kwargs = logger.report_media.call_args_list[0].kwargs
+    assert kwargs["title"] == "samples"
+    assert kwargs["series"] == "val"
+    assert kwargs["iteration"] == 12
+    assert kwargs["file_extension"] == "html"
+    assert isinstance(kwargs["stream"], io.StringIO)
+    assert kwargs["stream"].getvalue() == html
+    tracker.finish(failed=False)
+
+    # Offline mode leaves ClearML's local session upload destination untouched.
+    sdk.reset_mock()
+    sdk.current_task.return_value = None
+    sdk.is_offline.return_value = True
+    offline_tracker = ClearMLTracker("colors", "offline-html", output_uri="s3://bucket/clearml")
+    offline_tracker.start({"training": {"epochs": 1}})
+    offline_tracker.log_html("samples", "val", html, step=0)
+    offline_logger = sdk.init.return_value.get_logger.return_value
+    offline_logger.set_default_upload_destination.assert_not_called()
+    offline_logger.report_media.assert_called_once()
+    offline_tracker.finish(failed=False)
+
+
+def test_log_html_destination_failure_does_not_block_scalars(
+    tmp_path: Path,
+    sdk: Mock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from lightning import LightningModule
+
+    from mlfw.tracking import ClearMLTracker
+    from mlfw.training.logger import TrackerLogger
+
+    logger = sdk.init.return_value.get_logger.return_value
+    logger.set_default_upload_destination.side_effect = FileExistsError("destination unavailable")
+
+    tracker = ClearMLTracker("colors", "html-fail", output_uri="file:///bad/path")
+    tracker.start({"training": {"epochs": 1}})
+    pl_logger = TrackerLogger("clearml", tracker, LightningModule(), tmp_path)
+
+    with caplog.at_level("WARNING", logger="mlfw.training.logger"):
+        pl_logger.log_html("samples", "val", "<html></html>", step=1)
+    assert "destination unavailable" in caplog.text
+
+    pl_logger.log_metrics({"val/loss": 0.5}, step=2)
+    logger.report_scalar.assert_called_once_with(title="loss", series="val", value=0.5, iteration=0)
+    tracker.finish(failed=False)

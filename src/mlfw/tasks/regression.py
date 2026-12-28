@@ -35,6 +35,7 @@ class RegressionTask(Task):
     """
 
     export_modes: ClassVar[tuple[str, ...]] = ("raw",)
+    preview_kind: ClassVar[str | None] = "regression"
 
     def __init__(self, target_info: TargetInfo, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
@@ -102,6 +103,7 @@ class BinnedRegressionTask(Task):
 
     metric_views: ClassVar[tuple[str, ...]] = ("bins",)
     export_modes: ClassVar[tuple[str, ...]] = ("expected", "softmax", "raw")
+    preview_kind: ClassVar[str | None] = "regression"
     bin_centers: Tensor
 
     def __init__(self, target_info: TargetInfo, num_bins: int, *, weight: float = 1.0) -> None:

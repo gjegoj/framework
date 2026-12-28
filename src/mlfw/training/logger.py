@@ -18,6 +18,7 @@ from mlfw.core import (
     Curve,
     ExperimentTracker,
     FrameworkError,
+    HtmlTracker,
     Matrix,
     Stage,
 )
@@ -70,6 +71,16 @@ class TrackerLogger(Logger):
     def log_matrix(self, title: str, matrix: Matrix, *, step: int) -> None:
         """Deliver one prepared matrix at the given model step."""
         self._write(self.tracker.log_matrix, title, matrix, step=step)
+
+    def log_html(self, title: str, series: str, html: str, *, step: int) -> None:
+        """Deliver one self-contained HTML page without interrupting training or silencing metrics."""
+        rank = int(getattr(rank_zero_only, "rank", 0) or 0)
+        if not isinstance(self.tracker, HtmlTracker) or rank != 0 or self.module.global_rank != 0:
+            return
+        try:
+            self.tracker.log_html(title, series, html, step=step)
+        except Exception as exc:
+            log.warning("tracking.%s failed to upload HTML '%s/%s': %s", self.destination, title, series, exc)
 
     def log_artifact(
         self,
