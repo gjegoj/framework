@@ -74,6 +74,11 @@ class ContinuousEncoder(TargetEncoder):
     def has_column(self) -> bool:
         return bool(self._columns)
 
+    @property
+    def columns(self) -> tuple[str, ...]:
+        """Ordered target column names read by this encoder (empty when ``column`` is ``None``)."""
+        return self._columns
+
     def describe(self) -> TargetInfo:
         """Return ``TargetInfo`` for the declared continuous output shape and range."""
         return TargetInfo(

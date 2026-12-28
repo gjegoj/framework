@@ -158,9 +158,9 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 
 ## 2026-12-21
 
-### Dataset Summary Callback (`DatasetSummary` + `data/statistics.py`)
+### Dataset Summary Callback (`DatasetSummary` + `data/statistics.py`) (DONE)
 - **Why:** Inspecting class balance and target value distributions across splits before epoch 0 helps catch data bugs and class imbalance early.
-- **What's needed:** Compute per-split target distributions in `data/` (explicitly opt-in because dense masks require a full pass) and display them as Rich tables (plus optional tracker bar charts) in a `dataset_summary` callback.
+- **Done:** Implemented `core/statistics.py`, single-pass `data/statistics.py` (`Label`, `Multilabel`, `Continuous`, opt-in `Mask`, `Identity`, per-source breakdown), standalone tabbed HTML report in `mlviz/summary.py`, and `dataset_summary` callback logging a unified `Dataset` table (plus warning lines for data issues) and uploading `dataset/summary` HTML to `HtmlTracker` destinations.
 
 ### Scheduled Loss Parameter Annealing (`Anneal`) (DONE)
 - **Why:** Useful for ramping task weights, composite term weights, or scalar loss hyperparameters (e.g. focal `gamma`, ArcFace `margin`, `label_smoothing`) across epochs.

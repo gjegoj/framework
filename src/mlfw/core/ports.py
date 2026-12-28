@@ -207,3 +207,10 @@ class HtmlTracker(Protocol):
     """Tracker destination capable of rendering self-contained HTML pages inline."""
 
     def log_html(self, title: str, series: str, html: str, *, step: int) -> None: ...
+
+
+@runtime_checkable
+class SummaryTracker(Protocol):
+    """Tracker destination capable of storing run-level scalar summary metrics (single values)."""
+
+    def log_summary(self, metrics: Mapping[str, float]) -> None: ...

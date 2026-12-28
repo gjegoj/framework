@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -76,12 +77,22 @@ class TableDataset(Dataset[Sample]):
                 f"TableDataset: meta_columns {missing_meta} not found in table columns {list(frame.columns)}.",
             )
         self._length = len(frame)
-        self._columns: dict[str, list[Any]] = {str(col): frame[col].tolist() for col in frame.columns}
+        self._columns: dict[str, tuple[Any, ...]] = {str(col): tuple(frame[col].tolist()) for col in frame.columns}
         self._inputs = dict(inputs)
         self._targets = dict(targets)
         self._aux = dict(aux or {})
         self.transforms = tuple(transforms)
         self._meta_columns = tuple(meta_columns)
+
+    @property
+    def columns(self) -> Mapping[str, tuple[Any, ...]]:
+        """Read-only view of immutable raw table columns retained for loading and summary statistics."""
+        return MappingProxyType(self._columns)
+
+    @property
+    def targets(self) -> Mapping[str, TargetEncoder]:
+        """Read-only view of active target encoders attached to this dataset."""
+        return MappingProxyType(self._targets)
 
     def resolve_source(self, input_name: str, row_index: int) -> str | None:
         """Return the source path or URL for ``input_name`` at ``row_index`` without decoding pixels."""

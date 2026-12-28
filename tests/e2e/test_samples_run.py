@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
-import json
-import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -16,46 +14,22 @@ import pytest
 import yaml
 from PIL import Image
 
+from e2e.conftest import HtmlRecordingTracker, extract_html_payload
 from mlfw.callbacks.samples import SampleGrid
 from mlfw.config import load_config
-from mlfw.core import Category, ComponentCatalog, ConfigError, Curve, ExperimentTracker, HtmlTracker, Matrix
+from mlfw.core import Category, ComponentCatalog, ConfigError
 from mlfw.pipeline import load_builtin_packages, run_experiment
 from mlfw.pipeline.build import build_experiment
 
 pytestmark = pytest.mark.e2e
 
 
-class _HtmlRecordingTracker(ExperimentTracker, HtmlTracker):
-    def __init__(self) -> None:
-        self.pages: list[tuple[str, str, str, int]] = []
-        self.finishes: list[bool] = []
-
-    def start(self, config: Mapping[str, Any]) -> None:
-        pass
-
-    def log_scalar(self, key: str, value: float, *, step: int, class_series: tuple[str, str] | None = None) -> None:
-        pass
-
-    def log_curve(self, title: str, series: str, curve: Curve, *, step: int) -> None:
-        pass
-
-    def log_matrix(self, title: str, matrix: Matrix, *, step: int) -> None:
-        pass
-
-    def log_html(self, title: str, series: str, html: str, *, step: int) -> None:
-        self.pages.append((title, series, html, step))
-
-    def finish(self, *, failed: bool) -> None:
-        self.finishes.append(failed)
-
-
 def _extract_payload(html_doc: str) -> dict[str, Any]:
-    assert html_doc.startswith("<!doctype html>")
-    assert not re.search(r'(src|href)\s*=\s*["\']https?://', html_doc)
-    match = re.search(r'<script id="mlviz-data" type="application/json">(.*?)</script>', html_doc, re.DOTALL)
-    assert match is not None
-    payload: dict[str, Any] = json.loads(match.group(1))
+    payload: dict[str, Any] = extract_html_payload(html_doc, script_id="mlviz-data")
     return payload
+
+
+_HtmlRecordingTracker = HtmlRecordingTracker
 
 
 def _decode_data_uri(uri: str) -> np.ndarray[Any, Any]:

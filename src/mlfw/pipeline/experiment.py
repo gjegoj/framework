@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import shlex
 import sys
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -78,7 +79,15 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
             metrics = _extract_scalar_metrics(trainer.callback_metrics)
             best_checkpoint = _best_checkpoint_path(built.callbacks)
             if config.run.test:
-                metrics.update(_evaluate_test_split(trainer, built, best_checkpoint))
+                has_test = built.data.dataset_info.split_sizes.get(Stage.TEST, 0) > 0
+                if has_test:
+                    metrics.update(_evaluate_test_split(trainer, built, best_checkpoint))
+                _log_summary_metrics(
+                    metrics,
+                    stage=Stage.TEST if has_test else Stage.VAL,
+                    hidden_keys=built.training_module.class_metric_keys(),
+                    loggers=loggers,
+                )
             if best_checkpoint is not None:
                 log.info("Best checkpoint: %s", best_checkpoint)
                 for logger in loggers:
@@ -123,7 +132,14 @@ def evaluate_checkpoint(
             checkpoint_path,
         )
         trainer.test(built.training_module, datamodule=built.data, verbose=False)
-        return _extract_scalar_metrics(trainer.callback_metrics)
+        metrics = _extract_scalar_metrics(trainer.callback_metrics)
+        _log_summary_metrics(
+            metrics,
+            stage=Stage.TEST,
+            hidden_keys=built.training_module.class_metric_keys(),
+            loggers=loggers,
+        )
+        return metrics
 
 
 def _validate_resume_checkpoint(path: Path) -> None:
@@ -297,6 +313,41 @@ def _extract_scalar_metrics(raw_metrics: Mapping[str, Any]) -> dict[str, float]:
         name: float(value.detach().cpu().item()) if isinstance(value, Tensor) else float(value)
         for name, value in raw_metrics.items()
     }
+
+
+def _log_summary_metrics(
+    metrics: Mapping[str, float],
+    *,
+    stage: Stage,
+    hidden_keys: Collection[str],
+    loggers: Sequence[TrackerLogger],
+) -> None:
+    summary = _extract_summary_metrics(metrics, stage=stage, hidden_keys=hidden_keys)
+    if not summary:
+        return
+    log.info("Logged %d summary metrics (%s)", len(summary), stage)
+    for logger in loggers:
+        logger.log_summary(summary)
+
+
+def _extract_summary_metrics(
+    metrics: Mapping[str, float],
+    *,
+    stage: Stage,
+    hidden_keys: Collection[str],
+) -> dict[str, float]:
+    """Select finite headline metrics for ``stage``, strip its prefix, and round to 3 significant digits."""
+    prefix = f"{stage}/"
+    summary: dict[str, float] = {}
+    for key in sorted(metrics):
+        if key in hidden_keys or not key.startswith(prefix):
+            continue
+        value = float(metrics[key])
+        if not math.isfinite(value):
+            continue
+        rounded = float(f"{value:.3g}")
+        summary[key.removeprefix(prefix)] = 0.0 if rounded == 0.0 else rounded
+    return summary
 
 
 def _run_post_fit_export(

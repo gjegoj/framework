@@ -19,13 +19,24 @@ from mlfw.data.registry import input_registry, sampler_registry, source_registry
 from mlfw.data.samplers import TrainSampler, WeightedClassSampler
 from mlfw.data.sources import CAP_SEED, SOURCE_COLUMN, TableSource, cap_frame
 from mlfw.data.splits import ColumnSplit, GroupSplit, RandomSplit, StratifiedSplit
+from mlfw.data.statistics import (
+    CategoryData,
+    DatasetStatistics,
+    IdentityData,
+    NumericData,
+    SliceStatistics,
+    collect_dataset_statistics,
+)
 
 __all__ = [
     "CAP_SEED",
     "SOURCE_COLUMN",
+    "CategoryData",
     "ColumnSplit",
     "ContinuousEncoder",
+    "DatasetStatistics",
     "GroupSplit",
+    "IdentityData",
     "IdentityEncoder",
     "ImageEncoder",
     "InputEncoder",
@@ -33,9 +44,11 @@ __all__ = [
     "MaskEncoder",
     "MaskInputEncoder",
     "MultilabelEncoder",
+    "NumericData",
     "PreparedData",
     "RandomSplit",
     "RawEncoder",
+    "SliceStatistics",
     "StratifiedSplit",
     "TableDataset",
     "TableSource",
@@ -45,6 +58,7 @@ __all__ = [
     "WeightedClassSampler",
     "cap_frame",
     "collate_batch",
+    "collect_dataset_statistics",
     "input_registry",
     "prepare_table_data",
     "sampler_registry",

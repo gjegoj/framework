@@ -202,6 +202,16 @@ class ClearMLTracker(ExperimentTracker):
             file_extension="html",
         )
 
+    def log_summary(self, metrics: Mapping[str, float]) -> None:
+        """Report run-level headline metrics as ClearML single values for experiment comparison."""
+        task = self._active_task
+        logger = task.get_logger()
+        for name, value in metrics.items():
+            if not math.isfinite(value):
+                log.warning("ClearML task %s skipped summary %s=%s", task.id, name, value)
+                continue
+            logger.report_single_value(name=name, value=value)
+
     def log_artifact(
         self,
         path: Path,

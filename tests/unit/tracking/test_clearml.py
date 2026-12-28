@@ -564,3 +564,35 @@ def test_log_html_destination_failure_does_not_block_scalars(
     pl_logger.log_metrics({"val/loss": 0.5}, step=2)
     logger.report_scalar.assert_called_once_with(title="loss", series="val", value=0.5, iteration=0)
     tracker.finish(failed=False)
+
+
+def test_clearml_log_summary_skips_non_finite_and_isolates_errors(
+    tmp_path: Path,
+    sdk: Mock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from lightning import LightningModule
+
+    from mlfw.tracking import ClearMLTracker
+    from mlfw.training.logger import TrackerLogger
+
+    tracker = ClearMLTracker("colors", "summary-run")
+    tracker.start({"training": {"epochs": 1}})
+    logger = sdk.init.return_value.get_logger.return_value
+
+    with caplog.at_level("WARNING", logger="mlfw.tracking.clearml"):
+        tracker.log_summary({"loss": 0.123, "bad_nan": float("nan"), "bad_inf": float("inf"), "acc": 0.85})
+    assert logger.report_single_value.call_args_list == [
+        call(name="loss", value=0.123),
+        call(name="acc", value=0.85),
+    ]
+    assert "bad_nan" in caplog.text
+    assert "bad_inf" in caplog.text
+
+    logger.report_single_value.side_effect = RuntimeError("single value denied")
+    pl_logger = TrackerLogger("clearml", tracker, LightningModule(), tmp_path)
+    with caplog.at_level("WARNING", logger="mlfw.training.logger"):
+        pl_logger.log_summary({"loss": 0.5})
+    assert "single value denied" in caplog.text
+    assert pl_logger.error is None
+    tracker.finish(failed=False)

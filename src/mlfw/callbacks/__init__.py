@@ -1,6 +1,7 @@
 """Callback component registrations."""
 
 from mlfw.callbacks.anneal import Anneal
+from mlfw.callbacks.dataset_summary import DatasetSummary
 from mlfw.callbacks.ema import EMA
 from mlfw.callbacks.freeze import Freeze
 from mlfw.callbacks.model_summary import TreeModelSummary
@@ -18,6 +19,7 @@ __all__ = [
     "EMA",
     "SUPPORTED_PREVIEW_KINDS",
     "Anneal",
+    "DatasetSummary",
     "Freeze",
     "ImageNormalization",
     "MetricsProgressBar",

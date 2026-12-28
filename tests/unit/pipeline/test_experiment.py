@@ -1225,3 +1225,90 @@ def test_adapter_warm_start_freeze_horizon_carryover_and_grouped_conv_export(tmp
     grouped_cfg.export["onnx"] = ComponentConfig(target="onnx")
     with pytest.raises(ConfigError, match="cannot merge grouped convolution"):
         build_experiment(grouped_cfg, catalog=catalog)
+
+
+def test_extract_summary_metrics_rounds_to_three_sig_digits_and_filters() -> None:
+    from mlfw.core import Stage
+    from mlfw.pipeline.experiment import _extract_summary_metrics
+
+    raw = {
+        "train/loss": 1.2345,
+        "val/loss": 0.5678,
+        "test/loss": 0.00041234,
+        "test/breed/accuracy": 0.87654,
+        "test/breed/f1_0": 0.91,
+        "test/age/mae": 12.345,
+        "test/age/pearson": float("nan"),
+        "test/zero": -0.000000001 * 0.0,
+    }
+    summary = _extract_summary_metrics(raw, stage=Stage.TEST, hidden_keys={"test/breed/f1_0"})
+    assert summary == {
+        "age/mae": 12.3,
+        "breed/accuracy": 0.877,
+        "loss": 0.000412,
+        "zero": 0.0,
+    }
+
+
+def test_run_experiment_and_evaluate_checkpoint_log_summary_metrics(tmp_path: Path) -> None:
+    from collections.abc import Mapping
+
+    from mlfw.core import SummaryTracker
+    from unit.pipeline.test_tracking import RecordingTracker
+
+    class _SummaryRecordingTracker(RecordingTracker, SummaryTracker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.summaries: list[dict[str, float]] = []
+
+        def log_summary(self, metrics: Mapping[str, float]) -> None:
+            self.summaries.append(dict(metrics))
+
+    def _run(name: str, *, run_test: bool, test_size: float) -> tuple[_SummaryRecordingTracker, Path | None]:
+        tracker = _SummaryRecordingTracker()
+        catalog = load_builtin_packages(ComponentCatalog())
+        catalog.registry(Category.TRACKING).register("record_summary")(lambda: tracker)
+        run_root = tmp_path / name
+        run_root.mkdir()
+        cfg = make_config(run_root)
+        cfg.run.test = run_test
+        cfg.data.split = cfg.data.split.model_copy(update={"test_size": test_size})
+        cfg.tasks["label"].metrics["per_class_f1"] = MetricConfig(target="MulticlassF1Score", average="none")
+        cfg.callbacks["ckpt"] = ComponentConfig(
+            target="ModelCheckpoint", monitor="val/loss", dirpath=cfg.run.output_dir
+        )
+        cfg.tracking["team"] = ComponentConfig(target="record_summary")
+        result = run_experiment(cfg, catalog=catalog)
+        return tracker, result.best_checkpoint
+
+    # 1. run.test=True with test split -> test metrics without prefix, no per-class leaves.
+    tracker_test, best_ckpt = _run("with_test", run_test=True, test_size=0.25)
+    assert len(tracker_test.summaries) == 1
+    assert "loss" in tracker_test.summaries[0]
+    assert not any(key.startswith("test/") for key in tracker_test.summaries[0])
+    assert not any("per_class_f1" in key for key in tracker_test.summaries[0])
+    assert best_ckpt is not None
+
+    # 2. run.test=True without test split -> falls back to val metrics without prefix.
+    tracker_val, _ = _run("val_fallback", run_test=True, test_size=0.0)
+    assert len(tracker_val.summaries) == 1
+    assert "loss" in tracker_val.summaries[0]
+    assert not any(key.startswith("val/") for key in tracker_val.summaries[0])
+
+    # 3. run.test=False -> no summary logged.
+    tracker_off, _ = _run("no_test", run_test=False, test_size=0.25)
+    assert tracker_off.summaries == []
+
+    # 4. Standalone mlfw test (evaluate_checkpoint) logs test summary metrics.
+    eval_tracker = _SummaryRecordingTracker()
+    eval_catalog = load_builtin_packages(ComponentCatalog())
+    eval_catalog.registry(Category.TRACKING).register("record_summary")(lambda: eval_tracker)
+    eval_cfg = make_config(tmp_path / "with_test")
+    eval_cfg.data.split = eval_cfg.data.split.model_copy(update={"test_size": 0.25})
+    eval_cfg.tasks["label"].metrics["per_class_f1"] = MetricConfig(target="MulticlassF1Score", average="none")
+    eval_cfg.tracking["team"] = ComponentConfig(target="record_summary")
+    evaluate_checkpoint(eval_cfg, checkpoint=best_ckpt, catalog=eval_catalog)
+    assert len(eval_tracker.summaries) == 1
+    assert "loss" in eval_tracker.summaries[0]
+    assert not any(key.startswith("test/") for key in eval_tracker.summaries[0])
+    assert not any("per_class_f1" in key for key in eval_tracker.summaries[0])

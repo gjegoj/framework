@@ -22,6 +22,7 @@ from torch import nn
 from mlfw.callbacks import (
     SUPPORTED_PREVIEW_KINDS,
     Anneal,
+    DatasetSummary,
     Freeze,
     ImageNormalization,
     PreviewKind,
@@ -40,7 +41,7 @@ from mlfw.core import (
     Modality,
     Stage,
 )
-from mlfw.data import PreparedData
+from mlfw.data import PreparedData, collect_dataset_statistics
 from mlfw.losses import CompositeLoss
 from mlfw.models import Adapter, ImageModel, Model
 from mlfw.pipeline.tasks import validate_loss_monitor
@@ -53,6 +54,7 @@ _SINGLETON_CALLBACKS: tuple[tuple[type[Callback], str], ...] = (
     (WeightAveraging, "weight averaging"),
     (ModelSummary, "model summary"),
     (ProgressBar, "progress bar"),
+    (DatasetSummary, "dataset summary"),
 )
 _MISSING = object()
 
@@ -136,6 +138,13 @@ def build_callbacks(
                 config.training.max_epochs,
                 annealed_targets,
                 tasks_without_loss=tasks_without_loss,
+            )
+        if isinstance(callback, DatasetSummary) and prepared is not None:
+            has_html = any(isinstance(tracker, HtmlTracker) for tracker in (trackers or {}).values())
+            callback.attach(
+                report_name=f"{config.run.project} · {config.run.name}",
+                collect_stats=partial(collect_dataset_statistics, prepared, include_masks=callback.include_masks),
+                has_html_tracker=has_html,
             )
         if isinstance(callback, SampleGrid):
             _attach_sample_grid(

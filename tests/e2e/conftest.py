@@ -1,13 +1,55 @@
 """Local image classification fixtures."""
 
-from collections.abc import Callable
+import json
+import re
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
 import yaml
 from PIL import Image
+
+from mlfw.core import Curve, ExperimentTracker, HtmlTracker, Matrix
+
+
+class HtmlRecordingTracker(ExperimentTracker, HtmlTracker):
+    """Minimal in-memory tracker recording uploaded HTML reports and run completion status."""
+
+    def __init__(self) -> None:
+        self.pages: list[tuple[str, str, str, int]] = []
+        self.finishes: list[bool] = []
+
+    def start(self, config: Mapping[str, Any]) -> None:
+        pass
+
+    def log_scalar(self, key: str, value: float, *, step: int, class_series: tuple[str, str] | None = None) -> None:
+        pass
+
+    def log_curve(self, title: str, series: str, curve: Curve, *, step: int) -> None:
+        pass
+
+    def log_matrix(self, title: str, matrix: Matrix, *, step: int) -> None:
+        pass
+
+    def log_html(self, title: str, series: str, html: str, *, step: int) -> None:
+        self.pages.append((title, series, html, step))
+
+    def finish(self, *, failed: bool) -> None:
+        self.finishes.append(failed)
+
+
+def extract_html_payload(html_doc: str, *, script_id: str) -> dict[str, Any]:
+    """Assert an HTML report is self-contained and parse its embedded JSON script payload."""
+    assert html_doc.startswith("<!doctype html>")
+    assert not re.search(r'(src|href)\s*=\s*["\']https?://', html_doc)
+    pattern = rf'<script id="{re.escape(script_id)}" type="application/json">(.*?)</script>'
+    match = re.search(pattern, html_doc, re.DOTALL)
+    assert match is not None
+    payload: dict[str, Any] = json.loads(match.group(1))
+    return payload
 
 
 @pytest.fixture

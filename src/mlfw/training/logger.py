@@ -21,6 +21,7 @@ from mlfw.core import (
     HtmlTracker,
     Matrix,
     Stage,
+    SummaryTracker,
 )
 from mlfw.metrics.results import MetricResults
 
@@ -81,6 +82,16 @@ class TrackerLogger(Logger):
             self.tracker.log_html(title, series, html, step=step)
         except Exception as exc:
             log.warning("tracking.%s failed to upload HTML '%s/%s': %s", self.destination, title, series, exc)
+
+    def log_summary(self, metrics: Mapping[str, float]) -> None:
+        """Deliver run-level summary metrics without interrupting completion or silencing artifacts."""
+        rank = int(getattr(rank_zero_only, "rank", 0) or 0)
+        if not metrics or not isinstance(self.tracker, SummaryTracker) or rank != 0 or self.module.global_rank != 0:
+            return
+        try:
+            self.tracker.log_summary(metrics)
+        except Exception as exc:
+            log.warning("tracking.%s failed to report summary metrics: %s", self.destination, exc)
 
     def log_artifact(
         self,
