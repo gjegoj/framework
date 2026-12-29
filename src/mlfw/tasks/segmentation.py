@@ -19,7 +19,7 @@ from mlfw.core import (
     TargetInfo,
     TensorInfo,
 )
-from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, validate_supervised_loss
+from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, FocalLoss, iter_loss_terms, validate_supervised_loss
 from mlfw.tasks._export import Sigmoid, Softmax
 from mlfw.tasks.base import MetricInputs, Task, TaskExport, TaskResult
 from mlfw.tasks.registry import task_registry
@@ -55,9 +55,14 @@ class SegmentationTask(Task):
         return CrossEntropyLoss() if ignore_index is None else CrossEntropyLoss(ignore_index=ignore_index)
 
     def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
-        """Compute unweighted segmentation loss, validating spatial shapes and guarding all-ignored masks."""
+        """Compute unweighted segmentation loss, guarding all-ignored masks for external/composite losses."""
         logits, mask = self._prepare_batch(model_output, batch)
-        if self.target_info.ignore_index is not None and not (mask != self.target_info.ignore_index).any():
+        loss = self.require_loss()
+        if (
+            self.target_info.ignore_index is not None
+            and not _handles_all_ignored(loss)
+            and not (mask != self.target_info.ignore_index).any()
+        ):
             return self.zero_loss(logits)
         return self.apply_loss(logits, mask)
 
@@ -121,9 +126,14 @@ class BinarySegmentationTask(Task):
         return BinaryCrossEntropyLoss(ignore_index=self.target_info.ignore_index)
 
     def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
-        """Compute unweighted binary segmentation loss, validating shapes and guarding all-ignored masks."""
+        """Compute unweighted binary segmentation loss, guarding all-ignored masks for external/composite losses."""
         logits, mask = self._prepare_batch(model_output, batch)
-        if self.target_info.ignore_index is not None and not (mask != self.target_info.ignore_index).any():
+        loss = self.require_loss()
+        if (
+            self.target_info.ignore_index is not None
+            and not _handles_all_ignored(loss)
+            and not (mask != self.target_info.ignore_index).any()
+        ):
             return self.zero_loss(logits)
         return self.apply_loss(logits, mask)
 
@@ -155,6 +165,14 @@ class BinarySegmentationTask(Task):
         mask = self._require_target(batch)
         _validate_mask_shapes(logits, mask, channels=1, context=self._context)
         return logits, mask.long()
+
+
+_ALL_IGNORED_SAFE_LOSSES = (CrossEntropyLoss, BinaryCrossEntropyLoss, FocalLoss)
+
+
+def _handles_all_ignored(loss: nn.Module) -> bool:
+    """Return True when every leaf loss handles all-ignored targets on-device without NaN."""
+    return all(isinstance(term, _ALL_IGNORED_SAFE_LOSSES) for _, term in iter_loss_terms(loss))
 
 
 def _validate_mask_shapes(logits: Tensor, mask: Tensor, *, channels: int, context: str) -> None:

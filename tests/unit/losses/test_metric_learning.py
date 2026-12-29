@@ -69,6 +69,8 @@ def test_arcface_ignore_index_soft_target_refusal_and_registry() -> None:
     all_ignored = loss_fn(embeddings, torch.tensor([255, 255, 255]))
     assert all_ignored.item() == 0.0
     all_ignored.backward()
+    assert embeddings.grad is not None and torch.isfinite(embeddings.grad).all()
+    assert torch.equal(embeddings.grad, torch.zeros_like(embeddings))
 
     with pytest.raises(DataError, match="soft targets"):
         loss_fn(embeddings, torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))
@@ -77,6 +79,32 @@ def test_arcface_ignore_index_soft_target_refusal_and_registry() -> None:
         ArcFaceLoss(num_classes=3, embedding_dim=4, margin=math.pi)
     with pytest.raises(ConfigError, match="scale"):
         CosineArcFaceLoss(scale=0.0)
+
+
+@pytest.mark.parametrize(
+    ("loss_fn", "inputs"),
+    [
+        (ArcFaceLoss(num_classes=3, embedding_dim=4, margin=0.3, scale=32.0, ignore_index=255), torch.randn(3, 4)),
+        (CosineArcFaceLoss(margin=0.3, scale=32.0, ignore_index=255), torch.randn(3, 3).clamp(-0.99, 0.99)),
+    ],
+    ids=["arcface", "cosine_arcface"],
+)
+def test_angular_margin_losses_match_filtered_reference_on_partial_ignore_index(
+    loss_fn: ArcFaceLoss | CosineArcFaceLoss, inputs: torch.Tensor
+) -> None:
+    partial_labels = torch.tensor([0, 255, 2])
+    cand_in = inputs.detach().clone().requires_grad_(True)
+    ref_in = inputs.detach()[torch.tensor([0, 2])].clone().requires_grad_(True)
+
+    loss_partial = loss_fn(cand_in, partial_labels)
+    loss_ref = loss_fn(ref_in, torch.tensor([0, 2]))
+    torch.testing.assert_close(loss_partial, loss_ref)
+
+    loss_partial.backward()
+    loss_ref.backward()
+    assert cand_in.grad is not None and ref_in.grad is not None
+    torch.testing.assert_close(cand_in.grad[[0, 2]], ref_in.grad)
+    assert torch.equal(cand_in.grad[1], torch.zeros(inputs.shape[1]))
 
 
 def test_cosine_head_and_cosine_arcface_work_with_2d_and_pooled_4d_features() -> None:

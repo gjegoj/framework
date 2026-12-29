@@ -75,6 +75,16 @@ def test_segmentation_handles_all_ignored_mask_and_composite_loss() -> None:
     assert set(comp_res.logs) == {"loss_ce", "loss_dice"}
     assert torch.isfinite(comp_res.loss)
 
+    # External/composite losses (raw nn.CrossEntropyLoss returns NaN on all-ignored masks) keep zero_loss guard.
+    ext_logits = logits.detach().clone().requires_grad_(True)
+    ext_zero = task.compute_loss(
+        ModelOutput(outputs={"mask": ext_logits}), Batch(inputs={}, size=2, targets={"mask": all_ignored}), Stage.TRAIN
+    )
+    assert ext_zero.loss.item() == 0.0
+    ext_zero.loss.backward()
+    assert ext_logits.grad is not None and torch.isfinite(ext_logits.grad).all()
+    assert torch.equal(ext_logits.grad, torch.zeros_like(ext_logits))
+
 
 @pytest.mark.parametrize(
     ("target", "error"),

@@ -151,20 +151,18 @@ def _angular_margin_loss(
         )
 
     labels = targets.long()
+    valid: Tensor | None = None
+    safe_labels = labels
     if ignore_index is not None:
         valid = labels != ignore_index
-        if not valid.any():
-            return (cosines * 0.0).sum()
-        if not valid.all():
-            cosines = cosines[valid]
-            labels = labels[valid]
+        safe_labels = torch.where(valid, labels, 0)
 
     # Run angle math in float32 with autocast disabled: in fp16/bf16 (1 - 1e-7) rounds to 1.0,
     # making d/dx arccos(x) infinite and producing NaN gradients on converged samples.
     with torch.autocast(device_type=cosines.device.type, enabled=False):
         cosines_f32 = cosines.float()
         rows = torch.arange(len(labels), device=cosines_f32.device)
-        target_cos = cosines_f32[rows, labels]
+        target_cos = cosines_f32[rows, safe_labels]
         angles = target_cos.clamp(-_COSINE_LIMIT, _COSINE_LIMIT).arccos()
         # Beyond pi - margin, cos(theta + margin) rises again; continue linearly from -1 with slope +1 in cos(theta)
         # so the penalty stays continuous and strictly monotonic across the entire [0, pi) margin range.
@@ -174,5 +172,9 @@ def _angular_margin_loss(
             target_cos + math.cos(margin) - 1.0,
         )
         penalized = cosines_f32.clone()
-        penalized[rows, labels] = pushed
-        return F.cross_entropy(penalized * scale, labels)
+        penalized[rows, safe_labels] = pushed
+        if valid is None:
+            return F.cross_entropy(penalized * scale, labels)
+        assert ignore_index is not None
+        loss_sum = F.cross_entropy(penalized * scale, labels, ignore_index=ignore_index, reduction="sum")
+        return loss_sum / valid.sum().clamp_min(1)

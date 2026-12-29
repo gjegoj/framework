@@ -53,21 +53,36 @@ class CrossEntropyLoss(nn.CrossEntropyLoss):
         """Compute cross-entropy over valid samples/pixels."""
         if target.is_floating_point():
             valid = target.sum(dim=1) > 0.0
-            if not valid.any():
-                return (input * 0.0).sum()
-            if not valid.all():
-                input, target = input[valid], target[valid]
-            return F.cross_entropy(
+            per_item = F.cross_entropy(
                 input,
                 target,
                 weight=self.weight,
-                reduction=self.reduction,
+                reduction="none",
                 label_smoothing=self.label_smoothing,
             )
+            if self.reduction == "mean":
+                return _masked_mean(per_item, valid)
+            masked = torch.where(valid, per_item, 0.0)
+            return masked.sum() if self.reduction == "sum" else masked
 
-        if not (target != self.ignore_index).any():
-            return (input * 0.0).sum()
-        return super().forward(input, target)
+        if self.reduction != "mean":
+            return super().forward(input, target)
+
+        loss_sum = F.cross_entropy(
+            input,
+            target,
+            weight=self.weight,
+            ignore_index=self.ignore_index,
+            reduction="sum",
+            label_smoothing=self.label_smoothing,
+        )
+        valid = target != self.ignore_index
+        if self.weight is None:
+            return loss_sum / valid.sum().clamp_min(1)
+        indices = target.long().masked_fill(~valid, 0)
+        weight_sum = self.weight.to(dtype=loss_sum.dtype)[indices].masked_fill(~valid, 0.0).sum()
+        empty = weight_sum == 0
+        return loss_sum.masked_fill(empty, 0.0) / weight_sum.masked_fill(empty, 1.0)
 
 
 @loss_registry.register("bce")
@@ -103,12 +118,10 @@ class BinaryCrossEntropyLoss(nn.Module):
         pos_weight = self._broadcast_pos_weight(logits)
         if valid is None:
             return F.binary_cross_entropy_with_logits(logits, target_probs, pos_weight=pos_weight)
-        if not valid.any():
-            return (logits * 0.0).sum()
         element_losses = F.binary_cross_entropy_with_logits(
             logits, target_probs, pos_weight=pos_weight, reduction="none"
         )
-        return element_losses[valid].mean()
+        return _masked_mean(element_losses, valid)
 
     def _broadcast_pos_weight(self, outputs: Tensor) -> Tensor | None:
         if self.pos_weight is None:
@@ -172,10 +185,6 @@ class FocalLoss(nn.Module):
 
         if targets.is_floating_point():
             valid = targets.sum(dim=1) > 0.0
-            if not valid.any():
-                return (outputs * 0.0).sum()
-            if not valid.all():
-                outputs, targets = outputs[valid], targets[valid]
             log_probs = F.log_softmax(outputs, dim=1)
             probs = log_probs.exp()
             pt = (targets * probs).sum(dim=1)
@@ -185,7 +194,7 @@ class FocalLoss(nn.Module):
                 alpha_view = self.alpha.view(1, -1, *([1] * (outputs.ndim - 2)))
                 weighted = targets * alpha_view
             ce = -(weighted * log_probs).sum(dim=1)
-            return (self._focal_weight(pt) * ce).mean()
+            return _masked_mean(self._focal_weight(pt) * ce, valid)
 
         ce = F.cross_entropy(
             outputs,
@@ -195,11 +204,9 @@ class FocalLoss(nn.Module):
             reduction="none",
         )
         valid = targets != self.ignore_index
-        if not valid.any():
-            return (outputs * 0.0).sum()
         safe_targets = torch.where(valid, targets.long(), 0)
         pt = outputs.softmax(dim=1).gather(1, safe_targets.unsqueeze(1)).squeeze(1)
-        return (self._focal_weight(pt) * ce)[valid].mean()
+        return _masked_mean(self._focal_weight(pt) * ce, valid)
 
     def _focal_weight(self, pt: Tensor) -> Tensor:
         if self.gamma == 0.0:
@@ -230,9 +237,16 @@ class FocalLoss(nn.Module):
             loss = alpha_factor * loss
         if valid is None:
             return loss.mean()
-        if not valid.any():
-            return (logits * 0.0).sum()
-        return loss[valid].mean()
+        return _masked_mean(loss, valid)
+
+
+def _masked_mean(values: Tensor, valid: Tensor) -> Tensor:
+    """Mean over entries where ``valid`` is True without host-device sync; returns 0 with live grad if none valid."""
+    masked = torch.where(valid, values, 0.0)
+    denom = valid.sum().clamp_min(1)
+    if masked.dtype in (torch.float16, torch.bfloat16):
+        return (masked.float().sum() / denom).to(dtype=masked.dtype)
+    return masked.sum() / denom
 
 
 def _parse_pos_weight(pos_weight: float | Sequence[float] | None) -> Tensor | None:
