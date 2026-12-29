@@ -4,7 +4,7 @@
 
 ## Quick start
 
-Before you begin, install Python 3.12 or later and [uv](https://docs.astral.sh/uv/).
+Before you begin, install Python 3.14 or later and [uv](https://docs.astral.sh/uv/).
 
 1. Sync project dependencies:
 

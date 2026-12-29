@@ -189,7 +189,7 @@ def _coerce_args(
     callable_target = unwrapped.__init__ if inspect.isclass(unwrapped) else unwrapped
     try:
         hints = get_type_hints(callable_target)
-    except (NameError, TypeError, AttributeError):
+    except NameError, TypeError, AttributeError:
         return kwargs
 
     coerced = dict(kwargs)

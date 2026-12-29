@@ -133,7 +133,7 @@ class TableDataset(Dataset[Sample]):
         return tuple(fields)
 
     @contextmanager
-    def use_file_reader(self, reader: FileReader) -> Generator[None, None, None]:
+    def use_file_reader(self, reader: FileReader) -> Generator[None]:
         """Temporarily attach ``reader`` to shallow copies of built-in file encoders on this dataset."""
         original = self._inputs, self._targets, self._aux
         try:

@@ -18,7 +18,7 @@ from mlfw.export.registry import export_registry
 
 
 @contextmanager
-def _suppress_jit_deprecation() -> Generator[None, None, None]:
+def _suppress_jit_deprecation() -> Generator[None]:
     """Silence PyTorch's `torch.jit` authoring deprecation warnings when TorchScript was explicitly requested."""
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r"`torch\.jit\.", category=DeprecationWarning)

@@ -112,7 +112,7 @@ def _resolve_model_config(
 def _filter_accepted_kwargs(target: Callable[..., Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
     try:
         parameters = inspect.signature(target).parameters
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return dict(overrides)
     if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
         return dict(overrides)
@@ -197,7 +197,7 @@ def _plan_heads(
 
 
 @contextmanager
-def probe_mode(model: Model) -> Generator[None, None, None]:
+def probe_mode(model: Model) -> Generator[None]:
     """Inspect example outputs without gradients or updates to running statistics."""
     modes = {module: module.training for module in model.modules()}
     try:

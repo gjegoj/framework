@@ -35,7 +35,7 @@ from mlfw.pipeline import (
 
 
 @contextmanager
-def _exit_on_error(console: Console) -> Generator[None, None, None]:
+def _exit_on_error(console: Console) -> Generator[None]:
     try:
         yield
     except KeyboardInterrupt as exc:

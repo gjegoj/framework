@@ -210,7 +210,7 @@ def _build_manifest(
 
 
 @contextmanager
-def _export_context(graph: DeployableModel) -> Generator[None, None, None]:
+def _export_context(graph: DeployableModel) -> Generator[None]:
     """Run export in CPU eval mode and restore caller device and training flags."""
     tensor: Tensor | None = next(graph.parameters(), None)
     if tensor is None:

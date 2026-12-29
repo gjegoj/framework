@@ -217,7 +217,7 @@ def test_inspect_preserves_metric_choices_and_optional_types() -> None:
     assert result.exit_code == 0
     assert "'weighted'" in result.stdout
     assert "'samplewise'" in result.stdout
-    assert "Optional[int]" in result.stdout
+    assert "int | None" in result.stdout
 
 
 def test_cli_schema_writes_json_file(isolated_cli: typer.Typer, tmp_path: Path) -> None:

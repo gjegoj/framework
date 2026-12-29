@@ -9,6 +9,7 @@ from typing import Any
 
 import lightning
 from lightning.pytorch.callbacks import Callback
+from lightning.pytorch.profilers import Profiler
 from torch.utils.data import DataLoader
 
 from mlfw.config import ExperimentConfig, instantiate, validate_experiment_components
@@ -32,6 +33,7 @@ from mlfw.pipeline.optimization import (
     validate_scheduler,
 )
 from mlfw.pipeline.tasks import build_task_shell, build_tasks, validate_head_loss_pairs
+from mlfw.pipeline.trainer import build_profiler
 from mlfw.tasks import Task
 from mlfw.tasks.registry import TASK_PARAMS
 from mlfw.training import TrainingData, TrainingModule
@@ -96,6 +98,7 @@ class BuiltExperiment:
     exporters: dict[str, Exporter]
     prepared: PreparedData
     adapter: Adapter | None = None
+    profiler: Profiler | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +151,7 @@ def validate_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog |
         validate_scheduler(config, scheduler_target)
     _validate_constructor_options("data.loader", DataLoader, config.data.loader.dataloader_kwargs())
     _validate_constructor_options("training", lightning.Trainer, config.training.trainer_kwargs())
+    build_profiler(config)
     return catalog
 
 
@@ -178,6 +182,7 @@ def validate_test(config: ExperimentConfig, *, catalog: ComponentCatalog | None 
     )
     _validate_constructor_options("data.loader", DataLoader, config.data.loader.dataloader_kwargs())
     _validate_constructor_options("training", lightning.Trainer, config.training.trainer_kwargs())
+    build_profiler(config)
     return catalog
 
 
@@ -286,6 +291,7 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
         exporters=exporters,
         prepared=prepared,
         adapter=adapter,
+        profiler=build_profiler(config),
     )
 
 

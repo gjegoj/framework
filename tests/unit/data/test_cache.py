@@ -633,7 +633,7 @@ def test_cleanup_on_second_split_attach_error(tmp_path: Path, monkeypatch: pytes
     orig_use = TableDataset.use_file_reader
 
     @contextmanager
-    def _fail_on_val(self: TableDataset, reader: Any) -> Generator[None, None, None]:
+    def _fail_on_val(self: TableDataset, reader: Any) -> Generator[None]:
         if self is val_ds:
             raise RuntimeError("attach failed")
         with orig_use(self, reader):

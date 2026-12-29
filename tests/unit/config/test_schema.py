@@ -696,3 +696,74 @@ def test_cache_config_cli_override_and_null_disable(tmp_path: Path) -> None:
 
     disabled = load_config(cfg_path, overrides=["data.cache=null"])
     assert disabled.data.cache is None
+
+
+def test_training_profiler_config_supports_shorthand_explicit_paths_and_validation(tmp_path: Path) -> None:
+    from mlfw.config import ComponentConfig, ProfilerConfig, TrainingConfig, format_config_yaml
+
+    default = TrainingConfig(optimizer=ComponentConfig(target="SGD", lr=0.1))
+    assert default.profiler is None
+    assert "profiler" not in default.trainer_kwargs()
+
+    for kind in ("simple", "advanced", "pytorch"):
+        shorthand = TrainingConfig.model_validate({"optimizer": {"_target_": "SGD"}, "profiler": kind})
+        assert shorthand.profiler == ProfilerConfig(kind=kind, dirpath=None, filename="profile")
+        assert "profiler" not in shorthand.trainer_kwargs()
+
+    explicit = ProfilerConfig.model_validate(
+        {
+            "kind": "pytorch",
+            "dirpath": str(tmp_path / "custom_prof"),
+            "filename": "gpu_run",
+            "with_stack": True,
+            "row_limit": 50,
+        }
+    )
+    assert explicit.kind == "pytorch"
+    assert explicit.dirpath == tmp_path / "custom_prof"
+    assert explicit.filename == "gpu_run"
+    assert explicit.extra_kwargs() == {"with_stack": True, "row_limit": 50}
+
+    nullable = ProfilerConfig.model_validate({"kind": "simple", "dirpath": None, "filename": None})
+    assert nullable.dirpath is None
+    assert nullable.filename is None
+
+    for bad_training in (
+        {"optimizer": {"_target_": "SGD"}, "profiler": ""},
+        {"optimizer": {"_target_": "SGD"}, "profiler": "   "},
+        {"optimizer": {"_target_": "SGD"}, "profiler": "unknown"},
+    ):
+        with pytest.raises(ValidationError):
+            TrainingConfig.model_validate(bad_training)
+
+    for bad_profiler in (
+        {"kind": "bogus"},
+        {"kind": "simple", "dirpath": ""},
+        {"kind": "simple", "dirpath": "   "},
+        {"kind": "simple", "filename": ""},
+        {"kind": "simple", "filename": "   "},
+    ):
+        with pytest.raises(ValidationError):
+            ProfilerConfig.model_validate(bad_profiler)
+
+    cfg_path = tmp_path / "prof.yaml"
+    cfg_path.write_text(
+        "run: {name: prof-cfg}\n"
+        "data:\n"
+        "  source: {_target_: table, path: data.csv}\n"
+        "  inputs: {x: {_target_: image, column: path}}\n"
+        "model: {_target_: dummy}\n"
+        "tasks:\n"
+        "  cls:\n"
+        "    _target_: classification\n"
+        "    target_encoder: {_target_: label, column: y, classes: [a, b]}\n"
+        "    loss: {_target_: cross_entropy}\n"
+        "training: {optimizer: {_target_: SGD, lr: 0.1}, profiler: pytorch}\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path)
+    assert loaded.training.profiler == ProfilerConfig(kind="pytorch", dirpath=None, filename="profile")
+    round_trip_path = tmp_path / "round_trip.yaml"
+    round_trip_path.write_text(format_config_yaml(loaded), encoding="utf-8")
+    reloaded = load_config(round_trip_path)
+    assert reloaded.training.profiler == loaded.training.profiler

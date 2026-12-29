@@ -44,7 +44,7 @@ def resolve_scheduler(scheduler: SchedulerConfig, catalog: ComponentCatalog) -> 
     """Resolve the configured scheduler target, returning ``None`` when lookup fails so schema validation reports it."""
     try:
         return resolve_callable(scheduler, catalog.lookup(Category.SCHEDULERS))
-    except (ConfigError, RegistryError):
+    except ConfigError, RegistryError:
         return None
 
 

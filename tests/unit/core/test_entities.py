@@ -246,7 +246,7 @@ def test_batch_is_frozen_and_tracks_size() -> None:
         def __init__(self, tag: str) -> None:
             self.tag = tag
 
-        def to(self, device: str) -> "_Movable":
+        def to(self, device: str) -> _Movable:
             return _Movable(f"{self.tag}@{device}")
 
     moved = Batch(inputs={"x": _Movable("a"), "text": ["hi"]}, meta={"id": [1]}, size=1).to("cpu")

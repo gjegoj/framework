@@ -165,7 +165,7 @@ def _validate_eval_targets(frames: Mapping[str, pd.DataFrame], targets: Mapping[
 
 
 @contextmanager
-def _encoder_context(stage: str, role: str, name: str) -> Generator[None, None, None]:
+def _encoder_context(stage: str, role: str, name: str) -> Generator[None]:
     try:
         yield
     except (ConfigError, DataError) as exc:

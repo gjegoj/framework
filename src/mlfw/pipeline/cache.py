@@ -35,7 +35,7 @@ def _local_world_size(num_devices: int) -> int:
 
 
 @contextmanager
-def _cache_progress(splits: Sequence[Stage]) -> Generator[Callable[[int, int], None] | None, None, None]:
+def _cache_progress(splits: Sequence[Stage]) -> Generator[Callable[[int, int], None] | None]:
     console = get_console()
     if global_rank() != 0 or not console.is_terminal:
         yield None
@@ -58,7 +58,7 @@ def cached_files(
     prepared: PreparedData,
     *,
     num_devices: int = 1,
-) -> Generator[CacheStats | None, None, None]:
+) -> Generator[CacheStats | None]:
     """Warm and attach the configured mmap file cache for one training session, or no-op when disabled.
 
     Custom loops using ``DataLoader(..., persistent_workers=True)`` must enter this context before

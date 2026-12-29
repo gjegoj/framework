@@ -31,7 +31,7 @@ def read_parameters(target: Callable[..., Any]) -> Mapping[str, inspect.Paramete
     """Return inspectable signature parameters, or None when the signature is unreadable."""
     try:
         sig = inspect.signature(target)
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return None
     return {
         name: param

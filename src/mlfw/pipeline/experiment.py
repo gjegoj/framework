@@ -69,7 +69,12 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
         input_checkpoint = run.checkpoint or run.resume
         if built.exporters and input_checkpoint is not None:
             validate_checkpoint_collision(input_checkpoint, built.exporters, export_destination(run.output_dir))
-        with trainer_session(config, built, callbacks=built.callbacks) as (trainer, loggers):
+        with trainer_session(
+            config,
+            built,
+            callbacks=built.callbacks,
+            profiler=built.profiler,
+        ) as (trainer, loggers):
             _record_run_start(config, loggers)
             with cached_files(config, built.prepared, num_devices=trainer.num_devices):
                 return _fit_and_publish(config, built, trainer, loggers)

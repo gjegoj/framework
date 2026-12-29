@@ -44,7 +44,7 @@ def _require_onnxruntime() -> Any:
 
 
 @contextmanager
-def _quiet_converter_logs() -> Generator[None, None, None]:
+def _quiet_converter_logs() -> Generator[None]:
     """Suppress internal INFO chatter from ``onnxscript`` and ``onnx_ir`` while preserving warnings."""
     loggers = [logging.getLogger(name) for name in _CONVERTER_LOGGERS]
     previous_levels = [logger.level for logger in loggers]

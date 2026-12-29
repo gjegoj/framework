@@ -45,7 +45,7 @@ class FeatureHooks:
         active[1][alias] = output.clone()
 
     @contextmanager
-    def collect(self) -> Generator[dict[str, Tensor], None, None]:
+    def collect(self) -> Generator[dict[str, Tensor]]:
         values: dict[str, Tensor] = {}
         token = _active.set((self, values))
         try:

@@ -529,6 +529,32 @@ class SchedulerConfig(ComponentConfig):
         return self
 
 
+class ProfilerConfig(ForwardSection):
+    """Lightning Trainer profiler settings; extra keys forward to the selected profiler."""
+
+    kind: Literal["simple", "advanced", "pytorch"] = Field(
+        description="Lightning profiler backend: 'simple', 'advanced', or 'pytorch'.",
+    )
+    dirpath: Path | None = Field(
+        default=None,
+        description="Directory for profiler reports and traces (defaults to `<run.output_dir>/profiler`).",
+    )
+    filename: str | None = Field(
+        default="profile",
+        description="Base report filename (set to null to emit the text report into logs instead of a file).",
+    )
+
+    @field_validator("dirpath", "filename", mode="before")
+    @classmethod
+    def _reject_blank_output_option(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("Profiler path option cannot be empty or whitespace.")
+            return cleaned
+        return value
+
+
 class TrainingConfig(ForwardSection):
     """Optimizer, scheduler, and trainer settings; extra keys forward to `lightning.Trainer`."""
 
@@ -541,6 +567,20 @@ class TrainingConfig(ForwardSection):
     optimizer: ComponentConfig = Field(description="Optimizer component (`_target_` and optimizer kwargs).")
     scheduler: SchedulerConfig | None = Field(default=None, description="Optional LR scheduler component.")
     max_epochs: StrictInt = Field(default=10, ge=1, description="Maximum training epochs.")
+    profiler: ProfilerConfig | None = Field(
+        default=None,
+        description="Optional Lightning profiler configuration used during `mlfw train`.",
+    )
+
+    @field_validator("profiler", mode="before")
+    @classmethod
+    def _normalize_profiler(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("training.profiler cannot be empty or whitespace.")
+            return {"kind": cleaned}
+        return value
 
     def trainer_kwargs(self) -> dict[str, Any]:
         """All Trainer keyword arguments excluding optimizer, scheduler, and framework-owned keys."""

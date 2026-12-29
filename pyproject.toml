@@ -2,7 +2,7 @@
 name = "framework"
 version = "0.1.0"
 description = "Clean, explicit, config-driven CV & multimodal training framework"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "albumentationsx[headless]>=2.6.9",
     "clearml>=2.4.2",
@@ -64,7 +64,7 @@ filterwarnings = [
 
 [tool.ruff]
 line-length = 120
-target-version = "py312"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "TRY", "RUF", "PL", "N", "TID252"]
@@ -82,7 +82,7 @@ ban-relative-imports = "all"
 known-first-party = ["mlfw", "mlviz", "tests"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.14"
 mypy_path = "src"
 explicit_package_bases = true
 plugins = ["pydantic.mypy"]

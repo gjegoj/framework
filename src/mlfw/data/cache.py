@@ -512,7 +512,7 @@ def _build_cache_file(
     writer = _CacheWriter(tmp, mode=mode, max_bytes=max_bytes, total_work=total_work, on_progress=on_progress)
     budget_reached = False
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for fields in itertools.batched(_iter_raw_entries(active), workers):
+        for fields in itertools.batched(_iter_raw_entries(active), workers, strict=False):
             if not writer.write_batch(pool, fields):
                 budget_reached = True
                 break
@@ -529,7 +529,7 @@ def cached_dataset_files(
     workers: int = 8,
     cache_dir: Path | None = None,
     on_progress: Callable[[int, int], None] | None = None,
-) -> Generator[CacheStats, None, None]:
+) -> Generator[CacheStats]:
     """Warm a single read-only mmap cache file for selected splits and restore encoders on exit.
 
     Args:
