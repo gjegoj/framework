@@ -11,6 +11,7 @@ from mlfw.config import (
     ComponentConfig,
     ExperimentConfig,
     HeadConfig,
+    LossTermConfig,
     MetricConfig,
     SchedulerConfig,
     format_config_yaml,
@@ -552,7 +553,7 @@ def test_evaluate_checkpoint_matches_run_experiment_and_supports_raw_state_dict(
     expected = {key: value for key, value in result.metrics.items() if key.startswith("test/")}
     assert expected
 
-    actual = evaluate_checkpoint(config, checkpoint=result.best_checkpoint)
+    actual = evaluate_checkpoint(config, checkpoint=result.best_checkpoint).metrics
     assert set(actual) == set(expected)
     for key, value in expected.items():
         assert actual[key] == pytest.approx(value, abs=1e-6)
@@ -563,7 +564,7 @@ def test_evaluate_checkpoint_matches_run_experiment_and_supports_raw_state_dict(
         key.removeprefix("model."): tensor for key, tensor in payload["state_dict"].items() if key.startswith("model.")
     }
     torch.save(raw_model_state, raw_ckpt)
-    raw_metrics = evaluate_checkpoint(config, checkpoint=raw_ckpt)
+    raw_metrics = evaluate_checkpoint(config, checkpoint=raw_ckpt).metrics
     assert set(raw_metrics) == set(expected)
     for key, value in expected.items():
         assert raw_metrics[key] == pytest.approx(value, abs=1e-6)
@@ -580,7 +581,7 @@ def test_evaluate_checkpoint_evaluates_ema_weights(tmp_path: Path) -> None:
     result = run_experiment(config)
     assert result.best_checkpoint is not None
 
-    actual = evaluate_checkpoint(config, checkpoint=result.best_checkpoint)
+    actual = evaluate_checkpoint(config, checkpoint=result.best_checkpoint).metrics
     assert actual["test/loss"] == pytest.approx(result.metrics["test/loss"], abs=1e-6)
 
 
@@ -595,6 +596,89 @@ def test_evaluate_checkpoint_fails_fast_on_missing_file_or_missing_test_split(tm
     ckpt.write_bytes(b"placeholder")
     with pytest.raises(ConfigError, match="non-empty 'test' split"):
         evaluate_checkpoint(no_test_cfg, checkpoint=ckpt)
+
+
+def test_run_experiment_selects_model_checkpoint_when_on_exception_checkpoint_comes_first(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    assert config.data.split is not None
+    config.data.split = config.data.split.model_copy(update={"test_size": 0.25})
+    config.training.max_epochs = 2
+    config.callbacks = {
+        "on_error": ComponentConfig(target="OnExceptionCheckpoint", dirpath=tmp_path / "on_err"),
+        "checkpoint": ComponentConfig(
+            target="ModelCheckpoint",
+            monitor="val/loss",
+            mode="min",
+            dirpath=tmp_path / "ckpts",
+        ),
+    }
+    result = run_experiment(config)
+    assert result.best_checkpoint is not None
+    evaluated = evaluate_checkpoint(config, checkpoint=result.best_checkpoint)
+    assert evaluated.metrics["test/loss"] == pytest.approx(result.metrics["test/loss"], abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("callback_order", "expect_best", "expected_value"),
+    [
+        (("last", "best"), True, 0.5),
+        (("best", "last"), True, 0.5),
+        (("last",), False, 0.75),
+    ],
+)
+def test_run_experiment_skips_empty_model_checkpoint_path_for_best_selection(
+    tmp_path: Path,
+    callback_order: tuple[str, ...],
+    expect_best: bool,
+    expected_value: float,
+) -> None:
+    from mlfw.export import TorchScriptExporter
+
+    catalog = load_builtin_packages(ComponentCatalog())
+
+    @catalog.registry(Category.HEADS).register("zero")
+    def zero_head(in_features: int, out_features: int) -> LinearHead:
+        head = LinearHead(in_features, out_features)
+        torch.nn.init.zeros_(head.fc.bias)
+        return head
+
+    config = make_config(tmp_path)
+    (tmp_path / "data.csv").write_text("feature,label,split\n0,1,train\n0,0,val\n0,0,test\n")
+    config.data.split = ComponentConfig(target="column", column="split")
+    task = config.tasks["label"]
+    task.target = "regression"
+    task.target_encoder = ComponentConfig(target="continuous", column="label")
+    task.head = HeadConfig(target="zero")
+    task.metrics = {"mae": MetricConfig(target="MeanAbsoluteError")}
+    config.training.optimizer = ComponentConfig(target="SGD", lr=0.25)
+    config.training.scheduler = None
+    config.training.max_epochs = 2
+    config.training = config.training.model_copy(update={"log_every_n_steps": 1})
+    config.export = {"torchscript": ComponentConfig(target="torchscript")}
+
+    candidates = {
+        "last": ComponentConfig(target="ModelCheckpoint", save_top_k=0, save_last=True, dirpath=tmp_path / "last"),
+        "best": ComponentConfig(
+            target="ModelCheckpoint",
+            monitor="val/label/mae",
+            mode="min",
+            dirpath=tmp_path / "best",
+            filename="weights",
+        ),
+    }
+    config.callbacks = {name: candidates[name] for name in callback_order}
+
+    result = run_experiment(config, catalog=catalog)
+    if expect_best:
+        assert result.best_checkpoint == tmp_path / "best" / "weights.ckpt"
+        evaluated = evaluate_checkpoint(config, checkpoint=result.best_checkpoint, catalog=catalog)
+        assert evaluated.metrics["test/label/mae"] == pytest.approx(expected_value, abs=1e-6)
+    else:
+        assert result.best_checkpoint is None
+    assert result.metrics["test/label/mae"] == pytest.approx(expected_value, abs=1e-6)
+
+    (prediction,) = TorchScriptExporter().load(result.exported["torchscript"])((torch.zeros(1, 1),))
+    assert prediction.item() == pytest.approx(expected_value, abs=1e-6)
 
 
 def test_evaluate_checkpoint_skips_training_only_components_and_handles_carryover(tmp_path: Path) -> None:
@@ -693,7 +777,7 @@ def test_evaluate_checkpoint_skips_training_only_components_and_handles_carryove
     pretrained_calls.clear()
     eval_cfg = config.model_copy(deep=True)
     eval_cfg.run.output_dir = tmp_path / "eval_out"
-    metrics = evaluate_checkpoint(eval_cfg, checkpoint=result.best_checkpoint, catalog=catalog)
+    metrics = evaluate_checkpoint(eval_cfg, checkpoint=result.best_checkpoint, catalog=catalog).metrics
     assert pretrained_calls == [False]
     assert math.isfinite(metrics["test/loss"])
     assert not (eval_cfg.run.output_dir / "config.yaml").exists()
@@ -717,7 +801,7 @@ def test_evaluate_checkpoint_restores_learnable_loss_parameters(tmp_path: Path) 
     result = run_experiment(config)
     assert result.best_checkpoint is not None
 
-    actual = evaluate_checkpoint(config, checkpoint=result.best_checkpoint)
+    actual = evaluate_checkpoint(config, checkpoint=result.best_checkpoint).metrics
     assert actual["test/loss"] == pytest.approx(result.metrics["test/loss"], abs=1e-6)
 
     raw_ckpt = tmp_path / "model_only.pt"
@@ -746,7 +830,7 @@ def test_evaluate_checkpoint_logs_to_configured_tracker(tmp_path: Path) -> None:
     assert result.best_checkpoint is not None
 
     config.tracking = {"record": ComponentConfig(target="record")}
-    metrics = evaluate_checkpoint(config, checkpoint=result.best_checkpoint, catalog=catalog)
+    metrics = evaluate_checkpoint(config, checkpoint=result.best_checkpoint, catalog=catalog).metrics
     assert len(tracker.configs) == 1
     assert tracker.finishes == [False]
     assert tracker.points("test/loss") == [(pytest.approx(metrics["test/loss"], abs=1e-6), 0)]
@@ -778,7 +862,7 @@ def test_evaluate_checkpoint_restores_persistent_task_buffers_and_allows_raw_con
     result = run_experiment(config, catalog=catalog)
     assert result.best_checkpoint is not None
 
-    actual = evaluate_checkpoint(config, checkpoint=result.best_checkpoint, catalog=catalog)
+    actual = evaluate_checkpoint(config, checkpoint=result.best_checkpoint, catalog=catalog).metrics
     assert actual["test/loss"] == pytest.approx(result.metrics["test/loss"], abs=1e-6)
 
     # Built-in loss with a config-only buffer (no nn.Parameter) still works with a raw model-only checkpoint.
@@ -798,7 +882,7 @@ def test_evaluate_checkpoint_restores_persistent_task_buffers_and_allows_raw_con
         key.removeprefix("model."): tensor for key, tensor in payload["state_dict"].items() if key.startswith("model.")
     }
     torch.save(raw_model, raw_ckpt)
-    raw_metrics = evaluate_checkpoint(ce_cfg, checkpoint=raw_ckpt)
+    raw_metrics = evaluate_checkpoint(ce_cfg, checkpoint=raw_ckpt).metrics
     assert raw_metrics["test/loss"] == pytest.approx(ce_result.metrics["test/loss"], abs=1e-6)
 
 
@@ -966,9 +1050,9 @@ def test_evaluate_checkpoint_honors_run_seed_and_preserves_rng_on_invalid_config
     assert result.best_checkpoint is not None
 
     torch.manual_seed(1)
-    first = evaluate_checkpoint(config, checkpoint=result.best_checkpoint, catalog=catalog)
+    first = evaluate_checkpoint(config, checkpoint=result.best_checkpoint, catalog=catalog).metrics
     torch.manual_seed(99999)
-    second = evaluate_checkpoint(config, checkpoint=result.best_checkpoint, catalog=catalog)
+    second = evaluate_checkpoint(config, checkpoint=result.best_checkpoint, catalog=catalog).metrics
     assert first["test/loss"] == pytest.approx(second["test/loss"], abs=1e-6)
 
     raw_bad = config.model_dump(by_alias=True)
@@ -1227,10 +1311,22 @@ def test_adapter_warm_start_freeze_horizon_carryover_and_grouped_conv_export(tmp
         build_experiment(grouped_cfg, catalog=catalog)
 
 
-def test_extract_summary_metrics_rounds_to_three_sig_digits_and_filters() -> None:
-    from mlfw.core import Stage
-    from mlfw.pipeline.experiment import _extract_summary_metrics
+def test_log_summary_rounds_to_three_sig_digits_and_filters() -> None:
+    from collections.abc import Mapping
+    from types import SimpleNamespace
+    from typing import cast
 
+    from mlfw.core import Stage
+    from mlfw.pipeline.experiment import _log_summary
+    from mlfw.training import TrackerLogger, TrainingModule
+
+    logged: list[dict[str, float]] = []
+
+    class _StubLogger:
+        def log_summary(self, metrics: Mapping[str, float]) -> None:
+            logged.append(dict(metrics))
+
+    stub_module = SimpleNamespace(hidden_metric_keys=lambda: {"test/breed/f1_0"})
     raw = {
         "train/loss": 1.2345,
         "val/loss": 0.5678,
@@ -1241,13 +1337,20 @@ def test_extract_summary_metrics_rounds_to_three_sig_digits_and_filters() -> Non
         "test/age/pearson": float("nan"),
         "test/zero": -0.000000001 * 0.0,
     }
-    summary = _extract_summary_metrics(raw, stage=Stage.TEST, hidden_keys={"test/breed/f1_0"})
-    assert summary == {
-        "age/mae": 12.3,
-        "breed/accuracy": 0.877,
-        "loss": 0.000412,
-        "zero": 0.0,
-    }
+    _log_summary(
+        raw,
+        stage=Stage.TEST,
+        module=cast(TrainingModule, stub_module),
+        loggers=[cast(TrackerLogger, _StubLogger())],
+    )
+    assert logged == [
+        {
+            "age/mae": 12.3,
+            "breed/accuracy": 0.877,
+            "loss": 0.000412,
+            "zero": 0.0,
+        }
+    ]
 
 
 def test_run_experiment_and_evaluate_checkpoint_log_summary_metrics(tmp_path: Path) -> None:
@@ -1312,3 +1415,80 @@ def test_run_experiment_and_evaluate_checkpoint_log_summary_metrics(tmp_path: Pa
     assert "loss" in eval_tracker.summaries[0]
     assert not any(key.startswith("test/") for key in eval_tracker.summaries[0])
     assert not any("per_class_f1" in key for key in eval_tracker.summaries[0])
+
+
+def test_run_experiment_rejects_export_collision_with_input_checkpoint(tmp_path: Path) -> None:
+    base = make_config(tmp_path)
+    base.callbacks["checkpoint"] = ComponentConfig(
+        target="ModelCheckpoint",
+        monitor="val/loss",
+        mode="min",
+        dirpath=tmp_path / "src_ckpts",
+    )
+    trained = run_experiment(base)
+    assert trained.best_checkpoint is not None
+
+    export_run_dir = tmp_path / "export_run"
+    colliding_ckpt = export_run_dir / "export" / "model.pt"
+    colliding_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    payload = torch.load(trained.best_checkpoint, map_location="cpu", weights_only=True)
+    raw_model = {k.removeprefix("model."): v for k, v in payload["state_dict"].items() if k.startswith("model.")}
+    torch.save(raw_model, colliding_ckpt)
+    original_bytes = colliding_ckpt.read_bytes()
+
+    cfg = make_config(tmp_path)
+    cfg.run.output_dir = export_run_dir
+    cfg.run.checkpoint = colliding_ckpt
+    cfg.export = {"torchscript": ComponentConfig(target="torchscript")}
+
+    with pytest.raises(ConfigError, match=r"would overwrite the input checkpoint.*run\.output_dir"):
+        run_experiment(cfg)
+    assert colliding_ckpt.read_bytes() == original_bytes
+
+
+def test_run_experiment_restores_logging_when_run_log_is_directory(tmp_path: Path) -> None:
+    root = logging.getLogger()
+    handlers_before = list(root.handlers)
+    saved_level = root.level
+    cfg = make_config(tmp_path)
+    (cfg.run.output_dir / "run.log").mkdir(parents=True)
+
+    root.setLevel(logging.WARNING)
+    try:
+        with pytest.raises(IsADirectoryError):
+            run_experiment(cfg)
+        assert root.handlers == handlers_before
+        assert root.level == logging.WARNING
+    finally:
+        root.setLevel(saved_level)
+
+
+def test_evaluate_checkpoint_reads_weighted_task_checkpoint_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = make_config(tmp_path)
+    assert cfg.data.split is not None
+    cfg.data.split = cfg.data.split.model_copy(update={"test_size": 0.25})
+    cfg.tasks["label"].loss = LossTermConfig(target="cross_entropy", weight=[1.0, 2.0])
+    cfg.callbacks["checkpoint"] = ComponentConfig(
+        target="ModelCheckpoint",
+        monitor="val/loss",
+        mode="min",
+        dirpath=tmp_path / "ckpts",
+    )
+    trained = run_experiment(cfg)
+    assert trained.best_checkpoint is not None
+
+    load_calls = 0
+    orig_load = torch.load
+
+    def _spy_load(*args: object, **kwargs: object) -> object:
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(torch, "load", _spy_load)
+    metrics = evaluate_checkpoint(cfg, checkpoint=trained.best_checkpoint).metrics
+    assert load_calls == 1
+    assert metrics["test/loss"] == pytest.approx(trained.metrics["test/loss"], abs=1e-6)

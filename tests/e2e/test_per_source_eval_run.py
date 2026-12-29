@@ -96,18 +96,20 @@ def test_per_source_test_eval_run_and_standalone_checkpoint(
     cfg = load_config(config_path)
     result = run_experiment(cfg, catalog=catalog)
 
-    # Overall and per-source scalars exist; per-class and confusion are not duplicated per source.
+    # Overall scalars live in metrics; per-source scalars live in by_source without per-class/confusion entries.
     assert "test/shade/accuracy" in result.metrics
-    assert "test/source/clinic/shade/accuracy" in result.metrics
-    assert "test/source/web/shade/accuracy" in result.metrics
-    assert "test/source/clinic/mask/iou" in result.metrics
-    assert "test/source/web/age/mae" in result.metrics
-    assert not any(k.startswith("test/source/") and "per_class" in k for k in result.metrics)
-    assert not any(k.startswith("test/source/") and "confusion" in k for k in result.metrics)
+    assert not any(k.startswith("test/source/") for k in result.metrics)
+    assert list(result.by_source) == ["clinic", "web"]
+    assert "test/shade/accuracy" in result.by_source["clinic"]
+    assert "test/shade/accuracy" in result.by_source["web"]
+    assert "test/mask/iou" in result.by_source["clinic"]
+    assert "test/age/mae" in result.by_source["web"]
+    for source_metrics in result.by_source.values():
+        assert not any("per_class" in k or "confusion" in k for k in source_metrics)
 
     # Balanced test split (3 clinic + 3 web): overall MAE is exact mean of the two source MAEs.
     assert (
-        result.metrics["test/source/clinic/age/mae"] + result.metrics["test/source/web/age/mae"]
+        result.by_source["clinic"]["test/age/mae"] + result.by_source["web"]["test/age/mae"]
     ) / 2.0 == pytest.approx(result.metrics["test/age/mae"], rel=1e-5, abs=1e-5)
 
     # ClearML chart routing attaches test/<source> points onto the overall metric chart title.
@@ -142,14 +144,19 @@ def test_per_source_test_eval_run_and_standalone_checkpoint(
         "21.png",
     ]
 
-    # Standalone checkpoint evaluation (mlfw test) matches run_experiment test metrics exactly.
+    # Standalone checkpoint evaluation (mlfw test) matches run_experiment test metrics and by_source exactly.
     assert result.best_checkpoint is not None
     eval_tracker, eval_catalog = _recording_catalog()
-    eval_metrics = evaluate_checkpoint(cfg, checkpoint=result.best_checkpoint, catalog=eval_catalog)
+    evaluation = evaluate_checkpoint(cfg, checkpoint=result.best_checkpoint, catalog=eval_catalog)
     run_test_metrics = {key: value for key, value in result.metrics.items() if key.startswith("test/")}
-    assert set(eval_metrics) == set(run_test_metrics)
+    assert set(evaluation.metrics) == set(run_test_metrics)
     for key, expected in run_test_metrics.items():
-        assert eval_metrics[key] == pytest.approx(expected, rel=1e-5, abs=1e-5), key
+        assert evaluation.metrics[key] == pytest.approx(expected, rel=1e-5, abs=1e-5), key
+    assert list(evaluation.by_source) == list(result.by_source)
+    for source, expected_source_metrics in result.by_source.items():
+        assert set(evaluation.by_source[source]) == set(expected_source_metrics)
+        for key, expected in expected_source_metrics.items():
+            assert evaluation.by_source[source][key] == pytest.approx(expected, rel=1e-5, abs=1e-5), f"{source}:{key}"
     assert len(eval_tracker.summaries) == 1
     assert not any("source" in key for key in eval_tracker.summaries[0])
 

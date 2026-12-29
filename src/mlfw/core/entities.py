@@ -244,10 +244,19 @@ class Matrix:
 
 
 @dataclass(frozen=True, slots=True)
+class EvaluationResult:
+    """Metrics returned by evaluating a checkpoint on the test split."""
+
+    metrics: dict[str, float] = field(default_factory=dict)
+    by_source: dict[str, dict[str, float]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     """Summary returned by an experiment run."""
 
     run_dir: Path
     best_checkpoint: Path | None = None
     metrics: dict[str, float] = field(default_factory=dict)
+    by_source: dict[str, dict[str, float]] = field(default_factory=dict)
     exported: dict[str, Path] = field(default_factory=dict)

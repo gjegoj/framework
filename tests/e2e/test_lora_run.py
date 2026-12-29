@@ -117,7 +117,7 @@ def test_adapter_e2e_trains_resumes_tests_and_exports_merged_onnx(
     _assert_no_adapter_weights(result.exported["onnx"])
 
     # Standalone evaluate_checkpoint matches post-fit test metrics.
-    eval_metrics = evaluate_checkpoint(config, checkpoint=result.best_checkpoint)
+    eval_metrics = evaluate_checkpoint(config, checkpoint=result.best_checkpoint).metrics
     assert eval_metrics["test/loss"] == pytest.approx(result.metrics["test/loss"], abs=1e-5)
 
     # Standalone export_checkpoint merges the adapter cleanly into a separate output directory.

@@ -38,6 +38,34 @@ def export_manifest_path(run_dir: Path) -> Path:
     return append_suffix(run_dir / EXPORT_DIRNAME / EXPORT_STEM, MANIFEST_SUFFIX)
 
 
+def export_destination(output_dir: Path, *, export_dir: Path | None = None) -> Path:
+    """Return the base artifact stem path for exported files and manifest."""
+    target_dir = export_dir if export_dir is not None else output_dir / EXPORT_DIRNAME
+    return target_dir / EXPORT_STEM
+
+
+def validate_checkpoint_collision(
+    checkpoint_path: Path,
+    exporters: Mapping[str, Exporter],
+    destination: Path,
+) -> None:
+    """Reject export destinations that would overwrite ``checkpoint_path``."""
+    resolved_checkpoint = checkpoint_path.resolve()
+    if append_suffix(destination, MANIFEST_SUFFIX).resolve() == resolved_checkpoint:
+        raise ConfigError(
+            f"Export manifest would overwrite the input checkpoint '{checkpoint_path}'. "
+            "Choose another run.output_dir or --output-dir.",
+        )
+    for name, exporter in exporters.items():
+        artifact = exporter.artifact_path(destination)
+        protected = (artifact, *exporter.sidecar_files(artifact))
+        if any(path.resolve() == resolved_checkpoint for path in protected):
+            raise ConfigError(
+                f"export.{name} would overwrite the input checkpoint '{checkpoint_path}'. "
+                "Choose another run.output_dir or --output-dir.",
+            )
+
+
 def validate_exports(config: ExperimentConfig, catalog: ComponentCatalog) -> None:
     """Validate ``tasks.<name>.export`` modes and exporter suffix uniqueness before loading data."""
     task_registry = catalog.lookup(Category.TASKS)

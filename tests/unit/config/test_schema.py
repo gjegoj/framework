@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from mlfw.config import (
     BatchTransformConfig,
+    CacheConfig,
     ComponentConfig,
     DataConfig,
     ExperimentConfig,
@@ -22,7 +23,7 @@ from mlfw.config import (
     load_config,
     validate_experiment_components,
 )
-from mlfw.core import Category, ComponentCatalog, ConfigError
+from mlfw.core import Category, ComponentCatalog, ConfigError, Stage
 
 
 def test_extra_kwargs_exclude_fields_managed_by_the_schema() -> None:
@@ -630,3 +631,68 @@ def test_task_config_metrics_clears_inherited_entries_with_null(tmp_path: Path) 
     assert loaded.tasks["old"].loss is None
     assert loaded.tasks["old"].metrics == {}
     assert loaded.tasks["old"].lr is None
+
+
+def test_cache_config_defaults_and_strict_validation(tmp_path: Path) -> None:
+    cfg = CacheConfig.model_validate({"mode": "decoded"})
+    assert cfg.mode == "decoded"
+    assert cfg.max_gib == 4.0
+    assert cfg.workers == 8
+    assert cfg.splits == (Stage.TRAIN, Stage.VAL)
+    assert cfg.dir is None
+
+    # Integer max_gib is accepted and custom dir is not created on validation.
+    unused_dir = tmp_path / "never_created_cache"
+    cfg_dir = CacheConfig.model_validate({"mode": "bytes", "max_gib": 2, "dir": f"  {unused_dir}  "})
+    assert cfg_dir.dir == unused_dir
+    assert not unused_dir.exists()
+
+    invalid_cases: list[dict[str, object]] = [
+        {},
+        {"mode": "ram"},
+        {"mode": "bytes", "extra": 1},
+        {"mode": "bytes", "workers": True},
+        {"mode": "bytes", "workers": 0},
+        {"mode": "bytes", "max_gib": True},
+        {"mode": "bytes", "max_gib": 0},
+        {"mode": "bytes", "max_gib": -1.5},
+        {"mode": "bytes", "max_gib": float("nan")},
+        {"mode": "bytes", "max_gib": float("inf")},
+        {"mode": "bytes", "splits": []},
+        {"mode": "bytes", "splits": ["train", "train"]},
+        {"mode": "bytes", "dir": ""},
+        {"mode": "bytes", "dir": "   "},
+        {"mode": "bytes", "dir": True},
+        {"mode": "bytes", "dir": 123},
+    ]
+    for payload in invalid_cases:
+        with pytest.raises(ValidationError):
+            CacheConfig.model_validate(payload)
+
+
+def test_cache_config_cli_override_and_null_disable(tmp_path: Path) -> None:
+    unused_dir = tmp_path / "cache_dir"
+    cfg_path = tmp_path / "exp.yaml"
+    cfg_path.write_text(
+        "run: {name: cache-cfg}\n"
+        "data:\n"
+        "  source: {_target_: table, path: data.csv}\n"
+        "  inputs: {x: {_target_: image, column: path}}\n"
+        f"  cache: {{mode: bytes, max_gib: 2, dir: '{unused_dir}'}}\n"
+        "model: {_target_: dummy}\n"
+        "tasks:\n"
+        "  cls:\n"
+        "    _target_: classification\n"
+        "    target_encoder: {_target_: label, column: y, classes: [a, b]}\n"
+        "    loss: {_target_: cross_entropy}\n"
+        "training: {optimizer: {_target_: SGD, lr: 0.1}}\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path, overrides=["data.cache={mode: decoded, max_gib: 3.5}"])
+    assert loaded.data.cache is not None
+    assert loaded.data.cache.mode == "decoded"
+    assert loaded.data.cache.max_gib == 3.5
+    assert not unused_dir.exists()
+
+    disabled = load_config(cfg_path, overrides=["data.cache=null"])
+    assert disabled.data.cache is None

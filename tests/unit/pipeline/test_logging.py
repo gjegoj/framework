@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from mlfw.config import RunConfig
-from mlfw.core import ConfigError
+from mlfw.core import ConfigError, EvaluationResult
 from mlfw.pipeline import configure_logging, is_exception_logged, log_exception, log_renderable, reset_logging
 
 
@@ -261,24 +261,24 @@ def test_render_config_panel_omits_default_background_ansi_code() -> None:
 def test_render_test_by_source_table_uses_exact_source_entries_and_escapes_brackets() -> None:
     from mlfw.pipeline.logging import render_test_by_source_table
 
-    assert render_test_by_source_table({"test/cls/acc": 0.9}, ("a", "b"), {}) is None
+    assert render_test_by_source_table(EvaluationResult(metrics={"test/cls/acc": 0.9})) is None
+    assert (
+        render_test_by_source_table(EvaluationResult(metrics={"test/cls/acc": 0.9}, by_source={"a": {}, "b": {}}))
+        is None
+    )
 
     table = render_test_by_source_table(
-        {
-            "test/age/mae": 10.0,
-            "test/source/web/age/mae": 0.0,
-            "test/source/web%2Feu/age/mae": 30.0,
-            "test/source/web[test]/age/mae": 12.5,
-            "test/cls/acc": 0.9,
-            "test/source/web/cls/acc": 0.95,
-        },
-        ("web", "web/eu", "web[test]"),
-        {
-            "test/source/web/age/mae": ("web", "age/mae"),
-            "test/source/web%2Feu/age/mae": ("web/eu", "age/mae"),
-            "test/source/web[test]/age/mae": ("web[test]", "age/mae"),
-            "test/source/web/cls/acc": ("web", "cls/acc"),
-        },
+        EvaluationResult(
+            metrics={
+                "test/age/mae": 10.0,
+                "test/cls/acc": 0.9,
+            },
+            by_source={
+                "web": {"test/age/mae": 0.0, "test/cls/acc": 0.95},
+                "web/eu": {"test/age/mae": 30.0},
+                "web[test]": {"test/age/mae": 12.5},
+            },
+        )
     )
     assert table is not None
     console = Console(width=140, no_color=True, force_terminal=False)
@@ -292,3 +292,55 @@ def test_render_test_by_source_table_uses_exact_source_entries_and_escapes_brack
     assert "30.0000" in rendered
     assert "12.5000" in rendered
     assert "—" in rendered
+
+
+def test_configure_logging_failure_restores_root_and_noisy_levels_after_reset(tmp_path: Path) -> None:
+    root = logging.getLogger()
+    pil_logger = logging.getLogger("PIL")
+    saved_root_level = root.level
+    saved_pil_level = pil_logger.level
+    root_handlers_before = list(root.handlers)
+    dir_as_log = tmp_path / "run.log"
+    dir_as_log.mkdir()
+
+    root.setLevel(logging.WARNING)
+    pil_logger.setLevel(logging.DEBUG)
+    try:
+        with pytest.raises(IsADirectoryError):
+            configure_logging("INFO", log_file=dir_as_log)
+    finally:
+        reset_logging()
+
+    try:
+        assert root.handlers == root_handlers_before
+        assert root.level == logging.WARNING
+        assert pil_logger.level == logging.DEBUG
+    finally:
+        root.setLevel(saved_root_level)
+        pil_logger.setLevel(saved_pil_level)
+
+
+def test_reset_logging_preserves_caller_capture_warnings_state(tmp_path: Path) -> None:
+    try:
+        logging.captureWarnings(False)
+        initial_showwarning = warnings.showwarning
+        configure_logging("INFO", log_file=tmp_path / "run.log")
+        assert warnings.showwarning is not initial_showwarning
+        reset_logging()
+        assert warnings.showwarning is initial_showwarning
+
+        logging.captureWarnings(True)
+        caller_showwarning = warnings.showwarning
+        configure_logging("INFO", log_file=tmp_path / "run.log")
+        reset_logging()
+        assert warnings.showwarning is caller_showwarning
+
+        dir_as_log = tmp_path / "dir_log"
+        dir_as_log.mkdir()
+        with pytest.raises(IsADirectoryError):
+            configure_logging("INFO", log_file=dir_as_log)
+        reset_logging()
+        assert warnings.showwarning is caller_showwarning
+    finally:
+        reset_logging()
+        logging.captureWarnings(False)

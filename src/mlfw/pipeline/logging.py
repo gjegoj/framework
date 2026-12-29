@@ -7,7 +7,7 @@ import logging
 import math
 import re
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -27,7 +27,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.traceback import Traceback
 
-from mlfw.core import ConfigError, FrameworkError
+from mlfw.core import ConfigError, EvaluationResult, FrameworkError
 from mlfw.export import ExportManifest
 
 
@@ -76,7 +76,10 @@ _TOKEN_HIGHLIGHT_RE = re.compile(
 class _LoggingState:
     handlers: list[logging.Handler] = field(default_factory=list)
     saved_loggers: dict[str, tuple[list[logging.Handler], bool]] = field(default_factory=dict)
+    saved_root_level: int | None = None
+    saved_levels: dict[str, int] = field(default_factory=dict)
     saved_formatwarning: Any = None
+    captured_warnings: bool = False
 
 
 _STATE = _LoggingState()
@@ -157,17 +160,13 @@ def render_export_table(manifest: ExportManifest) -> Table:
     return table
 
 
-def render_test_by_source_table(
-    metrics: Mapping[str, float],
-    sources: Sequence[str],
-    source_entries: Mapping[str, tuple[str, str]],
-) -> Table | None:
+def render_test_by_source_table(result: EvaluationResult) -> Table | None:
     """Build a compact Rich table comparing overall and per-source test scalar metrics."""
-    rows: dict[str, dict[str, float]] = {}
-    for key, (src, metric_path) in source_entries.items():
-        if key in metrics:
-            rows.setdefault(metric_path, {})[src] = metrics[key]
-    if not rows:
+    if not result.by_source:
+        return None
+    sources = tuple(result.by_source)
+    metric_keys = sorted({key for source_metrics in result.by_source.values() for key in source_metrics})
+    if not metric_keys:
         return None
 
     table = Table(
@@ -186,11 +185,11 @@ def render_test_by_source_table(
             return Text("—", style=Palette.MUTED)
         return Text(f"{value:.4f}")
 
-    for metric_path in sorted(rows):
+    for key in metric_keys:
         table.add_row(
-            Text(metric_path),
-            _cell(metrics.get(f"test/{metric_path}")),
-            *(_cell(rows[metric_path].get(src)) for src in sources),
+            Text(key.removeprefix("test/")),
+            _cell(result.metrics.get(key)),
+            *(_cell(result.by_source[src].get(key)) for src in sources),
         )
     return table
 
@@ -318,7 +317,16 @@ def reset_logging() -> None:
         logger.propagate = propagate
     _STATE.saved_loggers.clear()
 
-    logging.captureWarnings(False)
+    if _STATE.saved_root_level is not None:
+        root.setLevel(_STATE.saved_root_level)
+        _STATE.saved_root_level = None
+    for name, level in _STATE.saved_levels.items():
+        logging.getLogger(name).setLevel(level)
+    _STATE.saved_levels.clear()
+
+    if _STATE.captured_warnings:
+        logging.captureWarnings(False)
+        _STATE.captured_warnings = False
     if _STATE.saved_formatwarning is not None:
         warnings.formatwarning = _STATE.saved_formatwarning
         _STATE.saved_formatwarning = None
@@ -339,6 +347,7 @@ def configure_logging(
     reset_logging()
 
     root = logging.getLogger()
+    _STATE.saved_root_level = root.level
     root.setLevel(resolved_level)
     _attach_handler(root, _ConsoleHandler(), resolved_level, _ConsoleFormatter(datefmt=_DATE_FORMAT))
 
@@ -355,9 +364,13 @@ def configure_logging(
 
     _STATE.saved_formatwarning = warnings.formatwarning
     warnings.formatwarning = _compact_formatwarning
+    before_showwarning = warnings.showwarning
     logging.captureWarnings(True)
+    _STATE.captured_warnings = warnings.showwarning is not before_showwarning
 
     for noisy_name in noisy_loggers:
-        logging.getLogger(noisy_name).setLevel(logging.WARNING)
+        noisy_logger = logging.getLogger(noisy_name)
+        _STATE.saved_levels[noisy_name] = noisy_logger.level
+        noisy_logger.setLevel(logging.WARNING)
 
     return root

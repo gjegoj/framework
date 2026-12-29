@@ -5,6 +5,7 @@ from mlfw.config.introspect import CallableSummary, ParamSummary, inspect_callab
 from mlfw.config.loader import PRUNE_NULL_SECTIONS, format_config_yaml, load_config, load_raw_config
 from mlfw.config.schema import (
     BatchTransformConfig,
+    CacheConfig,
     ComponentConfig,
     DataConfig,
     DistillationConfig,
@@ -29,6 +30,7 @@ from mlfw.config.validation import validate_distillation_components, validate_ex
 __all__ = [
     "PRUNE_NULL_SECTIONS",
     "BatchTransformConfig",
+    "CacheConfig",
     "CallableSummary",
     "ComponentConfig",
     "DataConfig",

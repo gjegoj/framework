@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from mlfw.core.entities import normalize_input_names
+from mlfw.core.taxonomy import Stage
 
 
 class ComponentConfig(BaseModel):
@@ -159,6 +160,48 @@ class LoaderConfig(ForwardSection):
         }
 
 
+class CacheConfig(BaseModel):
+    """Read-only mmap file cache settings for sharing images or masks across DataLoader workers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["bytes", "decoded"] = Field(
+        description="Cache payload mode: 'bytes' (raw file bytes) or 'decoded' (pixel arrays).",
+    )
+    max_gib: StrictFloat = Field(
+        default=4.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Per-node upper bound in GiB for cache files including their binary index.",
+    )
+    workers: StrictInt = Field(default=8, ge=1, description="Reader thread count used during warming.")
+    splits: tuple[Stage, ...] = Field(
+        default=(Stage.TRAIN, Stage.VAL),
+        min_length=1,
+        description="Ordered splits defining cache warming priority.",
+    )
+    dir: Path | None = Field(
+        default=None,
+        description="Optional directory for the temporary mmap file (e.g. /dev/shm on Linux).",
+    )
+
+    @field_validator("splits")
+    @classmethod
+    def _validate_unique_splits(cls, value: tuple[Stage, ...]) -> tuple[Stage, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError(f"data.cache.splits must not contain duplicates, got {list(value)}.")
+        return value
+
+    @field_validator("dir", mode="before")
+    @classmethod
+    def _validate_dir(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                raise ValueError("data.cache.dir cannot be empty or whitespace.")
+        return value
+
+
 class DataConfig(BaseModel):
     """Dataset source, splits, input columns, and loader config."""
 
@@ -183,6 +226,10 @@ class DataConfig(BaseModel):
     ) = Field(
         default=None,
         description="Optional per-split cap for debug runs: integer row count (>= 1) or fraction in (0.0, 1.0].",
+    )
+    cache: CacheConfig | None = Field(
+        default=None,
+        description="Optional read-only mmap file cache for training splits.",
     )
 
 

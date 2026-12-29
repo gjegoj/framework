@@ -20,13 +20,14 @@ from mlfw.core import Category, ComponentCatalog, FrameworkError, RegistryError
 from mlfw.pipeline import (
     FRAMEWORK_KWARGS,
     Palette,
-    evaluate_checkpoint_report,
+    evaluate_checkpoint,
     export_checkpoint,
     global_rank,
     is_exception_logged,
     load_builtin_packages,
     render_config_panel,
     render_export_table,
+    render_test_by_source_table,
     run_experiment,
     scheduler_param_sources,
     validate_experiment,
@@ -133,27 +134,6 @@ def _render_metrics_table(metrics: Mapping[str, float]) -> Table:
     return table
 
 
-def _run_cli_test(
-    console: Console,
-    experiment_config: ExperimentConfig,
-    *,
-    checkpoint: Path,
-    catalog: ComponentCatalog | None,
-) -> None:
-    metrics, source_table, source_keys = evaluate_checkpoint_report(
-        experiment_config,
-        checkpoint=checkpoint,
-        catalog=catalog,
-        emit_table=False,
-    )
-    if global_rank() == 0:
-        headline = {key: value for key, value in metrics.items() if key not in source_keys}
-        if headline:
-            console.print(_render_metrics_table(headline))
-        if source_table is not None:
-            console.print(source_table)
-
-
 def _write_schema(output: Path | None) -> None:
     payload = json.dumps(ExperimentConfig.model_json_schema(), indent=2, ensure_ascii=False)
     if output is not None:
@@ -229,7 +209,13 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
         console = get_console()
         with _exit_on_error(console):
             experiment_config = load_config(config, overrides=overrides)
-            _run_cli_test(console, experiment_config, checkpoint=checkpoint, catalog=catalog)
+            result = evaluate_checkpoint(experiment_config, checkpoint=checkpoint, catalog=catalog)
+            if global_rank() == 0:
+                if result.metrics:
+                    console.print(_render_metrics_table(result.metrics))
+                source_table = render_test_by_source_table(result)
+                if source_table is not None:
+                    console.print(source_table)
 
     @cli.command()
     def export(

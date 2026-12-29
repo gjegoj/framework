@@ -126,7 +126,7 @@ def test_lora_teacher_and_standalone_student_with_zero_gt_weight(
     teacher.config.parent.rename(tmp_path / "archived")
     saved = result.run_dir / "config.yaml"
     restored = load_config(saved)
-    tested = evaluate_checkpoint(restored, checkpoint=result.best_checkpoint)
+    tested = evaluate_checkpoint(restored, checkpoint=result.best_checkpoint).metrics
     assert tested["test/shade/loss"] == pytest.approx(metrics["test/shade/loss"])
     assert "test/loss" not in tested
     args = ["--config", str(saved), "--checkpoint", str(result.best_checkpoint)]

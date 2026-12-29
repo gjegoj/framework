@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,9 @@ def _resolve_path(raw_path: Any, root_dir: Path | None) -> Path:
     return candidate if candidate.is_absolute() or root_dir is None else root_dir / candidate
 
 
+type FileReader = Callable[[Path, int], np.ndarray[Any, Any] | None]
+
+
 def load_image_cell(
     row: Mapping[str, Any],
     column: str,
@@ -41,11 +44,24 @@ def load_image_cell(
     root_dir: Path | None,
     flags: int,
     context: str,
+    reader: FileReader | None = None,
 ) -> np.ndarray[Any, Any]:
-    """Read an image path cell from ``row`` and decode it via ``cv2.imread(..., flags)``."""
+    """Read an image path cell from ``row`` and decode it via optional ``reader`` or ``cv2.imread(..., flags)``."""
     raw_path = read_cell(row, column, context=context)
     path = _resolve_path(raw_path, root_dir)
-    image = cv2.imread(str(path), flags)
+    if reader is not None:
+        try:
+            cached = reader(path, flags)
+        except DataError as exc:
+            message = str(exc)
+            prefix = f"{context}: "
+            raise DataError(message if message.startswith(prefix) else f"{prefix}{message}") from exc
+        if cached is not None:
+            return cached
+    try:
+        image = cv2.imread(str(path), flags)
+    except cv2.error as exc:
+        raise DataError(f"{context}: Could not decode image file: '{path}': {exc}") from exc
     if image is None:
         if not path.exists():
             raise DataError(f"{context}: file does not exist: '{path}'.")

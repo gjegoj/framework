@@ -13,13 +13,33 @@ import torch
 
 from mlfw.core import ConfigError, DataError, Geometry, InputEncoder, InputInfo, Modality, TargetEncoder, TargetInfo
 from mlfw.data.columns import validate_column
-from mlfw.data.encoders.base import load_image_cell, require_path_column, to_contiguous_tensor, validate_ignore_index
+from mlfw.data.encoders.base import (
+    FileReader,
+    load_image_cell,
+    require_path_column,
+    to_contiguous_tensor,
+    validate_ignore_index,
+)
 from mlfw.data.encoders.vocabulary import ClassVocabulary, resolve_classes
 from mlfw.data.registry import input_registry, target_registry
 
 
-def _load_mask(row: Mapping[str, Any], column: str, *, root_dir: Path | None, context: str) -> np.ndarray[Any, Any]:
-    mask = load_image_cell(row, column, root_dir=root_dir, flags=cv2.IMREAD_UNCHANGED, context=context)
+def _load_mask(
+    row: Mapping[str, Any],
+    column: str,
+    *,
+    root_dir: Path | None,
+    context: str,
+    reader: FileReader | None = None,
+) -> np.ndarray[Any, Any]:
+    mask = load_image_cell(
+        row,
+        column,
+        root_dir=root_dir,
+        flags=cv2.IMREAD_UNCHANGED,
+        context=context,
+        reader=reader,
+    )
     if mask.ndim != 2 or not np.issubdtype(mask.dtype, np.integer):
         raise DataError(
             f"{context}: mask must be a single-channel integer image (8-bit or 16-bit grayscale), "
@@ -51,6 +71,7 @@ class MaskInputEncoder(InputEncoder):
         self.column = validate_column(column, context=self._context)
         self.root_dir = Path(root_dir) if root_dir is not None else None
         self._image_input = image_input
+        self._file_reader: FileReader | None = None
 
     @property
     def geometry(self) -> Geometry:
@@ -70,7 +91,7 @@ class MaskInputEncoder(InputEncoder):
 
     def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
         """Decode single-channel integer mask into a 2D array before spatial transforms run."""
-        return _load_mask(row, self.column, root_dir=self.root_dir, context=self._context)
+        return _load_mask(row, self.column, root_dir=self.root_dir, context=self._context, reader=self._file_reader)
 
     def encode(self, value: Any) -> torch.Tensor:
         """Convert post-transform mask into an ``int64`` tensor."""
@@ -110,6 +131,7 @@ class MaskEncoder(TargetEncoder):
         self.ignore_index = validate_ignore_index(ignore_index, context=self._context)
         self.root_dir = Path(root_dir) if root_dir is not None else None
         self._image_input = image_input
+        self._file_reader: FileReader | None = None
 
     @property
     def has_column(self) -> bool:
@@ -147,7 +169,7 @@ class MaskEncoder(TargetEncoder):
         """Decode single-channel integer mask into a 2D array before spatial transforms run."""
         if self.column is None:
             raise ConfigError(f"{self._context}: column is None; cannot read table data.")
-        return _load_mask(row, self.column, root_dir=self.root_dir, context=self._context)
+        return _load_mask(row, self.column, root_dir=self.root_dir, context=self._context, reader=self._file_reader)
 
     def encode(self, value: Any) -> torch.Tensor:
         """Convert post-transform mask into an ``int64`` class-index tensor and verify index bounds."""

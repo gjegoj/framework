@@ -401,12 +401,12 @@ training:
   optimizer: { _target_: AdamW, lr: 0.001 }
 """,
     )
+    from mlfw.core import EvaluationResult
+
     monkeypatch.setattr(
-        "mlfw.cli.evaluate_checkpoint_report",
-        lambda config, checkpoint, catalog=None, emit_table=False: (
-            {"test/loss": 0.25, "test/y/acc": 0.9},
-            None,
-            set(),
+        "mlfw.cli.evaluate_checkpoint",
+        lambda config, checkpoint, catalog=None: EvaluationResult(
+            metrics={"test/loss": 0.25, "test/y/acc": 0.9},
         ),
     )
     res = runner.invoke(
@@ -497,15 +497,15 @@ training:
   optimizer: { _target_: AdamW, lr: 0.001 }
 """,
     )
+    from mlfw.core import EvaluationResult
+
     monkeypatch.setattr(
-        "mlfw.cli.evaluate_checkpoint_report",
-        lambda config, checkpoint, catalog=None, emit_table=False: (
-            {
+        "mlfw.cli.evaluate_checkpoint",
+        lambda config, checkpoint, catalog=None: EvaluationResult(
+            metrics={
                 "test/source/clinic[test]/y/acc": 0.9,
                 "test/source/clinic[/]/y/acc": 0.8,
             },
-            None,
-            set(),
         ),
     )
     res = runner.invoke(
@@ -523,7 +523,7 @@ def test_cli_test_separates_headline_and_test_by_source_tables(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    from rich.table import Table
+    from mlfw.core import EvaluationResult
 
     exp_path = write_yaml(
         "test_by_source.yaml",
@@ -542,17 +542,11 @@ training:
   optimizer: { _target_: AdamW, lr: 0.001 }
 """,
     )
-    source_table = Table(title="Test by source")
-    source_table.add_column("Metric")
-    source_table.add_column("Overall")
-    source_table.add_column("clinic")
-    source_table.add_row("y/acc", "0.9000", "0.8500")
     monkeypatch.setattr(
-        "mlfw.cli.evaluate_checkpoint_report",
-        lambda config, checkpoint, catalog=None, emit_table=False: (
-            {"test/y/acc": 0.9, "test/source/clinic/y/acc": 0.85},
-            source_table,
-            {"test/source/clinic/y/acc"},
+        "mlfw.cli.evaluate_checkpoint",
+        lambda config, checkpoint, catalog=None: EvaluationResult(
+            metrics={"test/y/acc": 0.9},
+            by_source={"clinic": {"test/y/acc": 0.85}},
         ),
     )
     res = runner.invoke(
@@ -562,5 +556,8 @@ training:
     assert res.exit_code == 0, res.output
     assert "Test Metrics" in res.output
     assert "Test by source" in res.output
+    assert res.output.index("Test Metrics") < res.output.index("Test by source")
+    assert "clinic" in res.output
+    assert "0.8500" in res.output
     assert "test/y/acc" in res.output
-    assert "test/source/clinic/y/acc" not in res.output
+    assert "test/source/" not in res.output

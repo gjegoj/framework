@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import copy
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypeGuard
 
 import numpy as np
 import pandas as pd
@@ -14,8 +16,27 @@ from torch.utils.data import Dataset, default_collate
 
 from mlfw.core import Batch, ConfigError, DataError, InputEncoder, Sample, SampleTransform, TargetEncoder
 from mlfw.data.encoders import to_contiguous_tensor
+from mlfw.data.encoders.base import FileReader
 from mlfw.data.encoders.image import ImageEncoder
+from mlfw.data.encoders.mask import MaskEncoder, MaskInputEncoder
 from mlfw.data.sources import SOURCE_COLUMN
+
+type BuiltinFileEncoder = ImageEncoder | MaskInputEncoder | MaskEncoder
+_BUILTIN_FILE_ENCODER_TYPES = (ImageEncoder, MaskInputEncoder, MaskEncoder)
+
+
+def _is_builtin_file_encoder(encoder: object) -> TypeGuard[BuiltinFileEncoder]:
+    return type(encoder) in _BUILTIN_FILE_ENCODER_TYPES
+
+
+def _with_reader[T](mapping: dict[str, T], reader: FileReader) -> dict[str, T]:
+    updated = mapping.copy()
+    for name, encoder in mapping.items():
+        if _is_builtin_file_encoder(encoder) and encoder.column is not None:
+            clone = copy.copy(encoder)
+            clone._file_reader = reader
+            updated[name] = clone
+    return updated
 
 
 def _require_matching_keys(mappings: Sequence[Mapping[str, Any]], *, section: str) -> tuple[str, ...]:
@@ -101,6 +122,27 @@ class TableDataset(Dataset[Sample]):
     def targets(self) -> Mapping[str, TargetEncoder]:
         """Read-only view of active target encoders attached to this dataset."""
         return MappingProxyType(self._targets)
+
+    def file_fields(self) -> tuple[tuple[str, BuiltinFileEncoder], ...]:
+        """Return built-in image and mask encoders with table columns in stable inputs -> targets -> aux order."""
+        fields: list[tuple[str, BuiltinFileEncoder]] = []
+        for mapping in (self._inputs, self._targets, self._aux):
+            for encoder in mapping.values():
+                if _is_builtin_file_encoder(encoder) and encoder.column is not None:
+                    fields.append((encoder.column, encoder))
+        return tuple(fields)
+
+    @contextmanager
+    def use_file_reader(self, reader: FileReader) -> Generator[None, None, None]:
+        """Temporarily attach ``reader`` to shallow copies of built-in file encoders on this dataset."""
+        original = self._inputs, self._targets, self._aux
+        try:
+            self._inputs = _with_reader(self._inputs, reader)
+            self._targets = _with_reader(self._targets, reader)
+            self._aux = _with_reader(self._aux, reader)
+            yield
+        finally:
+            self._inputs, self._targets, self._aux = original
 
     def resolve_source(self, input_name: str, row_index: int) -> str | None:
         """Return the source path or URL for ``input_name`` at ``row_index`` without decoding pixels."""

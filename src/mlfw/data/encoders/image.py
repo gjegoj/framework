@@ -13,7 +13,7 @@ import torch
 
 from mlfw.core import ConfigError, Geometry, InputEncoder, InputInfo, Modality
 from mlfw.data.columns import validate_column
-from mlfw.data.encoders.base import load_image_cell, require_path_column
+from mlfw.data.encoders.base import FileReader, load_image_cell, require_path_column
 from mlfw.data.registry import input_registry
 
 _COLOR_MODE_FLAGS: dict[str, int] = {
@@ -49,6 +49,7 @@ class ImageEncoder(InputEncoder):
         self.root_dir = Path(root_dir) if root_dir is not None else None
         self.color_mode = color_mode
         self._flags = flags
+        self._file_reader: FileReader | None = None
 
     @property
     def geometry(self) -> Geometry:
@@ -64,7 +65,14 @@ class ImageEncoder(InputEncoder):
 
     def load(self, row: Mapping[str, Any]) -> np.ndarray[Any, Any]:
         """Load raw pixels in ``self.color_mode`` before spatial transforms run."""
-        return load_image_cell(row, self.column, root_dir=self.root_dir, flags=self._flags, context=self._context)
+        return load_image_cell(
+            row,
+            self.column,
+            root_dir=self.root_dir,
+            flags=self._flags,
+            context=self._context,
+            reader=self._file_reader,
+        )
 
     def encode(self, value: Any) -> Any:
         """Ensure post-transform NumPy arrays (including flipped views) are contiguous for collation."""

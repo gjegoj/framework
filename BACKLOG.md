@@ -207,3 +207,13 @@ Deferred ideas and future features tracked here to avoid adding code without an 
   merging a frozen teacher's PEFT adapter for inference.
 - Support distilling intermediate activations inside task heads (`head_feature` / `tasks.<name>.head.features`)
   when an experiment needs head-internal alignment.
+
+## 2026-12-29
+
+### Shared-Memory RAM Cache Backend (`torch.share_memory_()`)
+- **Why:** Keep v1 file cache single-backend (`mmap`, where Linux `dir: /dev/shm` already provides tmpfs RAM without
+  segmented arenas, tail fragmentation, or `torch_shm_manager`). Add a `torch.share_memory_()` backend only if
+  end-to-end benchmarks show `mmap` is a bottleneck or temp-file-free operation is required.
+- **What's needed:** Profile full `warmup + epochs` throughput and peak memory on representative local and network
+  datasets; if justified, add an internal RAM reader behind the existing `FileReader` boundary without changing
+  encoders, `TableDataset`, or `pipeline`.

@@ -15,6 +15,7 @@ from mlfw.core import (
     ConfigError,
     DataError,
     DatasetInfo,
+    EvaluationResult,
     ExperimentTracker,
     FrameworkError,
     Geometry,
@@ -172,11 +173,18 @@ def test_dataset_task_and_run_entities_defaults() -> None:
     )
     batch = Batch(inputs={"image": "placeholder"}, size=1)
     result = RunResult(run_dir=Path("outputs/exp"))
+    evaluation = EvaluationResult()
+    populated = EvaluationResult(metrics={"test/loss": 0.5}, by_source={"clinic": {"test/loss": 0.4}})
 
     assert info.targets["species"].num_classes == 3
     assert batch.targets == {}
     assert result.best_checkpoint is None
+    assert result.by_source == {}
     assert result.exported == {}
+    assert evaluation.metrics == {}
+    assert evaluation.by_source == {}
+    assert populated.metrics == {"test/loss": 0.5}
+    assert populated.by_source == {"clinic": {"test/loss": 0.4}}
 
 
 def test_split_strategy_abc_accepts_concrete_subclass() -> None:
