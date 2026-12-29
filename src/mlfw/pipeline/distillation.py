@@ -33,7 +33,7 @@ from mlfw.core import (
     TensorInfo,
 )
 from mlfw.losses import CosineDistanceLoss, LogitKLLoss, validate_distillation_loss
-from mlfw.models import FeatureKey, Head, ImageModel, Model, SmpModel, TimmModel, load_weights
+from mlfw.models import FeatureKey, Head, ImageModel, Model, SmpModel, TimmModel, enable_channels_last, load_weights
 from mlfw.pipeline.data import InputGrouping
 from mlfw.pipeline.models import attach_adapter, build_backbone, build_model, probe_mode
 from mlfw.pipeline.tasks import build_task_shell, instantiate_module
@@ -122,6 +122,8 @@ def build_distillation(
     student_sources = {name: term.student for name, term in kd.terms.items()}
     student = _resolve_sources("student", student_sources, model=model, tasks=tasks, example=example)
     teacher_model, teacher_tasks = _build_teacher(kd.teacher, catalog, data, grouping, example)
+    if config.training.channels_last:
+        enable_channels_last(teacher_model)
     if isinstance(model, ImageModel) and isinstance(teacher_model, ImageModel) and model.inputs != teacher_model.inputs:
         raise ConfigError(
             f"distillation requires matching image inputs, got {model.inputs} and {teacher_model.inputs}."

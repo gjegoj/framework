@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import math
 import re
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Any, Literal, cast
 
+import torch
 from torch import nn
 from torch.nn.modules.batchnorm import _BatchNorm
 
@@ -21,6 +23,15 @@ _ADAPTER_NAME = "default"
 _VALID_LORA_BIAS_MODES = ("none", "all", "lora_only")
 _VALID_OFT_BIAS_MODES = ("none", "all", "oft_only")
 _SUPPORTED_TYPES = (nn.Linear, nn.Conv2d, nn.Conv1d, nn.Embedding, nn.MultiheadAttention)
+
+
+def is_adapter_layer(module: nn.Module) -> bool:
+    """Return True when ``module`` is a PEFT tuner wrapper layer without importing PEFT eagerly."""
+    if "peft" not in sys.modules:
+        return False
+    from peft.tuners.tuners_utils import BaseTunerLayer
+
+    return isinstance(module, BaseTunerLayer)
 
 
 class Adapter(ABC):
@@ -289,6 +300,13 @@ class OftAdapter(_PeftAdapter):
             requested_save=normalized_save,
             summary=f"oft_block_size={oft_block_size}, r={r}, coft={coft}, block_share={block_share}",
         )
+        # PEFT's OFT Conv2d forward calls orig_weight.view(out_features, -1), which requires contiguous weights.
+        for submodule in self.target.modules():
+            if is_adapter_layer(submodule):
+                get_base = getattr(submodule, "get_base_layer", None)
+                base_layer = get_base() if callable(get_base) else None
+                if isinstance(base_layer, nn.Conv2d) and not base_layer.weight.is_contiguous():
+                    base_layer.to(memory_format=torch.contiguous_format)
 
 
 @adapter_registry.register("loha")

@@ -19,6 +19,7 @@ from mlfw.core import (
     TensorInfo,
     normalize_input_names,
 )
+from mlfw.models.adapters import is_adapter_layer
 from mlfw.models.features import FeatureHooks
 from mlfw.models.heads import Head, LinearHead
 
@@ -337,6 +338,12 @@ class ImageModel(Model):
 
     inputs: tuple[str, ...] = ("image",)
     views: int = 1
+    _channels_last_inputs: bool = False
+
+    @property
+    def channels_last(self) -> bool:
+        """Whether 2D convolution weights and image inputs are enabled for ``channels_last``."""
+        return self._channels_last_inputs
 
     @abstractmethod
     def encode_images(self, images: Tensor) -> dict[str, Tensor]:
@@ -386,6 +393,8 @@ class ImageModel(Model):
             images = _image_tensor(inputs, self.inputs[0], views=self.views)
         if len(self.inputs) > 1 or self.views > 1:
             images = images.flatten(0, 1)
+        if self._channels_last_inputs:
+            images = images.to(memory_format=torch.channels_last)
         return self.encode_images(images)
 
     def _unflatten_outputs(self, inputs: Mapping[str, Any], outputs: Mapping[str, Tensor]) -> dict[str, Tensor]:
@@ -436,3 +445,23 @@ class ImageModel(Model):
         if len(self.inputs) * self.views == 1:
             return result
         return replace(result, outputs=self._unflatten_outputs(inputs, result.outputs))
+
+
+def enable_channels_last(model: Model) -> None:
+    """Enable channels_last inputs and 2D convolution weights on an ImageModel, skipping PEFT tuner layers."""
+    if not isinstance(model, ImageModel):
+        raise ConfigError(
+            f"training.channels_last requires an ImageModel, got {type(model).__name__}.",
+        )
+    _convert_conv_weights_channels_last(model)
+    model._channels_last_inputs = True
+
+
+def _convert_conv_weights_channels_last(module: nn.Module) -> None:
+    if is_adapter_layer(module):
+        return
+    if isinstance(module, (nn.Conv2d, nn.ConvTranspose2d)):
+        nn.utils.convert_conv2d_weight_memory_format(module, torch.channels_last)
+        return
+    for child in module.children():
+        _convert_conv_weights_channels_last(child)

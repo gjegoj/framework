@@ -439,3 +439,27 @@ def test_selected_image_stream_must_match_between_student_and_teacher(tmp_path: 
     config.model.inputs = "image"
     with pytest.raises(ConfigError, match="matching image inputs"):
         build_experiment(_with_kd(config, teacher, pair={"student": {"task": "label"}, "loss": {"_target_": "mse"}}))
+
+
+def test_channels_last_applies_to_both_student_and_teacher_models(tmp_path: Path) -> None:
+    config = _image_classification_config(tmp_path)
+    teacher = _teacher(config)
+    kd_config = _with_kd(
+        config,
+        teacher,
+        logits={
+            "student": {"task": "label"},
+            "teacher": {"task": "label"},
+            "loss": {"_target_": "logit_kl", "temperature": 2.0},
+        },
+    )
+    kd_config.training.channels_last = True
+    built = build_experiment(kd_config)
+    assert isinstance(built.model, ImageModel) and built.model.channels_last is True
+    assert built.training_module.distillation is not None
+    teacher_model = built.training_module.distillation._teacher.model
+    assert isinstance(teacher_model, ImageModel) and teacher_model.channels_last is True
+    student_conv = next(m for m in built.model.modules() if isinstance(m, nn.Conv2d))
+    teacher_conv = next(m for m in teacher_model.modules() if isinstance(m, nn.Conv2d))
+    assert student_conv.weight.is_contiguous(memory_format=torch.channels_last)
+    assert teacher_conv.weight.is_contiguous(memory_format=torch.channels_last)

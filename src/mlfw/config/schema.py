@@ -567,6 +567,13 @@ class TrainingConfig(ForwardSection):
     optimizer: ComponentConfig = Field(description="Optimizer component (`_target_` and optimizer kwargs).")
     scheduler: SchedulerConfig | None = Field(default=None, description="Optional LR scheduler component.")
     max_epochs: StrictInt = Field(default=10, ge=1, description="Maximum training epochs.")
+    channels_last: StrictBool = Field(
+        default=False,
+        description=(
+            "Convert 2D convolution weights and image inputs to channels_last (NHWC) memory format "
+            "(input shapes stay [B, C, H, W]; compare epoch time on your model before enabling)."
+        ),
+    )
     profiler: ProfilerConfig | None = Field(
         default=None,
         description="Optional Lightning profiler configuration used during `mlfw train`.",

@@ -17,7 +17,7 @@ from mlfw.core import Category, ComponentCatalog, ConfigError, ExperimentTracker
 from mlfw.data import PreparedData, collate_batch
 from mlfw.data.registry import TARGET_PARAMS
 from mlfw.export import Exporter
-from mlfw.models import Adapter, Model, load_weights
+from mlfw.models import Adapter, Model, enable_channels_last, load_weights
 from mlfw.models.registry import ADAPTER_PARAMS, HEAD_PARAMS, PROJECTION_PARAMS
 from mlfw.models.weights import read_state_dict
 from mlfw.pipeline.bootstrap import load_builtin_packages
@@ -249,6 +249,8 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
         adapter = attach_adapter(config.model.adapter, catalog, model)
     if adapter is not None and config.export:
         adapter.validate_mergeable()
+    if config.training.channels_last:
+        enable_channels_last(model)
     distillation = build_distillation(
         config, catalog, model=model, tasks=built_tasks.tasks, data=data, grouping=grouping
     )
@@ -351,6 +353,8 @@ def assemble_test(config: ExperimentConfig, catalog: ComponentCatalog) -> BuiltT
     )
     validate_head_loss_pairs(model, built_tasks.tasks_with_loss)
     adapter = attach_adapter(config.model.adapter, catalog, model)
+    if config.training.channels_last:
+        enable_channels_last(model)
     training_module = TrainingModule(
         model=model,
         tasks=built_tasks.tasks_with_loss,
