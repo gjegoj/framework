@@ -279,6 +279,53 @@ def test_batch_to_rejects_dtype_casts(args: tuple[Any, ...], kwargs: dict[str, A
         batch.to(*args, **kwargs)
 
 
+def test_batch_pin_memory_preserves_metadata() -> None:
+    class _Pinnable:
+        def __init__(self, name: str, *, pinned: bool = False) -> None:
+            self.name = name
+            self.pinned = pinned
+
+        def pin_memory(self) -> _Pinnable:
+            return _Pinnable(self.name, pinned=True)
+
+    meta_item = _Pinnable("meta")
+    batch = Batch(
+        inputs={"nested": [("img", _Pinnable("x"))]},
+        targets={"y": torch.tensor([1, 2])},
+        meta={"id": meta_item},
+        size=2,
+    )
+    pinned = batch.pin_memory()
+    assert pinned.inputs["nested"][0][1].pinned is True
+    assert pinned.targets["y"].equal(batch.targets["y"])
+    assert pinned.meta is batch.meta and pinned.meta["id"].pinned is False
+
+
+def test_batch_pin_memory_preserves_custom_inputs() -> None:
+    from typing import NamedTuple
+
+    class _MovablePair(NamedTuple):
+        first: int
+        second: int
+
+        def to(self, device: torch.device | str) -> str:
+            return f"pair@{device}"
+
+    class _PlainPair(NamedTuple):
+        left: int
+        right: int
+
+    movable = _MovablePair(1, 2)
+    plain = _PlainPair(3, 4)
+    batch = Batch(inputs={"movable": movable, "plain": plain}, size=1)
+
+    pinned = batch.pin_memory()
+    assert isinstance(pinned.inputs["movable"], _MovablePair)
+    assert pinned.inputs["movable"].to("cpu") == "pair@cpu"
+    assert isinstance(pinned.inputs["plain"], _PlainPair)
+    assert pinned.inputs["plain"] == plain
+
+
 def test_target_encoder_isp_keeps_optional_protocols_separate() -> None:
     assert not hasattr(TargetEncoder, "image_input")
     assert hasattr(TargetEncoder, "validate")

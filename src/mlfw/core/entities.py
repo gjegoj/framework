@@ -165,6 +165,21 @@ class ModelOutput:
     head_features: dict[str, dict[str, Tensor]] = field(default_factory=dict)
 
 
+def _pin_value(value: Any) -> Any:
+    pinner = getattr(value, "pin_memory", None)
+    if callable(pinner):
+        return pinner()
+    if callable(getattr(value, "to", None)):
+        return value
+    if type(value) is dict:
+        return {k: _pin_value(v) for k, v in value.items()}
+    if type(value) is list:
+        return [_pin_value(v) for v in value]
+    if type(value) is tuple:
+        return tuple(_pin_value(v) for v in value)
+    return value
+
+
 def _move_value(value: Any, device: torch.device | str) -> Any:
     mover = getattr(value, "to", None)
     if callable(mover):
@@ -203,6 +218,15 @@ class Batch:
 
     def __len__(self) -> int:
         return self.size
+
+    def pin_memory(self) -> Batch:
+        """Pin host memory for input and target tensors to enable async CUDA transfers."""
+        return Batch(
+            inputs=_pin_value(self.inputs),
+            size=self.size,
+            targets=_pin_value(self.targets),
+            meta=self.meta,
+        )
 
     def to(self, device: torch.device | str) -> Batch:
         """Move inputs and targets to a device, preserving dtypes and leaving metadata on the host."""

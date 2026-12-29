@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable, Mapping, Sized
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -70,6 +71,13 @@ class TrainingData(lightning.LightningDataModule):
             log.info("Batch transform %s active for full training.", name)
         else:
             log.info("Batch transform %s active until epoch %d.", name, self._batch_transform_until_epoch)
+
+    def transfer_batch_to_device(self, batch: Any, device: torch.device, dataloader_idx: int) -> Any:
+        """Delegate input and target transfers to Lightning while leaving host metadata untouched."""
+        if not isinstance(batch, Batch):
+            return super().transfer_batch_to_device(batch, device, dataloader_idx)
+        inputs, targets = super().transfer_batch_to_device((batch.inputs, batch.targets), device, dataloader_idx)
+        return replace(batch, inputs=inputs, targets=targets)
 
     def on_after_batch_transfer(self, batch: Any, dataloader_idx: int) -> Any:
         """Apply the optional training batch transform after device transfer."""

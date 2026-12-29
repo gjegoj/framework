@@ -240,3 +240,69 @@ def test_training_data_rejects_non_batch_transform_output() -> None:
     batch = Batch(inputs={"x": torch.tensor([[1.0], [2.0]])}, size=2, targets={"y": torch.tensor([0, 1])})
     with pytest.raises(DataError, match="Batch transform must return Batch"):
         data.on_after_batch_transfer(batch, 0)
+
+
+@pytest.mark.parametrize(
+    ("device", "expected_non_blocking"),
+    [
+        (torch.device("cuda", 0), True),
+        (torch.device("cpu"), False),
+        (torch.device("mps"), False),
+    ],
+)
+def test_training_data_transfers_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    device: torch.device,
+    expected_non_blocking: bool,
+) -> None:
+    tensor_calls: list[tuple[torch.Tensor, torch.device, bool]] = []
+    custom_calls: list[torch.device] = []
+
+    def _record_to(
+        self: torch.Tensor,
+        target: torch.device,
+        *,
+        non_blocking: bool = False,
+    ) -> torch.Tensor:
+        tensor_calls.append((self, target, non_blocking))
+        return self
+
+    class _Tokens:
+        def pin_memory(self) -> _Tokens:
+            return self
+
+        def to(self, target: torch.device) -> _Tokens:
+            custom_calls.append(target)
+            return self
+
+    monkeypatch.setattr(torch.Tensor, "to", _record_to)
+
+    img = torch.ones(2, 3)
+    grouped = torch.zeros(2, 2, 3)
+    target = torch.tensor([0, 1])
+    meta_id = torch.tensor([10, 11])
+    tokens = _Tokens()
+    batch = Batch(
+        inputs={"image": img, "grouped": {"views": grouped}, "tokens": tokens},
+        targets={"label": target},
+        meta={"id": meta_id},
+        size=2,
+    )
+    data = TrainingData({Stage.TRAIN: _StubDataset(2)}, info=_stub_info({Stage.TRAIN: 2}))
+
+    moved = data.transfer_batch_to_device(batch, device, 0)
+    assert isinstance(moved, Batch)
+    assert moved.meta is batch.meta
+    assert moved.inputs["tokens"] is tokens
+    assert custom_calls == [device]
+    assert [(t.shape, dev, nb) for t, dev, nb in tensor_calls] == [
+        (img.shape, device, expected_non_blocking),
+        (grouped.shape, device, expected_non_blocking),
+        (target.shape, device, expected_non_blocking),
+    ]
+    assert all(t is not meta_id for t, _dev, _nb in tensor_calls)
+
+    tensor_calls.clear()
+    plain_tensor = torch.ones(1)
+    assert data.transfer_batch_to_device(plain_tensor, device, 0) is plain_tensor
+    assert [(t, dev, nb) for t, dev, nb in tensor_calls] == [(plain_tensor, device, expected_non_blocking)]
