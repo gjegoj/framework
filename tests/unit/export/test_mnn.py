@@ -212,12 +212,11 @@ def test_pipeline_exports_all_four_backends_together(tmp_path: Path) -> None:
         "export": {
             "onnx": {"_target_": "onnx", "opset": 18},
             "pt2": {"_target_": "pt2"},
-            "torchscript": {"_target_": "torchscript"},
             "mnn": {"_target_": "mnn", "fp16": True, "generic_names": True},
         },
     }
 
     result = run_experiment(ExperimentConfig.model_validate(payload), catalog=catalog)
-    assert set(result.exported) == {"onnx", "pt2", "torchscript", "mnn"}
+    assert set(result.exported) == {"onnx", "pt2", "mnn"}
     for path in result.exported.values():
         assert path.is_file()

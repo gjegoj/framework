@@ -632,7 +632,7 @@ def test_run_experiment_skips_empty_model_checkpoint_path_for_best_selection(
     expect_best: bool,
     expected_value: float,
 ) -> None:
-    from mlfw.export import TorchScriptExporter
+    from mlfw.export import Pt2Exporter
 
     catalog = load_builtin_packages(ComponentCatalog())
 
@@ -654,7 +654,7 @@ def test_run_experiment_skips_empty_model_checkpoint_path_for_best_selection(
     config.training.scheduler = None
     config.training.max_epochs = 2
     config.training = config.training.model_copy(update={"log_every_n_steps": 1})
-    config.export = {"torchscript": ComponentConfig(target="torchscript")}
+    config.export = {"pt2": ComponentConfig(target="pt2")}
 
     candidates = {
         "last": ComponentConfig(target="ModelCheckpoint", save_top_k=0, save_last=True, dirpath=tmp_path / "last"),
@@ -677,7 +677,7 @@ def test_run_experiment_skips_empty_model_checkpoint_path_for_best_selection(
         assert result.best_checkpoint is None
     assert result.metrics["test/label/mae"] == pytest.approx(expected_value, abs=1e-6)
 
-    (prediction,) = TorchScriptExporter().load(result.exported["torchscript"])((torch.zeros(1, 1),))
+    (prediction,) = Pt2Exporter().load(result.exported["pt2"])((torch.zeros(1, 1),))
     assert prediction.item() == pytest.approx(expected_value, abs=1e-6)
 
 
@@ -1429,7 +1429,7 @@ def test_run_experiment_rejects_export_collision_with_input_checkpoint(tmp_path:
     assert trained.best_checkpoint is not None
 
     export_run_dir = tmp_path / "export_run"
-    colliding_ckpt = export_run_dir / "export" / "model.pt"
+    colliding_ckpt = export_run_dir / "export" / "model.pt2"
     colliding_ckpt.parent.mkdir(parents=True, exist_ok=True)
     payload = torch.load(trained.best_checkpoint, map_location="cpu", weights_only=True)
     raw_model = {k.removeprefix("model."): v for k, v in payload["state_dict"].items() if k.startswith("model.")}
@@ -1439,7 +1439,7 @@ def test_run_experiment_rejects_export_collision_with_input_checkpoint(tmp_path:
     cfg = make_config(tmp_path)
     cfg.run.output_dir = export_run_dir
     cfg.run.checkpoint = colliding_ckpt
-    cfg.export = {"torchscript": ComponentConfig(target="torchscript")}
+    cfg.export = {"pt2": ComponentConfig(target="pt2")}
 
     with pytest.raises(ConfigError, match=r"would overwrite the input checkpoint.*run\.output_dir"):
         run_experiment(cfg)

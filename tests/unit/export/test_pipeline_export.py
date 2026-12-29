@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 from mlfw.cli import create_app
 from mlfw.config import ExperimentConfig, format_config_yaml
 from mlfw.core import Category, ComponentCatalog, ConfigError, Layout, TensorInfo
-from mlfw.export import DeployableModel, Exporter, Runnable, TorchScriptExporter, as_outputs
+from mlfw.export import DeployableModel, Exporter, Pt2Exporter, Runnable, as_outputs
 from mlfw.models import ImageModel, Model, TimmModel
 from mlfw.pipeline import (
     export_checkpoint,
@@ -309,15 +309,15 @@ def test_export_checkpoint_protects_input_checkpoint_from_overwrite(tmp_path: Pa
     result = run_experiment(config, catalog=catalog)
     assert result.best_checkpoint is not None
 
-    # Save weights directly at <dir>/model.pt and configure TorchScript second in a multi-format run.
+    # Save weights directly at <dir>/model.pt2 and configure PT2 second in a multi-format run.
     collide_dir = tmp_path / "collide"
     collide_dir.mkdir()
-    ckpt_path = collide_dir / "model.pt"
+    ckpt_path = collide_dir / "model.pt2"
     ckpt_bytes = result.best_checkpoint.read_bytes()
     ckpt_path.write_bytes(ckpt_bytes)
 
     payload = _base_payload(tmp_path)
-    payload["export"] = {"mock": {"_target_": "mock"}, "ts": {"_target_": "torchscript"}}
+    payload["export"] = {"mock": {"_target_": "mock"}, "pt2": {"_target_": "pt2"}}
     with pytest.raises(ConfigError, match=r"would overwrite the input checkpoint.*--output-dir"):
         export_checkpoint(
             ExperimentConfig.model_validate(payload),
@@ -474,7 +474,7 @@ def test_triplet_contrastive_exports_single_image_encoder(tmp_path: Path) -> Non
         }
     }
     payload["callbacks"] = {}
-    payload["export"] = {"ts": {"_target_": "torchscript"}}
+    payload["export"] = {"pt2": {"_target_": "pt2"}}
 
     result = run_experiment(ExperimentConfig.model_validate(payload), catalog=catalog)
     manifest = json.loads((tmp_path / "triplet_run" / "export" / "model.json").read_text(encoding="utf-8"))
@@ -500,7 +500,7 @@ def test_triplet_contrastive_exports_single_image_encoder(tmp_path: Path) -> Non
         }
     ]
 
-    loaded = TorchScriptExporter().load(result.exported["ts"])
+    loaded = Pt2Exporter().load(result.exported["pt2"])
     (out,) = loaded((torch.randn(2, 3, 16, 16),))
     assert out.shape == (2, 4)
     torch.testing.assert_close(out.norm(dim=-1), torch.ones(2))
@@ -551,7 +551,7 @@ def test_ranking_pairwise_exports_single_image_scorer(tmp_path: Path) -> None:
         }
     }
     payload["callbacks"] = {}
-    payload["export"] = {"ts": {"_target_": "torchscript"}}
+    payload["export"] = {"pt2": {"_target_": "pt2"}}
 
     result = run_experiment(ExperimentConfig.model_validate(payload), catalog=catalog)
     manifest = json.loads((tmp_path / "ranking_run" / "export" / "model.json").read_text(encoding="utf-8"))
@@ -577,7 +577,7 @@ def test_ranking_pairwise_exports_single_image_scorer(tmp_path: Path) -> None:
         }
     ]
 
-    loaded = TorchScriptExporter().load(result.exported["ts"])
+    loaded = Pt2Exporter().load(result.exported["pt2"])
     (scores,) = loaded((torch.randn(2, 3, 16, 16),))
     assert scores.shape == (2, 1)
 

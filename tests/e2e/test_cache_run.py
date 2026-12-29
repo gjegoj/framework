@@ -85,7 +85,7 @@ def _build_cache_e2e_config(
         limit_test_batches=1,
     )
     if include_export:
-        raw["export"] = {"torchscript": {"_target_": "torchscript"}}
+        raw["export"] = {"pt2": {"_target_": "pt2"}}
     return write_yaml(f"cache_e2e_{name}.yaml", yaml.safe_dump(raw))
 
 

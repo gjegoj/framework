@@ -11,7 +11,7 @@ import torch
 from torch import Tensor, nn
 
 from mlfw.core import Batch, ConfigError, Geometry, Layout, ModelOutput, Stage, TargetInfo, TensorInfo
-from mlfw.export import DeployableModel, OnnxExporter, Pt2Exporter, TorchScriptExporter, export_model
+from mlfw.export import DeployableModel, OnnxExporter, Pt2Exporter, export_model
 from mlfw.models import CosineHead, LinearHead, Model
 from mlfw.pipeline.export import resolve_task_export
 from mlfw.tasks import (
@@ -290,7 +290,6 @@ def test_custom_task_predict_manages_buffer_and_eval_mode_across_backends(tmp_pa
         {
             "pt2": Pt2Exporter(),
             "onnx": OnnxExporter(opset=18),
-            "ts": TorchScriptExporter(),
         },
         tmp_path / "model",
         output_modes={"custom": mode},
@@ -299,20 +298,18 @@ def test_custom_task_predict_manages_buffer_and_eval_mode_across_backends(tmp_pa
     assert task.training is True
     assert task.loss is not None
     assert model.training is True
-    assert len(manifest.artifacts) == 3
+    assert len(manifest.artifacts) == 2
 
-    # Training-only task.loss weights must not leak into .pt2 or .pt deployment archives.
+    # Training-only task.loss weights must not leak into .pt2 deployment archives.
     pt2_keys = set(torch.export.load(tmp_path / "model.pt2").state_dict.keys())
-    ts_keys = set(torch.jit.load(str(tmp_path / "model.pt")).state_dict().keys())
     assert not any("loss" in key for key in pt2_keys), pt2_keys
-    assert not any("loss" in key for key in ts_keys), ts_keys
 
     # Exported artifacts must reflect eval-mode behavior (factor=1.0), not train-mode (factor=10.0).
     model.eval()
     task.eval()
     with torch.no_grad():
         expected = task.predict(model({"x": example[0]}).outputs["custom"])
-    for key, exporter in (("pt2", Pt2Exporter()), ("onnx", OnnxExporter()), ("ts", TorchScriptExporter())):
+    for key, exporter in (("pt2", Pt2Exporter()), ("onnx", OnnxExporter())):
         (actual,) = exporter.load(tmp_path / f"model.{exporter.suffix}")(example)
         torch.testing.assert_close(actual, expected, msg=f"backend={key}")
 

@@ -136,12 +136,11 @@ def test_smp_multitask_with_feature_hooks_segmentation_and_cosine_head_exports(t
         "export": {
             "onnx": {"_target_": "onnx", "opset": 18},
             "pt2": {"_target_": "pt2"},
-            "torchscript": {"_target_": "torchscript"},
         },
     }
 
     result = run_experiment(ExperimentConfig.model_validate(payload))
-    assert set(result.exported) == {"onnx", "pt2", "torchscript"}
+    assert set(result.exported) == {"onnx", "pt2"}
     for path in result.exported.values():
         assert path.is_file()
 

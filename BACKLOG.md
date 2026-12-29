@@ -217,3 +217,9 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **What's needed:** Profile full `warmup + epochs` throughput and peak memory on representative local and network
   datasets; if justified, add an internal RAM reader behind the existing `FileReader` boundary without changing
   encoders, `TableDataset`, or `pipeline`.
+
+### Remove Deprecated `TorchScriptExporter` Stub
+- **Why:** PyTorch 2.16 removed `torch.jit.trace`, `torch.jit.save`, and `torch.jit.load`. The `torchscript` backend
+  is kept as a deprecated migration stub that logs a warning and raises `ExportError` guiding users to `pt2` or `onnx`.
+- **What's needed:** Delete `src/mlfw/export/backends/torchscript.py`, its exports/registration, and its stub test
+  once existing configs finish migrating to `pt2` or `onnx`.

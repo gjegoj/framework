@@ -20,7 +20,6 @@ from mlfw.export import (
     OnnxExporter,
     Pt2Exporter,
     Runnable,
-    TorchScriptExporter,
     as_outputs,
     export_model,
     verify_artifact,
@@ -206,13 +205,11 @@ def test_deployable_model_skips_unexported_heads_and_traces_only_selected(tmp_pa
     assert any("heads_keep" in name for name in used_params)
     assert not any("heads_drop" in name for name in used_params)
 
-    with torch.no_grad():
-        traced = torch.jit.trace(graph, (example,), check_trace=False)
-    traced_path = tmp_path / "keep.pt"
-    torch.jit.save(traced, str(traced_path))
-    reloaded = torch.jit.load(str(traced_path))
-    assert "keep" in reloaded.code
-    assert "drop" not in reloaded.code
+    pt2_path = tmp_path / "keep.pt2"
+    torch.export.save(pt2_program, pt2_path)
+    reloaded = torch.export.load(pt2_path)
+    reloaded_out = reloaded.module()(example)
+    torch.testing.assert_close(reloaded_out, out)
 
 
 def test_deployable_model_validation_errors() -> None:
@@ -565,8 +562,8 @@ def test_export_model_disables_active_cpu_autocast(tmp_path: Path) -> None:
         manifest = export_model(
             graph,
             example,
-            {"onnx": OnnxExporter(opset=18), "pt2": Pt2Exporter(), "ts": TorchScriptExporter()},
+            {"onnx": OnnxExporter(opset=18), "pt2": Pt2Exporter()},
             tmp_path / "autocast",
         )
     assert manifest.outputs[0].dtype == "float32"
-    assert len(manifest.artifacts) == 3
+    assert len(manifest.artifacts) == 2

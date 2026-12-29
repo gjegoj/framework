@@ -456,7 +456,7 @@ def _make_counter_add() -> albumentations.ImageOnlyTransform:
 
         def apply(self, img: np.ndarray, delta: int = 0, **params: object) -> np.ndarray:
             del params
-            return img + delta
+            return np.asarray(img + delta)
 
     return _CounterAdd()
 

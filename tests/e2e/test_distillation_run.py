@@ -20,7 +20,7 @@ from mlfw.config import (
     load_raw_config,
 )
 from mlfw.core import Batch, Layout, TensorInfo
-from mlfw.export import TorchScriptExporter
+from mlfw.export import Pt2Exporter
 from mlfw.models import ImageModel, load_weights
 from mlfw.pipeline import evaluate_checkpoint, export_checkpoint, run_experiment
 from mlfw.pipeline.build import build_experiment, build_export
@@ -133,11 +133,11 @@ def test_lora_teacher_and_standalone_student_with_zero_gt_weight(
     runner = CliRunner()
     evaluation = runner.invoke(app, ["test", *args])
     assert evaluation.exit_code == 0, evaluation.output
-    exported = runner.invoke(app, ["export", *args, "export.script={_target_: torchscript}"])
+    exported = runner.invoke(app, ["export", *args, "export.pt2={_target_: pt2}"])
     assert exported.exit_code == 0, exported.output
     model = build_export(restored).model.eval()
     load_weights(model, result.best_checkpoint)
-    (predictions,) = TorchScriptExporter().load(result.run_dir / "export/model.pt")((batch.inputs["image"],))
+    (predictions,) = Pt2Exporter().load(result.run_dir / "export/model.pt2")((batch.inputs["image"],))
     torch.testing.assert_close(predictions, model(batch.inputs).outputs["shade"].softmax(dim=1))
 
 
@@ -266,11 +266,11 @@ def test_descriptor_without_ids_trains_from_an_inline_backbone_and_exports(
     state = torch.load(checkpoint, weights_only=True, map_location="cpu")["state_dict"]
     assert not torch.equal(initial, state["model.heads.descriptor.fc.weight"])
     assert all(key.startswith("model.") for key in state)
-    config.export["script"] = ComponentConfig(target="torchscript")
+    config.export["pt2"] = ComponentConfig(target="pt2")
     manifest = export_checkpoint(config, checkpoint=checkpoint, output_dir=tmp_path / "export")
     assert requests == ["resnet18"]
     assert manifest.outputs[0].name == "descriptor"
     assert manifest.outputs[0].mode == "normalize"
-    (features,) = TorchScriptExporter().load(tmp_path / "export/model.pt")((torch.rand(3, 3, 16, 16),))
+    (features,) = Pt2Exporter().load(tmp_path / "export/model.pt2")((torch.rand(3, 3, 16, 16),))
     assert features.shape == (3, 512)
     torch.testing.assert_close(features.norm(dim=1), torch.ones(3))

@@ -30,7 +30,7 @@ Before you begin, install Python 3.14 or later and [uv](https://docs.astral.sh/u
    uv run mlfw train configs/classification.yaml training.max_epochs=3
    ```
 
-5. Optional: export a trained checkpoint to deployment formats (ONNX, PT2, TorchScript, or MNN):
+5. Optional: export a trained checkpoint to deployment formats (ONNX, PT2, or MNN):
 
    ```bash
    uv run mlfw export --checkpoint CHECKPOINT_PATH --config CONFIG_PATH 'export.onnx={_target_: onnx}'
