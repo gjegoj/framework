@@ -1414,7 +1414,12 @@ def _image_classification_config(tmp_path: Path, *, max_epochs: int = 10) -> Exp
                     "steps": [{"_target_": "Normalize"}, {"_target_": "ToTensorV2"}],
                 },
             },
-            "model": {"_target_": "timm", "model_name": "resnet18", "pretrained": False},
+            "model": {
+                "_target_": "timm",
+                "model_name": "resnet18",
+                "pretrained": False,
+                "channels": [16, 32, 64, 128],
+            },
             "tasks": {
                 "label": {
                     "_target_": "classification",

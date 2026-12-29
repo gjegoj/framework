@@ -131,6 +131,7 @@ class _CustomImageSubclass(ImageEncoder):
         return super().load(row)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("mode", ["decoded", "bytes"])
 def test_cache_hits_parent_and_spawn_workers_after_source_deletion(tmp_path: Path, mode: CacheMode) -> None:
     img_paths: list[Path] = []

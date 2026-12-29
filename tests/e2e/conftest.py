@@ -87,7 +87,13 @@ def classification_config(tmp_path: Path) -> Callable[[], Path]:
                 }
                 for stage in ("train", "val", "test")
             },
-            "model": {"_target_": "timm", "model_name": "resnet18", "pretrained": False},
+            # Keep all ResNet stages, but shrink the weights written to checkpoints and exported models.
+            "model": {
+                "_target_": "timm",
+                "model_name": "resnet18",
+                "pretrained": False,
+                "channels": [16, 32, 64, 128],
+            },
             "tasks": {
                 "shade": {
                     "_target_": "classification",

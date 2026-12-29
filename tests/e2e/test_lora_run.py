@@ -80,7 +80,7 @@ def test_adapter_e2e_trains_resumes_tests_and_exports_merged_onnx(
     # Snapshot initial resnet18 weights, BN stats, and adapter parameters under the same seed.
     config = load_config(config_path)
     torch.manual_seed(config.run.seed)
-    init_backbone = timm.create_model("resnet18", pretrained=False, num_classes=0, zero_init_last=False)
+    init_backbone = timm.create_model(num_classes=0, **config.model.extra_kwargs())
     init_conv2 = init_backbone.get_parameter("layer1.0.conv2.weight").detach().clone()
     init_bn_mean = init_backbone.get_buffer("layer1.0.bn1.running_mean").detach().clone()
 

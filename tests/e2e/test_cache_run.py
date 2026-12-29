@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -62,9 +63,17 @@ def _build_cache_e2e_config(
 
     raw["run"]["name"] = name
     raw["run"]["output_dir"] = str(tmp_path / f"out_{name}")
-    raw["data"]["loader"]["num_workers"] = num_workers
+    loader = raw["data"]["loader"]
+    # Reuse validation workers between Lightning's sanity check and validation.
+    loader.update(num_workers=num_workers, persistent_workers=bool(num_workers))
+    if num_workers and sys.platform == "darwin":
+        # macOS spawn can spend several seconds per worker on shutdown. Unit tests cover spawn separately.
+        loader["multiprocessing_context"] = "forkserver"
     if cache is not None:
         raw["data"]["cache"] = cache
+    if not num_workers:
+        # Without a DataLoader worker, Albumentations needs its own seed for repeatable flips.
+        raw["transforms"]["train"]["seed"] = raw["run"]["seed"]
     raw["transforms"]["train"]["steps"].insert(0, {"_target_": "HorizontalFlip", "p": 0.5})
     raw["model"] = {"_target_": "smp", "arch": "unet", "encoder_name": "resnet18", "encoder_weights": None}
     raw["tasks"]["mask"] = {
@@ -102,7 +111,9 @@ def _make_html_catalog() -> tuple[ComponentCatalog, list[HtmlRecordingTracker]]:
     return catalog, recorded
 
 
+@pytest.mark.parametrize("num_workers", [0, pytest.param(2, marks=pytest.mark.slow)])
 def test_run_experiment_with_mmap_cache_matches_uncached_and_cleans_up(
+    num_workers: int,
     classification_config: Callable[[], Path],
     write_yaml: Callable[[str, str], Path],
     tmp_path: Path,
@@ -134,7 +145,7 @@ def test_run_experiment_with_mmap_cache_matches_uncached_and_cleans_up(
             tmp_path,
             name="uncached",
             cache=None,
-            num_workers=2,
+            num_workers=num_workers,
             with_html_tracker=True,
         ),
     )
@@ -157,7 +168,7 @@ def test_run_experiment_with_mmap_cache_matches_uncached_and_cleans_up(
                     "splits": ["train", "val", "test"],
                     "dir": str(cache_dir),
                 },
-                num_workers=2,
+                num_workers=num_workers,
                 with_html_tracker=True,
             ),
         )

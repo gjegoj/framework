@@ -28,7 +28,7 @@ def test_classification_run_updates_weights_and_saves_complete_checkpoint(
     config_path = classification_config()
     config = load_config(config_path)
     lightning.seed_everything(config.run.seed)
-    initial_backbone = timm.create_model("resnet18", pretrained=False, num_classes=0).state_dict()
+    initial_backbone = timm.create_model(num_classes=0, **config.model.extra_kwargs()).state_dict()
 
     result = run_experiment(config)
 

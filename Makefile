@@ -30,7 +30,7 @@ test-unit: ## Run the unit suite alone: one package at a time, nothing assembled
 test-e2e: ## Run the end-to-end suite alone: the whole chain, assembled as a run assembles it
 	uv run pytest tests -v -m e2e
 
-test-gate: ## The pre-commit gate: the whole suite but the tests that need a model hub
+test-gate: ## Run the pre-commit suite excluding tests marked slow
 	uv run pytest tests -v -m "not slow"
 
 typecheck: ## Run mypy static analysis
