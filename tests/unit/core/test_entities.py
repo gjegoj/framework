@@ -279,7 +279,7 @@ def test_batch_to_rejects_dtype_casts(args: tuple[Any, ...], kwargs: dict[str, A
         batch.to(*args, **kwargs)
 
 
-def test_batch_pin_memory_preserves_metadata() -> None:
+def test_batch_pin_memory_preserves_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     class _Pinnable:
         def __init__(self, name: str, *, pinned: bool = False) -> None:
             self.name = name
@@ -288,6 +288,7 @@ def test_batch_pin_memory_preserves_metadata() -> None:
         def pin_memory(self) -> _Pinnable:
             return _Pinnable(self.name, pinned=True)
 
+    monkeypatch.setattr(torch.Tensor, "pin_memory", torch.Tensor.clone)
     meta_item = _Pinnable("meta")
     batch = Batch(
         inputs={"nested": [("img", _Pinnable("x"))]},
@@ -297,6 +298,7 @@ def test_batch_pin_memory_preserves_metadata() -> None:
     )
     pinned = batch.pin_memory()
     assert pinned.inputs["nested"][0][1].pinned is True
+    assert pinned.targets["y"] is not batch.targets["y"]
     assert pinned.targets["y"].equal(batch.targets["y"])
     assert pinned.meta is batch.meta and pinned.meta["id"].pinned is False
 

@@ -169,6 +169,17 @@ def test_validate_experiment_checks_task_export_mode_and_duplicate_suffixes(tmp_
         validate_experiment(ExperimentConfig.model_validate(payload), catalog=catalog)
 
 
+def test_validate_rejects_deprecated_torchscript_before_training(tmp_path: Path) -> None:
+    catalog = _catalog_with_exporter()
+    payload = _base_payload(tmp_path)
+    payload["export"] = {"onnx": {"_target_": "onnx"}, "legacy": {"_target_": "torchscript"}}
+    config = ExperimentConfig.model_validate(payload)
+
+    for validate in (validate_experiment, validate_export):
+        with pytest.raises(ConfigError, match=r"export\.legacy.*PyTorch 2\.16\+.*pt2.*onnx"):
+            validate(config, catalog=catalog)
+
+
 def test_run_experiment_exports_best_checkpoint_and_writes_manifest(tmp_path: Path) -> None:
     catalog = _catalog_with_exporter()
     config = _config_with_export(tmp_path)
