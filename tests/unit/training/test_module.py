@@ -806,3 +806,44 @@ def test_training_module_without_optimizer_factory_supports_test_only() -> None:
     }
     with pytest.raises(ConfigError, match="requires an optimizer_factory for training"):
         module.configure_optimizers()
+
+
+def test_training_module_train_metrics_false_skips_train_only() -> None:
+    task = _ConstantTask("first", 1.0, 2.0, extra_logs={"loss_ce": 0.5})
+    module = TrainingModule(
+        model=_TinyModel(),
+        tasks={"first": task},
+        metrics={"first": {None: {"count": _RecordingMetric()}}},
+        optimizer_factory=None,
+        train_metrics=False,
+    )
+    assert module.metric_directions() == {"first/count": None}
+
+    with patch.object(task, "metric_inputs", wraps=task.metric_inputs) as spy, patch.object(module, "log") as log:
+        module.training_step(_batch(), 0)
+        module.on_train_epoch_end()
+        assert spy.call_count == 0
+        train_logs = {call.args[0]: float(call.args[1]) for call in log.call_args_list}
+        assert train_logs == {"train/first/loss": 2.0, "train/first/loss_ce": 0.5, "train/loss": 2.0}
+
+    with patch.object(module, "log") as log:
+        module.validation_step(_batch(), 0)
+        module.on_validation_epoch_end()
+        val_logs = {call.args[0]: float(call.args[1]) for call in log.call_args_list}
+        assert val_logs == {
+            "val/first/loss": 2.0,
+            "val/first/loss_ce": 0.5,
+            "val/loss": 2.0,
+            "val/first/count": 1.0,
+        }
+
+    with patch.object(module, "log") as log:
+        module.test_step(_batch(), 0)
+        module.on_test_epoch_end()
+        test_logs = {call.args[0]: float(call.args[1]) for call in log.call_args_list}
+        assert test_logs == {
+            "test/first/loss": 2.0,
+            "test/first/loss_ce": 0.5,
+            "test/loss": 2.0,
+            "test/first/count": 1.0,
+        }

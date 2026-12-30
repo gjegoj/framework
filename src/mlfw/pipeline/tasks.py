@@ -12,7 +12,7 @@ from mlfw.config import ComponentConfig, ExperimentConfig, LossTermConfig, Metri
 from mlfw.core import Category, ComponentCatalog, ConfigError, FrameworkError, Registry, Stage, TargetInfo, TensorInfo
 from mlfw.data import PreparedData
 from mlfw.losses import CompositeLoss, iter_loss_terms
-from mlfw.metrics.results import is_native_plot, validate_curve_options
+from mlfw.metrics.results import is_native_plot, matches_metric_key, validate_curve_options
 from mlfw.models import FeatureKey, Model
 from mlfw.pipeline.data import InputGrouping, validate_in_batch_negatives
 from mlfw.pipeline.export import resolve_task_export
@@ -103,10 +103,21 @@ def validate_head_loss_pairs(model: Model, tasks: Mapping[str, Task]) -> None:
                 )
 
 
-def validate_loss_monitor(config: ExperimentConfig, monitor: object, *, path: str) -> None:
-    """Reject monitors for the aggregate loss when validation can only log individual tasks."""
+def validate_monitor(config: ExperimentConfig, monitor: object, *, path: str) -> None:
+    """Reject monitors referencing unavailable aggregate losses or disabled training metrics."""
     if monitor == "val/loss" and not any(task.weight > 0 for task in config.tasks.values()):
         raise ConfigError(f"{path} monitors 'val/loss' but all task weights are zero. Choose a task metric instead.")
+    if not config.training.train_metrics and isinstance(monitor, str):
+        key = monitor.strip()
+        if any(
+            matches_metric_key(key, f"train/{task_name}/{metric_name}")
+            for task_name, task_config in config.tasks.items()
+            for metric_name in task_config.metrics
+        ):
+            raise ConfigError(
+                f"{path} monitors '{monitor}' but training.train_metrics is false. "
+                "Enable training.train_metrics or monitor a validation metric or loss."
+            )
 
 
 def _instantiate_task(task_config: TaskConfig, catalog: ComponentCatalog, target_info: TargetInfo) -> Task:

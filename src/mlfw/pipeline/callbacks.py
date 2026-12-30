@@ -44,7 +44,7 @@ from mlfw.core import (
 from mlfw.data import SOURCE_COLUMN, PreparedData, collect_dataset_statistics
 from mlfw.losses import CompositeLoss
 from mlfw.models import Adapter, ImageModel, Model
-from mlfw.pipeline.tasks import validate_loss_monitor
+from mlfw.pipeline.tasks import validate_monitor
 from mlfw.tasks import Task
 from mlfw.transforms import extract_normalization
 
@@ -191,7 +191,7 @@ def _validate_callback_environment(
     monitor: object,
 ) -> None:
     if issubclass(callback_type, (ModelCheckpoint, EarlyStopping)):
-        validate_loss_monitor(config, monitor, path=f"callbacks.{name}")
+        validate_monitor(config, monitor, path=f"callbacks.{name}")
     if not config.tracking and issubclass(callback_type, (LearningRateMonitor, SampleGrid)):
         raise ConfigError(f"callbacks.{name} ({target_label}) requires tracking. Configure a tracker or remove it.")
     if config.training.extra_kwargs().get("enable_progress_bar") is False and issubclass(callback_type, ProgressBar):

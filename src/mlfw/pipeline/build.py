@@ -263,6 +263,7 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
         metrics=built_tasks.metrics,
         optimizer_factory=optimizer_factory,
         scheduler_factory=scheduler_factory,
+        train_metrics=config.training.train_metrics,
     )
     has_test = config.run.test and prepared.info.split_sizes.get(Stage.TEST, 0) > 0
     tasks_without_loss = tuple(name for name in built_tasks.tasks if name not in built_tasks.tasks_with_loss)

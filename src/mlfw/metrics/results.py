@@ -142,6 +142,14 @@ class MetricResults:
             yield title, replace(matrix, values=matrix.values.detach().cpu())
 
 
+def matches_metric_key(key: str, path: str) -> bool:
+    """Return whether a logged key belongs to a metric at ``stage/task/alias``."""
+    if key == path or key.startswith(f"{path}/"):
+        return True
+    base, _, index = key.rpartition("_")
+    return base == path and index.isdecimal()
+
+
 def _named_entries(path: str, result: object) -> Mapping[str | None, Any]:
     """A missing field name denotes a single result published under the metric alias."""
     if not isinstance(result, Mapping):

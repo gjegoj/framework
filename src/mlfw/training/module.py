@@ -40,6 +40,7 @@ class TrainingModule(lightning.LightningModule):
         optimizer_factory: OptimizerFactory | None = None,
         scheduler_factory: SchedulerFactory | None = None,
         metrics: Mapping[str, TaskMetricGroups] | None = None,
+        train_metrics: bool = True,
         distillation: Distillation | None = None,
     ) -> None:
         super().__init__()
@@ -60,17 +61,18 @@ class TrainingModule(lightning.LightningModule):
             raise ConfigError(f"Invalid task name: {exc}") from exc
         self.distillation = distillation
 
+        self.optimizer_factory = optimizer_factory
+        self.scheduler_factory = scheduler_factory
         if optimizer_factory is not None:
             # Validate parameter ownership before training starts; groups are rebuilt live in configure_optimizers.
             self._parameter_groups()
 
+        self.train_metrics = train_metrics
         self.metrics = build_stage_metrics(tasks, metrics or {})
         # Keep the flat registration order for persistent TorchMetrics state in checkpoints.
         self._metric_modules = nn.ModuleList(
             collection for stage in self.metrics.values() for collection in stage.iter_collections()
         )
-        self.optimizer_factory = optimizer_factory
-        self.scheduler_factory = scheduler_factory
 
     def forward(self, inputs: Mapping[str, Any]) -> ModelOutput:
         """Run the wrapped model directly (used by Lightning summary profiling and inference)."""
@@ -105,7 +107,8 @@ class TrainingModule(lightning.LightningModule):
                 key = f"{stage}/{name}/{log_name}"
                 metrics.record_log_key(key)
                 self.log(key, value, **log_kwargs)
-            metrics.update(name, task, model_output, batch, source_groups=source_groups)
+            if stage is not Stage.TRAIN or self.train_metrics:
+                metrics.update(name, task, model_output, batch, source_groups=source_groups)
         return total
 
     def training_step(self, batch: Batch, batch_idx: int) -> Tensor:

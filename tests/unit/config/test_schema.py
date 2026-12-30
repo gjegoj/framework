@@ -767,3 +767,16 @@ def test_training_profiler_config_supports_shorthand_explicit_paths_and_validati
     round_trip_path.write_text(format_config_yaml(loaded), encoding="utf-8")
     reloaded = load_config(round_trip_path)
     assert reloaded.training.profiler == loaded.training.profiler
+
+
+def test_training_config_train_metrics_validation_and_trainer_kwargs() -> None:
+    cfg = TrainingConfig(optimizer=ComponentConfig(target="AdamW", lr=1e-3))
+    assert cfg.train_metrics is True
+    assert "train_metrics" not in cfg.trainer_kwargs()
+
+    disabled = TrainingConfig(optimizer=ComponentConfig(target="AdamW", lr=1e-3), train_metrics=False)
+    assert disabled.train_metrics is False
+    assert "train_metrics" not in disabled.trainer_kwargs()
+
+    with pytest.raises(ValidationError):
+        TrainingConfig.model_validate({"optimizer": {"_target_": "AdamW", "lr": 1e-3}, "train_metrics": "no"})

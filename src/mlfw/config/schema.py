@@ -574,6 +574,10 @@ class TrainingConfig(ForwardSection):
             "(input shapes stay [B, C, H, W]; compare epoch time on your model before enabling)."
         ),
     )
+    train_metrics: StrictBool = Field(
+        default=True,
+        description="Evaluate task TorchMetrics during training batches (train/loss always logs; val/test unaffected).",
+    )
     profiler: ProfilerConfig | None = Field(
         default=None,
         description="Optional Lightning profiler configuration used during `mlfw train`.",

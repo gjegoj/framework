@@ -1729,3 +1729,63 @@ def test_build_rejects_invalid_anneal_targets_bounds_and_duplicates(tmp_path: Pa
         cfg.callbacks["a"] = ComponentConfig(target="anneal", **kwargs)
         with pytest.raises(ConfigError, match=pattern):
             build_experiment(cfg)
+
+
+@pytest.mark.parametrize(
+    ("consumer", "monitor", "task_name", "metric_name"),
+    [
+        ("ModelCheckpoint", "train/label/accuracy", "label", "accuracy"),
+        ("ModelCheckpoint", "train/label/per_class_iou_0", "label", "per_class_iou"),
+        ("ModelCheckpoint", "train/label/ci/mean", "label", "ci"),
+        ("ModelCheckpoint", "train/label/species/f1/macro", "label/species", "f1/macro"),
+        ("ModelCheckpoint", "train/label/species/f1/macro_0", "label/species", "f1/macro"),
+        ("EarlyStopping", "train/label/per_class_iou_0", "label", "per_class_iou"),
+        ("ReduceLROnPlateau", "train/label/per_class_iou_0", "label", "per_class_iou"),
+        ("ReduceLROnPlateau", "train/label/accuracy", "label", "accuracy"),
+    ],
+)
+def test_train_metrics_false_rejects_disabled_train_monitors(
+    tmp_path: Path,
+    consumer: str,
+    monitor: str,
+    task_name: str,
+    metric_name: str,
+) -> None:
+    cfg = make_config(tmp_path)
+    cfg.training.train_metrics = False
+    task_cfg = cfg.tasks.pop("label") if task_name != "label" else cfg.tasks["label"]
+    if task_name != "label":
+        cfg.tasks[task_name] = task_cfg
+    task_cfg.metrics = {
+        metric_name: (
+            MetricConfig(target="MulticlassJaccardIndex", average="none")
+            if metric_name == "per_class_iou"
+            else MetricConfig(target="MulticlassAccuracy", average="macro")
+        )
+    }
+    if consumer == "ModelCheckpoint":
+        cfg.callbacks["ckpt"] = ComponentConfig(target="ModelCheckpoint", monitor=monitor)
+    elif consumer == "EarlyStopping":
+        cfg.callbacks["early"] = ComponentConfig(target="EarlyStopping", monitor=monitor)
+    else:
+        cfg.training.scheduler = SchedulerConfig(target="ReduceLROnPlateau", monitor=monitor)
+    with pytest.raises(ConfigError, match=r"training\.train_metrics is false"):
+        validate_experiment(cfg)
+
+
+def test_train_metrics_false_allows_losses_and_val_metrics_and_wires_module(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    cfg.training.train_metrics = False
+    cfg.tasks["label"].metrics = {
+        "accuracy": MetricConfig(target="MulticlassAccuracy", average="macro"),
+        "per_class_iou": MetricConfig(target="MulticlassJaccardIndex", average="none"),
+    }
+    cfg.callbacks["c1"] = ComponentConfig(target="ModelCheckpoint", monitor="train/loss")
+    cfg.callbacks["c2"] = ComponentConfig(target="ModelCheckpoint", monitor="train/label/loss")
+    cfg.callbacks["c3"] = ComponentConfig(target="ModelCheckpoint", monitor="train/label/loss_ce")
+    cfg.callbacks["c4"] = ComponentConfig(target="ModelCheckpoint", monitor="val/label/accuracy")
+    cfg.callbacks["c5"] = ComponentConfig(target="ModelCheckpoint", monitor="val/label/per_class_iou_0")
+    cfg.callbacks["early"] = ComponentConfig(target="EarlyStopping", monitor="val/label/loss")
+    cfg.training.scheduler = SchedulerConfig(target="ReduceLROnPlateau", monitor="val/loss")
+    built = build_experiment(cfg)
+    assert built.training_module.train_metrics is False
