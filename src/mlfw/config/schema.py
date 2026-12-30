@@ -578,6 +578,10 @@ class TrainingConfig(ForwardSection):
         default=True,
         description="Evaluate task TorchMetrics during training batches (train/loss always logs; val/test unaffected).",
     )
+    compile: StrictBool = Field(
+        default=False,
+        description="Compile the student model in-place with model.compile() for faster steady-state training.",
+    )
     profiler: ProfilerConfig | None = Field(
         default=None,
         description="Optional Lightning profiler configuration used during `mlfw train`.",

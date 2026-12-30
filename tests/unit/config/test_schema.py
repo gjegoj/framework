@@ -780,3 +780,16 @@ def test_training_config_train_metrics_validation_and_trainer_kwargs() -> None:
 
     with pytest.raises(ValidationError):
         TrainingConfig.model_validate({"optimizer": {"_target_": "AdamW", "lr": 1e-3}, "train_metrics": "no"})
+
+
+def test_training_config_compile_validation_and_trainer_kwargs() -> None:
+    cfg = TrainingConfig(optimizer=ComponentConfig(target="AdamW", lr=1e-3))
+    assert cfg.compile is False
+    assert "compile" not in cfg.trainer_kwargs()
+
+    enabled = TrainingConfig(optimizer=ComponentConfig(target="AdamW", lr=1e-3), compile=True)
+    assert enabled.compile is True
+    assert "compile" not in enabled.trainer_kwargs()
+
+    with pytest.raises(ValidationError):
+        TrainingConfig.model_validate({"optimizer": {"_target_": "AdamW", "lr": 1e-3}, "compile": "yes"})

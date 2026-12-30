@@ -39,8 +39,8 @@ from mlfw.core import (
 )
 from mlfw.data import LabelEncoder, TableDataset
 from mlfw.models import Head, LinearHead, Model
-from mlfw.pipeline import bootstrap, load_builtin_packages, validate_experiment
-from mlfw.pipeline.build import build_experiment
+from mlfw.pipeline import bootstrap, load_builtin_packages, run_experiment, validate_experiment
+from mlfw.pipeline.build import build_experiment, build_export, build_test
 from mlfw.tasks import ClassificationTask
 from mlfw.transforms import AlbumentationsPipeline
 
@@ -66,6 +66,15 @@ class _TinyModel(Model):
 
     def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, torch.Tensor]:
         return {"pooled": next(iter(inputs.values()))}
+
+
+class _BackboneTinyModel(_TinyModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.encoder = nn.Linear(1, 1)
+
+    def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        return {"pooled": self.encoder(next(iter(inputs.values())))}
 
 
 def make_config(tmp_path: Path) -> ExperimentConfig:
@@ -1789,3 +1798,45 @@ def test_train_metrics_false_allows_losses_and_val_metrics_and_wires_module(tmp_
     cfg.training.scheduler = SchedulerConfig(target="ReduceLROnPlateau", monitor="val/loss")
     built = build_experiment(cfg)
     assert built.training_module.train_metrics is False
+
+
+def test_training_compile_compiles_experiment_model_only(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    cfg.data.split = ComponentConfig(target="random", val_size=0.25, test_size=0.25, seed=0)
+    cfg.export["pt2"] = ComponentConfig(target="pt2")
+
+    default_built = build_experiment(cfg)
+    assert default_built.model._compiled_call_impl is None
+
+    cfg.training.compile = True
+    try:
+        built = build_experiment(cfg)
+        assert built.model._compiled_call_impl is not None
+        assert not any("_orig_mod" in key for key in built.model.state_dict())
+        assert build_test(cfg).model._compiled_call_impl is None
+        assert build_export(cfg).model._compiled_call_impl is None
+    finally:
+        torch._dynamo.reset()
+
+
+def test_training_compile_runs_train_val_with_ema_and_freeze(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    cfg.model = ModelConfig(target=f"{__name__}._BackboneTinyModel")
+    cfg.training.compile = True
+    cfg.training.max_epochs = 2
+    cfg.callbacks["ema"] = ComponentConfig(target="ema", decay=0.9)
+    cfg.callbacks["freeze"] = ComponentConfig(target="freeze", modules="encoder", until=1)
+    cfg.callbacks["ckpt"] = ComponentConfig(
+        target="ModelCheckpoint", dirpath=tmp_path / "ckpts", filename="best", monitor="val/loss", mode="min"
+    )
+    cfg.run.test = False
+
+    try:
+        result = run_experiment(cfg)
+    finally:
+        torch._dynamo.reset()
+
+    assert torch.isfinite(torch.tensor(result.metrics["val/loss"]))
+    assert result.best_checkpoint is not None and result.best_checkpoint.exists()
+    saved = torch.load(result.best_checkpoint, map_location="cpu", weights_only=False)
+    assert not any("_orig_mod" in key for key in saved["state_dict"])

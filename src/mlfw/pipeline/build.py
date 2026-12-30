@@ -251,6 +251,8 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
         adapter.validate_mergeable()
     if config.training.channels_last:
         enable_channels_last(model)
+    if config.training.compile:
+        model.compile()
     distillation = build_distillation(
         config, catalog, model=model, tasks=built_tasks.tasks, data=data, grouping=grouping
     )
