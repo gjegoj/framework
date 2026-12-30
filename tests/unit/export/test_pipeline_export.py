@@ -176,7 +176,7 @@ def test_validate_rejects_deprecated_torchscript_before_training(tmp_path: Path)
     config = ExperimentConfig.model_validate(payload)
 
     for validate in (validate_experiment, validate_export):
-        with pytest.raises(ConfigError, match=r"export\.legacy.*PyTorch 2\.16\+.*pt2.*onnx"):
+        with pytest.raises(ConfigError, match=r"export\.legacy.*Unknown component 'torchscript' in 'export'"):
             validate(config, catalog=catalog)
 
 

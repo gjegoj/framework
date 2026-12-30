@@ -18,7 +18,6 @@ from mlfw.export import (
     DeployableModel,
     Exporter,
     ExportManifest,
-    TorchScriptExporter,
     append_suffix,
     export_model,
     validate_exporter_suffix,
@@ -93,10 +92,6 @@ def validate_exports(config: ExperimentConfig, catalog: ComponentCatalog) -> Non
         if not issubclass(target, Exporter):
             raise ConfigError(
                 f"export.{name} ({export_config.target}) must build an mlfw.export.Exporter, got {target.__name__}.",
-            )
-        if target is TorchScriptExporter:
-            raise ConfigError(
-                f"export.{name}: TorchScript is unsupported on PyTorch 2.16+. Use 'pt2' or 'onnx' instead.",
             )
         validate_exporter_suffix(target)
         exporter_classes[name] = target

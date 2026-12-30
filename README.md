@@ -110,7 +110,7 @@ Dependencies inside `src/mlfw/` point inward toward `core/`, which has no third-
 | `training/` | `TrainingModule` (Lightning orchestration), `TrainingData` (`LightningDataModule`), `TrackerLogger`, and optimizer or scheduler factories (`warmup_cosine`, per-task learning-rate groups) |
 | `callbacks/` | Lightning callbacks (`Freeze`, `EMA`, `Anneal`, `TreeModelSummary`, `MetricsProgressBar`) |
 | `tracking/` | Experiment tracker adapters (`ClearMLTracker` for scalars, curves, confusion matrices, config, and artifact uploads) |
-| `export/` | `DeployableModel` positional tensor wrapper, `Exporter` contract, multi-batch numerical parity verification (`verify_artifact`), `model.json` manifest, and `backends/` (`onnx`, `pt2`, `mnn`; `torchscript` is a deprecated migration stub) |
+| `export/` | `DeployableModel` positional tensor wrapper, `Exporter` contract, multi-batch numerical parity verification (`verify_artifact`), `model.json` manifest, and `backends/` (`onnx`, `pt2`, `mnn`) |
 | `pipeline/` | Composition root (`validate_experiment`, `validate_export`, `run_experiment`, `export_checkpoint`) that wires components, checks cross-component constraints, and configures logging |
 | `cli.py` | Typer CLI entry point exposing `validate`, `train`, `export`, `list`, `inspect`, and `schema` |
 
