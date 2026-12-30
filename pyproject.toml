@@ -31,6 +31,10 @@ mnn = [
     "mlfw[onnx]",
     "mnn>=3.6.2",
 ]
+tensorrt = [
+    "mlfw[onnx]",
+    "tensorrt-cu13==11.5.0.63; sys_platform == 'linux'",
+]
 clearml = [
     "clearml>=2.4.2",
 ]

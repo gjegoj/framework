@@ -66,6 +66,7 @@ THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
     "onnxruntime": {"export"},
     "onnxscript": {"export"},
     "MNN": {"export"},
+    "tensorrt": {"export"},
     "peft": {"models"},
     "mlviz": {"callbacks"},
 }

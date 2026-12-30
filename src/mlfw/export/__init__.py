@@ -1,6 +1,6 @@
 """Model export contract, deployable graph wrapper, verification, and manifest writer."""
 
-from mlfw.export.backends import MnnExporter, OnnxExporter, Pt2Exporter
+from mlfw.export.backends import MnnExporter, OnnxExporter, Pt2Exporter, TensorRtExporter
 from mlfw.export.base import (
     ABSOLUTE_TOLERANCE,
     BATCH_AXIS,
@@ -43,6 +43,7 @@ __all__ = [
     "Parity",
     "Pt2Exporter",
     "Runnable",
+    "TensorRtExporter",
     "append_suffix",
     "as_outputs",
     "dynamic_batch_shapes",

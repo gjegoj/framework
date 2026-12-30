@@ -166,14 +166,13 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Why:** Useful for ramping task weights, composite term weights, or scalar loss hyperparameters (e.g. focal `gamma`, ArcFace `margin`, `label_smoothing`) across epochs.
 - **Done:** Implemented `Anneal` (`_target_: anneal`) with train-only application (eval/test hold base YAML values), `after`/`until` epoch bounds, pipeline-owned target wiring via `Task.set_weight` and `CompositeLoss.set_weight`, build-time validation and duplicate target detection, stateless checkpoint resume, and `schedule/<task>/<parameter>` logging.
 
-### TensorRT and NCNN Export Backends
-- **Why:** Support hardware-specific NVIDIA GPU engines (`.engine`) and NCNN mobile graphs (`.param` + `.bin`) once target deployment hardware is available to verify parity empirically.
-- **What's needed:** Implement `TensorRtExporter` (compiled from intermediate ONNX with explicit `min/opt/max` batch optimization profiles on CUDA) and `NcnnExporter` (via `pnnx` on supported platforms) implementing `mlfw.export.Exporter`.
+### TensorRT Export Backend (DONE)
+- **Done (2026-12-30):** `TensorRtExporter` compiles an intermediate ONNX model into a GPU-specific `.engine` and verifies FP32 and FP16 predictions at the minimum, preferred and maximum batch sizes on CUDA.
 
 ### Optional Dependency Groups (`[project.optional-dependencies]`) (DONE)
-- **Why:** Keep the core installation lightweight and resilient across platforms/Docker images when `mlfw` is installed as a library, avoiding mandatory installs of native/heavy optional integrations (`onnx`, `onnxscript`, `onnxruntime`, `mnn`, `clearml`, and future `tensorrt`).
+- **Why:** Keep the core installation lightweight and resilient across platforms/Docker images when `mlfw` is installed as a library, avoiding mandatory installs of native/heavy optional integrations (`onnx`, `onnxscript`, `onnxruntime`, `mnn`, `clearml`, and `tensorrt`).
 - **What's needed:**
-  - Move optional export and tracking packages into `[project.optional-dependencies]` (`onnx`, `mnn`, `clearml`, `export`) in `pyproject.toml`, keeping `make install` synced via `uv sync --all-extras` for local dev and CI.
+  - Move optional export and tracking packages into `[project.optional-dependencies]` (`onnx`, `mnn`, `clearml`, `export`) in `pyproject.toml`, using `uv sync --extra all` for local development and CI. Select `--extra tensorrt` separately on Linux GPU hosts.
   - Ensure lazy imports with clear `ConfigError` install hints in `OnnxExporter` (matching `MnnExporter` and `ClearMLTracker`) and guard optional-backend tests with `pytest.importorskip` when running without extras.
 
 ### ClearML Agent Remote Overrides & HPO Support
