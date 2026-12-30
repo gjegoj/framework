@@ -276,8 +276,9 @@ training:
 def test_cli_list_and_inspect_export_and_task_modes() -> None:
     listed = runner.invoke(app, ["list", "export"])
     assert listed.exit_code == 0
-    for backend in ("onnx", "pt2", "torchscript", "mnn"):
+    for backend in ("onnx", "pt2", "mnn"):
         assert backend in listed.stdout
+    assert "torchscript" not in listed.stdout
 
     inspected_onnx = runner.invoke(app, ["inspect", "export", "onnx"], env={"COLUMNS": "140"})
     assert inspected_onnx.exit_code == 0

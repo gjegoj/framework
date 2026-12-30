@@ -71,6 +71,21 @@ def test_training_data_serves_batches_and_enforces_stage_loader_policies() -> No
     assert test_ids == [0, 1, 2]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for pinned memory allocation")
+def test_training_data_pins_input_and_target_tensors() -> None:
+    data = TrainingData(
+        {Stage.TRAIN: _StubDataset(2)},
+        info=_stub_info({Stage.TRAIN: 2}),
+        batch_size=2,
+        num_workers=0,
+        pin_memory=True,
+    )
+    batch = next(iter(data.train_dataloader()))
+    assert isinstance(batch, Batch)
+    assert batch.inputs["x"].is_pinned()
+    assert batch.targets["y"].is_pinned()
+
+
 def test_training_data_uses_custom_train_sampler_and_custom_worker_init_fn() -> None:
     train_ds = _StubDataset(4)
     sampler = SequentialSampler(train_ds)

@@ -84,5 +84,4 @@ callbacks:
 # export:
 #   onnx: { _target_: onnx, opset: 18, optimize: true, external_data: false, generic_names: false }
 #   pt2: { _target_: pt2 }
-#   torchscript: { _target_: torchscript }
 #   mnn: { _target_: mnn, fp16: false, generic_names: false }
