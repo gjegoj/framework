@@ -19,7 +19,7 @@ from mlfw.core import (
     TargetInfo,
     TensorInfo,
 )
-from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, FocalLoss, iter_loss_terms, validate_supervised_loss
+from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, handles_all_ignored, validate_supervised_loss
 from mlfw.tasks._export import Sigmoid, Softmax
 from mlfw.tasks.base import MetricInputs, Task, TaskExport, TaskResult
 from mlfw.tasks.registry import task_registry
@@ -57,14 +57,7 @@ class SegmentationTask(Task):
     def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted segmentation loss, guarding all-ignored masks for external/composite losses."""
         logits, mask = self._prepare_batch(model_output, batch)
-        loss = self.require_loss()
-        if (
-            self.target_info.ignore_index is not None
-            and not _handles_all_ignored(loss)
-            and not (mask != self.target_info.ignore_index).any()
-        ):
-            return self.zero_loss(logits)
-        return self.apply_loss(logits, mask)
+        return _mask_loss(self, logits, mask)
 
     def predict(self, output: Tensor) -> Tensor:
         """Convert spatial class logits ``(B, C, H, W)`` to per-pixel class probabilities."""
@@ -128,14 +121,7 @@ class BinarySegmentationTask(Task):
     def compute_loss(self, model_output: ModelOutput, batch: Batch, stage: Stage) -> TaskResult:
         """Compute unweighted binary segmentation loss, guarding all-ignored masks for external/composite losses."""
         logits, mask = self._prepare_batch(model_output, batch)
-        loss = self.require_loss()
-        if (
-            self.target_info.ignore_index is not None
-            and not _handles_all_ignored(loss)
-            and not (mask != self.target_info.ignore_index).any()
-        ):
-            return self.zero_loss(logits)
-        return self.apply_loss(logits, mask)
+        return _mask_loss(self, logits, mask)
 
     def predict(self, output: Tensor) -> Tensor:
         """Convert single-channel spatial logits ``(B, 1, H, W)`` to FP32 foreground probabilities."""
@@ -167,12 +153,15 @@ class BinarySegmentationTask(Task):
         return logits, mask.long()
 
 
-_ALL_IGNORED_SAFE_LOSSES = (CrossEntropyLoss, BinaryCrossEntropyLoss, FocalLoss)
-
-
-def _handles_all_ignored(loss: nn.Module) -> bool:
-    """Return True when every leaf loss handles all-ignored targets on-device without NaN."""
-    return all(isinstance(term, _ALL_IGNORED_SAFE_LOSSES) for _, term in iter_loss_terms(loss))
+def _mask_loss(task: Task, logits: Tensor, mask: Tensor) -> TaskResult:
+    ignore_index = task.target_info.ignore_index
+    if (
+        ignore_index is not None
+        and not handles_all_ignored(task.require_loss(), ignore_index=ignore_index)
+        and not (mask != ignore_index).any()
+    ):
+        return task.zero_loss(logits)
+    return task.apply_loss(logits, mask)
 
 
 def _validate_mask_shapes(logits: Tensor, mask: Tensor, *, channels: int, context: str) -> None:

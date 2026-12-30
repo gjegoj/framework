@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable
-from typing import Any, cast
+from collections import defaultdict
+from collections.abc import Iterable
+from typing import Any
 
 import lightning
 import torch
@@ -13,7 +14,6 @@ from lightning.pytorch.callbacks import WeightAveraging
 from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.types import STEP_OUTPUT
 from torch import Tensor
-from torch.optim.swa_utils import get_ema_avg_fn
 
 from mlfw.callbacks._schedule import resolve_epoch_threshold, validate_epoch_threshold
 from mlfw.callbacks.registry import callback_registry
@@ -22,16 +22,20 @@ from mlfw.core import ConfigError
 log = logging.getLogger(__name__)
 
 
-def _make_ema_avg_fn(decay: float) -> Callable[[Tensor, Tensor, int | Tensor], Tensor]:
-    ema_update = get_ema_avg_fn(decay=decay)
+@torch.no_grad()
+def _update_tensors(averaged: Iterable[Tensor], current: Iterable[Tensor], decay: float | None) -> None:
+    """Update EMA tensors via foreach kernels; ``decay=None`` copies without averaging."""
+    groups: dict[tuple[torch.device, torch.dtype], list[tuple[Tensor, Tensor]]] = defaultdict(list)
+    for dst, src in zip(averaged, current, strict=True):
+        groups[dst.device, dst.dtype].append((dst, src.to(dst)))
 
-    @torch.no_grad()
-    def _avg_fn(averaged_param: Tensor, model_param: Tensor, num_averaged: int | Tensor) -> Tensor:
-        if not averaged_param.is_floating_point():
-            return model_param
-        return cast(Tensor, ema_update(averaged_param, model_param, num_averaged))
-
-    return _avg_fn
+    for (_, dtype), pairs in groups.items():
+        targets, sources = zip(*pairs, strict=True)
+        if decay is None or not dtype.is_floating_point:
+            torch.foreach.copy_(targets, sources)
+        else:
+            torch.foreach.mul_(targets, decay)
+            torch.foreach.add_(targets, sources, alpha=1.0 - decay)
 
 
 @callback_registry.register("ema")
@@ -99,15 +103,11 @@ class EMA(WeightAveraging):
         self.update_every_n_steps = update_every_n_steps
         self._after_epoch: int | None = None
         self._step_at_batch_start = 0
-        super().__init__(
-            device=device,
-            use_buffers=use_buffers,
-            avg_fn=_make_ema_avg_fn(self.decay),
-        )
+        super().__init__(device=device, use_buffers=use_buffers)
 
     @property
     def _averaged(self) -> bool:
-        return int(self.state_dict()["latest_update_step"]) > 0
+        return self._latest_update_step > 0
 
     def checkpoint_state_dict(self) -> dict[str, Tensor] | None:
         """Return averaged weights keyed like ``pl_module.state_dict()`` once averaging has started."""
@@ -157,11 +157,21 @@ class EMA(WeightAveraging):
         batch_idx: int,
     ) -> None:
         """Skip updates before ``after`` epoch or on microbatches where no optimizer step ran."""
+        del outputs, batch, batch_idx
         if self._after_epoch is not None and trainer.current_epoch < self._after_epoch:
             return
-        if trainer.global_step <= self._step_at_batch_start:
+        step = trainer.global_step
+        if step <= self._step_at_batch_start or step <= self._latest_update_step:
             return
-        super().on_train_batch_end(trainer, pl_module, outputs, batch, batch_idx)
+        if not self.should_update(step_idx=step - 1):
+            return
+        avg = self._average_model
+        assert avg is not None
+        decay = self.decay if self._averaged else None
+        _update_tensors(avg.module.parameters(), pl_module.parameters(), decay)
+        _update_tensors(avg.module.buffers(), pl_module.buffers(), decay if avg.use_buffers else None)
+        avg.n_averaged.add_(1)
+        self._latest_update_step = step
 
     def on_validation_epoch_start(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule) -> None:
         """Swap EMA weights in for validation during fit only after at least one update has run."""

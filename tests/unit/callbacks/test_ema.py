@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
+from unittest.mock import PropertyMock, patch
 
 import lightning
 import pytest
 import torch
 from lightning.pytorch.callbacks import ModelCheckpoint
 from torch import nn
+from torch.profiler import ProfilerActivity, profile
 from torch.utils.data import DataLoader, TensorDataset
 
 from mlfw.callbacks import EMA
@@ -226,3 +229,70 @@ def test_ema_checkpoint_resume_matches_uninterrupted_run(tmp_path: Path, save_to
     trainer_p2.fit(part2, train_dataloaders=_loader(2), val_dataloaders=_loader(1), ckpt_path=ckpt.last_model_path)
     assert part2.w.item() == pytest.approx(uninterrupted.w.item())
     assert part2.val_weights == [pytest.approx(uninterrupted.val_weights[-1])]
+
+
+@pytest.mark.parametrize("use_buffers", [True, False])
+def test_ema_foreach_update_math_buffers_channels_last_and_no_sync(use_buffers: bool) -> None:
+    class _ConvBnModule(lightning.LightningModule):
+        clamp_bounds: torch.Tensor
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(3, 4, 3)
+            self.conv.weight.data = self.conv.weight.data.to(memory_format=torch.channels_last)
+            self.bn = nn.BatchNorm2d(4)
+            self.register_buffer("clamp_bounds", torch.tensor([-torch.inf, torch.inf]))
+
+        def set_values(self, value: float, count: int) -> None:
+            with torch.no_grad():
+                self.conv.weight.fill_(value)
+                assert self.conv.bias is not None
+                self.conv.bias.fill_(value)
+                assert self.bn.running_mean is not None and self.bn.num_batches_tracked is not None
+                self.bn.running_mean.fill_(value)
+                self.bn.num_batches_tracked.fill_(count)
+
+    module = _ConvBnModule()
+    ema = EMA(decay=0.75, use_buffers=use_buffers)
+    trainer = lightning.Trainer(
+        max_epochs=1,
+        accelerator="cpu",
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    ema.setup(trainer, module, "fit")
+    ema.on_fit_start(trainer, module)
+    assert ema._average_model is not None
+    avg_module = cast(_ConvBnModule, ema._average_model.module)
+    assert module.bn.running_mean is not None
+    assert avg_module.bn.running_mean is not None
+    assert avg_module.bn.num_batches_tracked is not None
+
+    # Step 1 (value=3.0, count=3): initializes EMA copy exactly.
+    module.set_values(3.0, 3)
+    with patch.object(lightning.Trainer, "global_step", new_callable=PropertyMock, return_value=1):
+        ema.on_train_batch_end(trainer, module, None, None, 0)
+    assert torch.allclose(avg_module.conv.weight, torch.full_like(module.conv.weight, 3.0))
+    assert int(avg_module.bn.num_batches_tracked.item()) == 3
+
+    # Step 2 (value=5.0, count=5): 0.75 * 3.0 + 0.25 * 5.0 = 3.5.
+    module.set_values(5.0, 5)
+    with (
+        patch.object(lightning.Trainer, "global_step", new_callable=PropertyMock, return_value=2),
+        profile(activities=[ProfilerActivity.CPU]) as prof,
+    ):
+        ema.on_train_batch_end(trainer, module, None, None, 1)
+
+    ops = {event.key for event in prof.key_averages()}
+    sync_ops = {"aten::item", "aten::is_nonzero", "aten::nonzero", "aten::masked_select", "aten::_local_scalar_dense"}
+    assert not ops.intersection(sync_ops), f"Unexpected sync ops: {sorted(ops.intersection(sync_ops))}"
+    assert {"aten::_foreach_mul_", "aten::_foreach_add_", "aten::_foreach_copy_"} <= ops
+
+    expected_mean = 3.5 if use_buffers else 5.0
+    assert torch.allclose(avg_module.conv.weight, torch.full_like(module.conv.weight, 3.5))
+    assert torch.allclose(avg_module.bn.running_mean, torch.full_like(module.bn.running_mean, expected_mean))
+    assert int(avg_module.bn.num_batches_tracked.item()) == 5
+    assert torch.equal(avg_module.clamp_bounds, torch.tensor([-torch.inf, torch.inf]))
+    assert avg_module.conv.weight.is_contiguous(memory_format=torch.channels_last)

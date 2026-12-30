@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from segmentation_models_pytorch.losses import DiceLoss, JaccardLoss
 from torch import Tensor, nn
 from torch.profiler import ProfilerActivity, profile
 
@@ -11,6 +12,7 @@ from mlfw.core import Batch, Geometry, ModelOutput, Stage, TargetInfo
 from mlfw.losses import (
     ArcFaceLoss,
     BinaryCrossEntropyLoss,
+    CompositeLoss,
     CosineArcFaceLoss,
     CrossEntropyLoss,
     FocalLoss,
@@ -106,3 +108,57 @@ def test_segmentation_tasks_perform_no_host_device_syncs_with_default_loss(binar
         result.loss.backward()
     ops = {event.key for event in prof.key_averages()}
     assert not ops.intersection(_SYNC_OPS), f"Unexpected host-device sync ops: {sorted(ops.intersection(_SYNC_OPS))}"
+
+
+def _count_sync_ops(fn: object, *args: Tensor) -> dict[str, int]:
+    assert callable(fn)
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        loss = fn(*args)
+        loss.backward()
+    return {event.key: int(event.count) for event in prof.key_averages() if event.key in _SYNC_OPS}
+
+
+@pytest.mark.parametrize(
+    ("binary", "loss_fn", "expect_zero"),
+    [
+        (
+            False,
+            CompositeLoss(
+                {"ce": CrossEntropyLoss(ignore_index=255), "dice": DiceLoss(mode="multiclass", ignore_index=255)},
+                {"ce": 1.0, "dice": 0.5},
+            ),
+            False,
+        ),
+        (
+            True,
+            CompositeLoss(
+                {"bce": BinaryCrossEntropyLoss(ignore_index=255), "dice": DiceLoss(mode="binary", ignore_index=255)},
+                {"bce": 1.0, "dice": 0.5},
+            ),
+            True,
+        ),
+        (False, JaccardLoss(mode="multiclass", ignore_index=255), False),
+    ],
+    ids=["ce_dice", "bce_dice", "jaccard"],
+)
+def test_segmentation_safe_smp_losses_add_no_extra_syncs(binary: bool, loss_fn: nn.Module, expect_zero: bool) -> None:
+    classes = ("bg", "fg") if binary else ("bg", "a", "b")
+    info = TargetInfo("mask", geometry=Geometry.MASK, classes=classes, ignore_index=255)
+    task = BinarySegmentationTask(info) if binary else SegmentationTask(info)
+    task.set_loss(loss_fn)
+    channels = 1 if binary else 3
+    mask = torch.full((2, 4, 4), 255, dtype=torch.long)
+    mask[0, 0, 0] = 1
+    batch = Batch({}, size=2, targets={"mask": mask})
+
+    compute_syncs = _count_sync_ops(
+        lambda x: task.compute_loss(ModelOutput({"mask": x}), batch, Stage.TRAIN).loss,
+        torch.randn(2, channels, 4, 4, requires_grad=True),
+    )
+    apply_syncs = _count_sync_ops(
+        lambda x: task.apply_loss(x, mask).loss,
+        torch.randn(2, channels, 4, 4, requires_grad=True),
+    )
+    assert compute_syncs == apply_syncs
+    if expect_zero:
+        assert compute_syncs == {}

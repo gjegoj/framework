@@ -1,5 +1,6 @@
 """Registered losses and compatibility checks across loss families."""
 
+from segmentation_models_pytorch import losses as smp_losses
 from torch import nn
 
 from mlfw.core import ConfigError
@@ -42,6 +43,7 @@ __all__ = [
     "TwoHotLoss",
     "as_bin_centers",
     "expected_bin_value",
+    "handles_all_ignored",
     "iter_loss_terms",
     "loss_registry",
     "validate_distillation_loss",
@@ -50,6 +52,25 @@ __all__ = [
 
 
 _SYMMETRIC_TORCH_DISTANCES = (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss)
+_SMP_MASK_LOSSES = (smp_losses.DiceLoss, smp_losses.JaccardLoss)
+_MASK_LOSSES = (CrossEntropyLoss, BinaryCrossEntropyLoss, FocalLoss, *_SMP_MASK_LOSSES)
+
+
+def handles_all_ignored(loss: nn.Module, *, ignore_index: int) -> bool:
+    """Return True when every leaf loss returns finite zero loss and grad on all-ignored targets."""
+    for _, term in iter_loss_terms(loss):
+        if type(term) not in _MASK_LOSSES or term.ignore_index != ignore_index:
+            return False
+        if type(term) in _SMP_MASK_LOSSES and (
+            term.from_logits is not True
+            or term.log_loss is not False
+            or term.classes is not None
+            or term.class_weights is not None
+            or term.eps != 1e-7
+            or term.smooth != 0.0
+        ):
+            return False
+    return True
 
 
 def validate_distillation_loss(loss: nn.Module, *, path: str) -> None:
