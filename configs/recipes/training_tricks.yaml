@@ -1,0 +1,18 @@
+# Common training tricks: MixUp cutoff, warmup-cosine LR, encoder freeze, and EMA.
+#
+# Validate before training:
+#   mlfw validate configs/recipes/training_tricks.yaml
+
+extends: ../classification.yaml
+
+training:
+  scheduler: { _target_: warmup_cosine, warmup_ratio: 0.1, interval: epoch }
+
+transforms:
+  batch: { _target_: MixUp, alpha: 0.4, until: 0.8 }
+
+callbacks:
+  freeze: { _target_: freeze, modules: encoder, until: 1 }
+  ema: { _target_: ema, decay: 0.999 }
+  # Add LearningRateMonitor when a tracker is configured (see recipes/clearml.yaml):
+  # lr_monitor: { _target_: LearningRateMonitor }

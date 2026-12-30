@@ -1,0 +1,68 @@
+# Binary image classification starter config (single logit + BCE).
+#
+# Expected CSV columns: image_path, label (values: negative, positive).
+# Validate before training:
+#   mlfw validate configs/tasks/binary_classification.yaml
+
+vars:
+  image_size: [224, 224]
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+  batch_size: 32
+  num_workers: 4
+  epochs: 10
+  lr: 0.0003
+  seed: 42
+
+run:
+  project: binary-classification
+  name: "${now:%Y-%m-%d}/${now:%H-%M-%S}"
+  seed: "${vars.seed}"
+  output_dir: "runs/${run.project}/${run.name}"
+
+model: { _target_: timm, model_name: resnet18, pretrained: true }
+
+data:
+  source: { _target_: table, path: data/train.csv }
+  split: { _target_: stratified, column: label, val_size: 0.2, test_size: 0.2, seed: "${vars.seed}" }
+  inputs:
+    image: { _target_: image, column: image_path }
+  loader: { batch_size: "${vars.batch_size}", num_workers: "${vars.num_workers}" }
+
+tasks:
+  label:
+    _target_: binary_classification
+    target_encoder: { _target_: label, column: label, classes: [negative, positive] }
+    metrics:
+      accuracy: { _target_: BinaryAccuracy }
+      f1: { _target_: BinaryF1Score }
+      auroc: { _target_: BinaryAUROC }
+
+training:
+  optimizer: { _target_: AdamW, lr: "${vars.lr}", weight_decay: 0.01 }
+  scheduler: { _target_: CosineAnnealingLR, interval: epoch }
+  max_epochs: "${vars.epochs}"
+  accelerator: auto
+  devices: auto
+
+transforms:
+  train:
+    _target_: albumentations
+    seed: "${vars.seed}"
+    steps:
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
+      - { _target_: HorizontalFlip, p: 0.5 }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  val:
+    _target_: albumentations
+    seed: "${vars.seed}"
+    steps:
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  test: ${transforms.val}
+
+callbacks:
+  checkpoint: { _target_: ModelCheckpoint, dirpath: "${run.output_dir}/checkpoints", filename: best, monitor: val/loss, mode: min }
+  progress: { _target_: progress }

@@ -1,9 +1,15 @@
-# Train a ResNet50 teacher on mock data, then distill into the baseline ResNet18.
+# Knowledge distillation recipe: distill a ResNet50 teacher into the baseline ResNet18.
+#
+# Quick start on mock data:
 #   uv run python scripts/make_mock_data.py
 #   uv run mlfw train configs/classification.yaml run.name=teacher model.model_name=resnet50
-#   uv run mlfw train configs/distillation.yaml
+#   uv run mlfw train configs/recipes/distillation.yaml
+#
+# For a pretrained backbone teacher (feature distillation only), replace `config`/`checkpoint` with:
+#   model: { _target_: timm, model_name: resnet50, pretrained: true }
+# Keep the teacher files available for `run.resume`. Standalone `mlfw test` and `mlfw export` run the student only.
 
-extends: classification.yaml
+extends: ../classification.yaml
 
 distillation:
   teacher:

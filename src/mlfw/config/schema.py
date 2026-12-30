@@ -611,15 +611,15 @@ class ExperimentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run: RunConfig = Field(description="Run identity, output directory, and logging settings.")
+    model: ModelConfig = Field(description="Model family and native constructor options.")
     data: DataConfig = Field(description="Dataset source, inputs, split, and loader settings.")
+    tasks: dict[str, TaskConfig] = Field(min_length=1, description="Named training tasks.")
+    distillation: DistillationConfig | None = Field(default=None, description="Optional teacher supervision in fit.")
+    training: TrainingConfig = Field(description="Optimizer, scheduler, and trainer loop settings.")
     transforms: TransformsConfig = Field(
         default_factory=TransformsConfig,
         description="Per-split sample transform pipelines.",
     )
-    model: ModelConfig = Field(description="Model family and native constructor options.")
-    tasks: dict[str, TaskConfig] = Field(min_length=1, description="Named training tasks.")
-    distillation: DistillationConfig | None = Field(default=None, description="Optional teacher supervision in fit.")
-    training: TrainingConfig = Field(description="Optimizer, scheduler, and trainer loop settings.")
     callbacks: dict[str, ComponentConfig] = Field(default_factory=dict, description="Optional trainer callbacks.")
     tracking: dict[str, ComponentConfig] = Field(default_factory=dict, description="Experiment tracking backends.")
     export: dict[str, ComponentConfig] = Field(default_factory=dict, description="Model export targets.")

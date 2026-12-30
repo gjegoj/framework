@@ -1,0 +1,78 @@
+# Semantic segmentation starter config (SMP U-Net + CE/Dice loss).
+#
+# Expected CSV columns: image_path, mask_path (single-channel class-index PNG masks; 255 = ignored).
+# Set encoder_weights: null to train from scratch without downloading weights.
+# Validate before training:
+#   mlfw validate configs/tasks/segmentation.yaml
+
+vars:
+  image_size: [256, 256]
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+  batch_size: 16
+  num_workers: 4
+  epochs: 10
+  lr: 0.0003
+  seed: 42
+
+run:
+  project: segmentation
+  name: "${now:%Y-%m-%d}/${now:%H-%M-%S}"
+  seed: "${vars.seed}"
+  output_dir: "runs/${run.project}/${run.name}"
+
+model:
+  _target_: smp
+  arch: Unet
+  encoder_name: resnet18
+  encoder_weights: imagenet
+
+data:
+  source: { _target_: table, path: data/train.csv }
+  split: { _target_: random, val_size: 0.2, test_size: 0.2, seed: "${vars.seed}" }
+  inputs:
+    image: { _target_: image, column: image_path }
+  loader: { batch_size: "${vars.batch_size}", num_workers: "${vars.num_workers}" }
+
+tasks:
+  mask:
+    _target_: segmentation
+    target_encoder:
+      _target_: mask
+      column: mask_path
+      classes: [background, foreground, boundary]
+      ignore_index: 255
+    loss:
+      ce: { _target_: cross_entropy, loss_weight: 1.0 }
+      dice: { _target_: dice, loss_weight: 0.5 }
+    metrics:
+      iou: { _target_: MulticlassJaccardIndex, average: macro }
+
+training:
+  optimizer: { _target_: AdamW, lr: "${vars.lr}", weight_decay: 0.01 }
+  scheduler: { _target_: CosineAnnealingLR, interval: epoch }
+  max_epochs: "${vars.epochs}"
+  accelerator: auto
+  devices: auto
+
+transforms:
+  train:
+    _target_: albumentations
+    seed: "${vars.seed}"
+    steps:
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
+      - { _target_: HorizontalFlip, p: 0.5 }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  val:
+    _target_: albumentations
+    seed: "${vars.seed}"
+    steps:
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  test: ${transforms.val}
+
+callbacks:
+  checkpoint: { _target_: ModelCheckpoint, dirpath: "${run.output_dir}/checkpoints", filename: best, monitor: val/loss, mode: min }
+  progress: { _target_: progress }

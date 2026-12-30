@@ -1,0 +1,14 @@
+# Post-fit export recipe writing ONNX, PT2, and MNN artifacts plus model.json.
+#
+# ONNX requires `mlfw[onnx]`; MNN requires `mlfw[mnn]`. PT2 works with the core package.
+# TensorRT requires Linux, an NVIDIA GPU with CUDA 13, and `mlfw[tensorrt]`.
+# Validate before training:
+#   mlfw validate configs/recipes/export.yaml
+
+extends: ../classification.yaml
+
+export:
+  onnx: { _target_: onnx, opset: 18, optimize: true, external_data: false, generic_names: false }
+  pt2: { _target_: pt2 }
+  mnn: { _target_: mnn, fp16: false, generic_names: false }
+  # tensorrt: { _target_: tensorrt, precision: fp16, min_batch: 1, opt_batch: 2, max_batch: 4 }

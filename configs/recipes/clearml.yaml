@@ -1,20 +1,27 @@
-# Image classification with ClearML tracking (scalars, per-class series, confusion matrix, ROC, PR).
+# ClearML tracking recipe with dataset summary HTML, auto-tags, per-class metrics, ROC, PR, and confusion matrix.
 #
-# Quick start on mock data:
-#   uv run mlfw validate configs/classification_clearml.yaml
-#   uv run mlfw train configs/classification_clearml.yaml
-#
-# Override project or run locally without tracking:
-#   uv run mlfw train configs/classification_clearml.yaml run.project=my-project
-#   uv run mlfw train configs/classification.yaml
+# Requires the `clearml` extra (`pip install 'mlfw[clearml]'` or `make install`).
+# Validate before training:
+#   mlfw validate configs/recipes/clearml.yaml
 
-extends: classification.yaml
+extends: ../classification.yaml
 
 vars:
   image_size: [64, 64]
   epochs: 2
 
 run: { project: mlfw-smoke-test }
+
+tasks:
+  label:
+    metrics:
+      per_class_f1: { _target_: MulticlassF1Score, average: none }
+      confusion: { _target_: MulticlassConfusionMatrix }
+      roc: { _target_: MulticlassROC }
+      pr: { _target_: MulticlassPrecisionRecallCurve }
+
+callbacks:
+  dataset_summary: { _target_: dataset_summary }
 
 tracking:
   clearml:
@@ -38,11 +45,3 @@ tracking:
       - "bs=${data.loader.batch_size}"
       - "epochs=${training.max_epochs}"
       - "img=${vars.image_size[0]}x${vars.image_size[1]}"
-
-tasks:
-  label:
-    metrics:
-      per_class_f1: { _target_: MulticlassF1Score, average: none }
-      confusion: { _target_: MulticlassConfusionMatrix }
-      roc: { _target_: MulticlassROC }
-      pr: { _target_: MulticlassPrecisionRecallCurve }

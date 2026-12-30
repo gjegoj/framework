@@ -1,0 +1,29 @@
+# GPU throughput recipe extending the classification baseline.
+#
+# Because this recipe inherits ../classification.yaml, do not add it to an `extends` list
+# next to another task starter — copy the `data.cache` and `training` options you need into
+# a config that extends your task starter instead.
+#
+# Notes:
+# - `channels_last: true` speeds up CNNs (ResNet, EfficientNet, U-Net); leave false for ConvNeXt.
+# - `AdamW(fused: true)` cannot be combined with `gradient_clip_val` under `bf16-mixed` in Lightning 2.6.6.
+# - On Linux, uncomment `dir: /dev/shm` inside `data.cache` to keep decoded images in RAM tmpfs.
+
+extends: ../classification.yaml
+
+vars:
+  batch_size: 64
+  num_workers: 4
+
+data:
+  cache:
+    mode: decoded
+    max_gib: 8.0
+    # dir: /dev/shm
+
+training:
+  precision: bf16-mixed
+  channels_last: true
+  train_metrics: false
+  compile: true
+  optimizer: { _target_: AdamW, lr: "${vars.lr}", weight_decay: 0.01, fused: true }

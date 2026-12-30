@@ -1,0 +1,19 @@
+# Parameter-efficient LoRA fine-tuning recipe on the classification baseline.
+#
+# Adapt `target_modules` to match your backbone's layer names (for example, `qkv` for ViTs).
+# Requires the `peft` extra (`pip install 'mlfw[peft]'` or `make install`).
+# Validate before training:
+#   mlfw validate configs/recipes/lora.yaml
+
+extends: ../classification.yaml
+
+model:
+  # timm ResNet-18 zero-initializes bn2.weight by default, which blocks gradients into conv2 LoRA adapters when train_bn is false.
+  zero_init_last: false
+  adapter:
+    _target_: lora
+    module: encoder
+    target_modules: [conv2]
+    r: 8
+    alpha: 16
+    train_bn: false

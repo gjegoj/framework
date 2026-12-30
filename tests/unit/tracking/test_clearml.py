@@ -188,7 +188,7 @@ def test_clearml_filters_empty_and_deduplicates_tags() -> None:
 
     from mlfw.config import instantiate
 
-    cfg_path = Path(__file__).resolve().parents[3] / "configs" / "classification_clearml.yaml"
+    cfg_path = Path(__file__).resolve().parents[3] / "configs" / "recipes" / "clearml.yaml"
     config = load_config(cfg_path)
     catalog = load_builtin_packages(ComponentCatalog())
     built = instantiate(config.tracking["clearml"], catalog.lookup(Category.TRACKING))

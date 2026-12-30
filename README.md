@@ -1,132 +1,203 @@
 # mlfw
 
-`mlfw` is a config-driven PyTorch and Lightning framework for computer-vision and multi-task model training, evaluation, and deployment export. It is built for ML engineers and data scientists who define experiments in YAML and extend tasks, models, losses, callbacks, or export backends in Python.
+**Train, evaluate, and export computer vision models from one YAML file.**
+
+mlfw is a PyTorch and Lightning framework for data scientists and ML engineers.
+Train a single classifier or share an encoder across tasks. Add custom components in Python.
+
+[Quick start](#quick-start) · [Task examples](#task-examples) · [Recipes](#recipes) · [Install the CLI](#install-the-cli) · [Development](#development)
+
+```mermaid
+flowchart LR
+    accTitle: From experiment config to test metrics
+    accDescr: The classification example trains and validates a model, tests its best checkpoint, and optionally exports it.
+    config("Experiment<br/>YAML") --> data("Data")
+    config --> model("Model")
+    config --> tasks("Tasks")
+    data & model & tasks --> fit("Train and<br/>validate")
+    fit --> best("Best<br/>checkpoint")
+    best --> test("Test metrics")
+    best -.-> export("Verified export")
+
+    classDef source fill:#164E63,stroke:#164E63,color:#FFFFFF
+    classDef part fill:#E8F4F7,stroke:#78ACBA,color:#143C4B
+    classDef result fill:#EDF0FF,stroke:#919BDA,color:#303974
+    class config,best source
+    class data,model,tasks,fit part
+    class test,export result
+```
 
 ## Quick start
 
-Before you begin, install Python 3.14 and [uv](https://docs.astral.sh/uv/).
+Use Python 3.14, [uv](https://docs.astral.sh/uv/), and Git. The [classification example](configs/classification.yaml)
+trains ResNet-18, tests the best checkpoint, and supports optional export.
 
-1. Sync project dependencies for local development (all optional extras included):
-
-   ```bash
-   make install
-   ```
-
-   To install `mlfw` as a standalone package/CLI without cloning the repository (available extras: `onnx`, `mnn`, `clearml`, `peft`, `export`, `all`):
+1. Clone the repository to get the configs and data generator:
 
    ```bash
-   # Core only (training, evaluation, and PT2 export)
-   uv pip install "mlfw @ git+https://github.com/gjegoj/framework.git@v3"
-
-   # Full installation with all optional integrations
-   uv pip install "mlfw[all] @ git+https://github.com/gjegoj/framework.git@v3"
+   git clone --branch v3 https://github.com/gjegoj/framework.git
+   cd framework
    ```
 
-2. Generate synthetic mock data (or point `data.source.path` at your CSV):
+2. Generate 60 images in `data/mock/` and validate the config:
 
    ```bash
    uv run python scripts/make_mock_data.py
-   ```
-
-3. Validate an experiment configuration without loading data or constructing a model:
-
-   ```bash
    uv run mlfw validate configs/classification.yaml
    ```
 
-4. Run training and optional evaluation, passing dotlist overrides when needed:
+3. Train for one epoch to distinguish red, green, and blue:
 
    ```bash
-   uv run mlfw train configs/classification.yaml training.max_epochs=3
+   uv run mlfw train configs/classification.yaml \
+     vars.epochs=1 run.output_dir=runs/demo
    ```
 
-5. Optional: export a trained checkpoint to deployment formats (ONNX, PT2, or MNN):
+Look for accuracy and F1 in the **Test** column. The run saves the resolved config in `runs/demo/config.yaml`
+and the checkpoint with the lowest validation loss in `runs/demo/checkpoints/best.ckpt`.
 
-   ```bash
-   uv run mlfw export --checkpoint CHECKPOINT_PATH --config CONFIG_PATH 'export.onnx={_target_: onnx}'
-   ```
+<details>
+<summary><strong>Test the checkpoint again or export it to PT2</strong></summary>
 
-   Replace `CHECKPOINT_PATH` with a `.ckpt` or weight file and `CONFIG_PATH` with the experiment YAML file (omit the `export.onnx=...` override if `export:` is already configured in YAML, and pass `--output-dir OUTPUT_DIR` to override the default `run.output_dir/export`).
-
-6. Optional: discover registered components, inspect constructor signatures, or generate JSON Schema for IDE completion:
-
-   ```bash
-   uv run mlfw list
-   uv run mlfw inspect losses focal
-   uv run mlfw schema --output schema.json
-   ```
-
-## Knowledge distillation
-
-After generating the mock data, train a teacher and use [configs/distillation.yaml](configs/distillation.yaml)
-to teach a smaller student from both class logits and image features.
+The saved config includes your overrides. For repeat runs, use the checkpoint path in the run log.
 
 ```bash
-uv run mlfw train configs/classification.yaml run.name=teacher model.model_name=resnet50
-uv run mlfw train configs/distillation.yaml
+uv run mlfw test --config runs/demo/config.yaml \
+  --checkpoint runs/demo/checkpoints/best.ckpt
+
+uv run mlfw export --config runs/demo/config.yaml \
+  --checkpoint runs/demo/checkpoints/best.ckpt 'export.pt2={_target_: pt2}'
 ```
 
-Each named entry in `distillation.terms` adds its weighted loss to `train/loss`. Choose a student tensor from
-the table below. Omit the term's `teacher` field to select the same tensor on the teacher.
+Check `runs/demo/export/` for `model.pt2` and `model.json`. mlfw compares the exported model with PyTorch
+at multiple batch sizes. Use `--output-dir` to change the destination. Omit the override if the config defines `export`.
+For other formats, install the matching extra and use `onnx`, `mnn`, or `tensorrt` (TensorRT targets Linux with CUDA 13
+and an NVIDIA GPU; load engines only from trusted sources).
 
-| Selector | Where the name comes from |
+</details>
+
+## Task examples
+
+Pick a starter and set the CSV path, image directory, and target columns for your data.
+See [example configurations](configs/README.md) for the expected columns, losses, and metrics.
+
+| Goal | Starter configs |
 | --- | --- |
-| `{ task: label }` | A key in `tasks`. Uses the raw head output, before prediction or export transforms. |
-| `{ feature: pooled }` | A model feature such as `pooled`, `embedding`, or an alias in `model.features`. |
+| Classify images | [Binary](configs/tasks/binary_classification.yaml) · [Multiclass](configs/classification.yaml) · [Multilabel](configs/tasks/multilabel.yaml) |
+| Predict masks or values | [Segmentation](configs/tasks/segmentation.yaml) · [Regression](configs/tasks/regression.yaml) · [Binned regression](configs/tasks/binned_regression.yaml) |
+| Learn embeddings | [Metric learning](configs/tasks/metric_learning.yaml) · [Contrastive learning](configs/tasks/contrastive.yaml) |
+| Share an encoder | [Multi-task learning](configs/tasks/multitask.yaml) |
 
-For a pretrained encoder, replace the teacher's file paths with `model: { _target_: timm, model_name: resnet50, pretrained: true }`
-and keep only feature targets on the teacher side. Both models receive the same transformed images, including batch
-mixing. Check image size and normalization for both encoders.
+<details>
+<summary><strong>How one encoder serves four tasks</strong></summary>
 
-Use `weight: 0` on a task to keep its metrics while training from the teacher. For an unlabeled output, also set
-`target_encoder.column: null` and omit the task's loss, metrics and learning rate. If all task weights are zero,
-monitor a specific metric or save the last checkpoint without a monitor. Only task losses contribute to `val/loss`
-and `test/loss`, and both keys are absent when all task weights are zero.
+In [multitask.yaml](configs/tasks/multitask.yaml), three heads predict a binary label, a category, and age
+from pooled features. A U-Net decoder supplies spatial features for the segmentation mask.
 
-The teacher runs once per training batch. Keep it available for `run.resume`. Term projections are restored from
-the full checkpoint. Standalone `mlfw test` and `mlfw export` use the student alone.
+```mermaid
+flowchart LR
+    accTitle: One encoder, four tasks
+    accDescr: Three tasks share pooled features. The mask uses the U-Net decoder. The four task losses contribute to one weighted sum.
+    encoder("ResNet-18<br/>encoder") --> pooled("Global pooling")
+    encoder --> decoder("U-Net decoder")
+    pooled --> binary("Binary label")
+    pooled --> category("Category")
+    pooled --> age("Age")
+    decoder --> mask("Mask")
+    binary & category & age & mask --> total("Weighted<br/>loss")
 
-## Repository layout
+    classDef shared fill:#164E63,stroke:#164E63,color:#FFFFFF
+    classDef feature fill:#E8F4F7,stroke:#78ACBA,color:#143C4B
+    classDef task fill:#EDF0FF,stroke:#919BDA,color:#303974
+    class encoder,total shared
+    class pooled,decoder feature
+    class binary,category,age,mask task
+```
 
-The repository separates framework source code, example YAML configurations, tests, helper scripts, and working docs:
+Each task has its own metrics. The training loss sums the four losses with a weight of `0.25`
+for age (`tasks.age.weight`) and `1.0` for each other task.
 
-| Path | Purpose |
+</details>
+
+## Recipes
+
+To change the learning rate and training duration, save this override as `configs/demo.yaml`:
+
+```yaml
+extends: classification.yaml
+vars:
+  epochs: 5
+  lr: 0.001
+```
+
+Run `uv run mlfw validate configs/demo.yaml` and check the resolved settings. Use `_target_` to select
+a component by name (`AdamW`) or Python path (`torch.optim.SGD`). Changing `_target_` drops the old component's arguments.
+
+These recipes inherit [classification.yaml](configs/classification.yaml). To use one with a different task,
+copy the settings you need. Adding the whole recipe to an `extends` list can replace your model and data source.
+
+| Recipe | What to try |
 | --- | --- |
-| `src/mlfw/` | Framework source packages and the `mlfw` CLI |
-| `configs/` | Example experiment YAML configurations for classification and multi-task runs |
-| `tests/unit/` | Fast, isolated unit tests per package |
-| `tests/e2e/` | End-to-end training, checkpoint resume, and export integration tests |
-| `tests/test_layering.py` | Automated architectural gate enforcing package dependencies and third-party quarantine |
-| `scripts/` | Dataset preparation utilities (for example, synthetic mock data and Oxford-IIIT Pet setup) |
-| `docs/` | Code reviews and design notes |
-| `AGENTS.md` | Engineering principles, ownership rules, and verification requirements |
-| `BACKLOG.md` | Deferred features and completed roadmap milestones |
-| `Makefile` | Shared commands for installation, testing, typechecking, and pre-commit hooks |
+| [GPU training](configs/recipes/gpu_fast.yaml) | Benchmark mixed precision, `channels_last`, compilation, fused AdamW, and the decoded image cache. |
+| [Training schedule](configs/recipes/training_tricks.yaml) | Combine MixUp, warmup, cosine decay, encoder freezing, and exponential moving average weights. |
+| [LoRA](configs/recipes/lora.yaml) · [Distillation](configs/recipes/distillation.yaml) | Attach a LoRA adapter to ResNet-18. Distillation supervises a student with a frozen teacher. |
+| [ClearML](configs/recipes/clearml.yaml) | Track metrics, inspect the dataset summary, and plot ROC and precision-recall curves. |
+| [Export](configs/recipes/export.yaml) | Export and verify ONNX, PT2, MNN, and optional TensorRT models after training. |
 
-## Package architecture
+<details>
+<summary><strong>GPU settings to benchmark</strong></summary>
 
-Dependencies inside `src/mlfw/` point inward toward `core/`, which has no third-party runtime imports. The automated tests in [tests/test_layering.py](tests/test_layering.py) enforce package boundaries and quarantine third-party libraries to their owning adapters:
+Keep the model and batch size fixed. Measure one change at a time after warmup.
 
-| Package | Responsibility |
-| --- | --- |
-| `core/` | Domain types (`Batch`, `Sample`, `ModelOutput`, `TargetInfo`, `TensorInfo`), protocols (`ExperimentTracker`, `ArtifactTracker`, `CheckpointWeights`), `ComponentCatalog`, and framework errors |
-| `config/` | YAML loading with `extends` inheritance and OmegaConf interpolation, Pydantic schema (`ExperimentConfig`), recursive `_target_` instantiation, and signature introspection; independent of ML libraries |
-| `data/` | Tabular data sources, split strategies (`random`, `stratified`, `group`, `column`), input and target encoders (`image`, `label`, `mask`, `continuous`, `multilabel`, `identity`, `text`, `raw`), `TableDataset`, collation, and samplers |
-| `transforms/` | Sample-level image pipelines (`albumentations` with multi-view and multi-input routing, plus normalization extraction) and GPU batch transforms (`MixUp`, `CutMix`) |
-| `models/` | `Model` and `ImageModel` base classes, `timm` and `segmentation-models-pytorch` adapters, prediction heads (`linear`, `mlp`, `cosine`, `conv`), projections, feature hooks, and strict weight loading (`load_weights`) |
-| `losses/` | Supervised, segmentation, binned regression (`HLGaussLoss`, `ExpectationLoss`), metric learning (`ArcFaceLoss`), contrastive (`InfoNCELoss`, `TripletMarginLoss`), ranking, and weighted `CompositeLoss` objectives |
-| `metrics/` | TorchMetrics registry, gallery retrieval metrics (`RecallAtK`, `MeanAveragePrecision`, `Verification`), and curve or matrix preparation |
-| `tasks/` | Task contracts (`classification`, `binary_classification`, `multilabel`, `segmentation`, `binary_segmentation`, `regression`, `binned_regression`, `metric_learning`, `contrastive`, `ranking`) defining head outputs, loss wiring, `predict()`, and metric views |
-| `training/` | `TrainingModule` (Lightning orchestration), `TrainingData` (`LightningDataModule`), `TrackerLogger`, and optimizer or scheduler factories (`warmup_cosine`, per-task learning-rate groups) |
-| `callbacks/` | Lightning callbacks (`Freeze`, `EMA`, `Anneal`, `TreeModelSummary`, `MetricsProgressBar`) |
-| `tracking/` | Experiment tracker adapters (`ClearMLTracker` for scalars, curves, confusion matrices, config, and artifact uploads) |
-| `export/` | `DeployableModel` positional tensor wrapper, `Exporter` contract, multi-batch numerical parity verification (`verify_artifact`), `model.json` manifest, and `backends/` (`onnx`, `pt2`, `mnn`) |
-| `pipeline/` | Composition root (`validate_experiment`, `validate_export`, `run_experiment`, `export_checkpoint`) that wires components, checks cross-component constraints, and configures logging |
-| `cli.py` | Typer CLI entry point exposing `validate`, `train`, `export`, `list`, `inspect`, and `schema` |
+- Try `bf16-mixed` on supported GPUs. With fused AdamW, leave `gradient_clip_val` unset.
+- Benchmark `channels_last` on your model. It can speed up ResNet or EfficientNet and slow down ConvNeXt.
+- Set `training.train_metrics=false` to keep training loss, validation, and test metrics while skipping training metrics.
+- For `training.compile=true`, measure compilation time separately.
+- The memory-mapped cache uses up to 8 GiB in this recipe. On Linux, set `data.cache.dir=/dev/shm` to use tmpfs.
+
+</details>
+
+## Install the CLI
+
+If you have your own configs, install the core package for training, evaluation, and PT2 export.
+Run these commands in a new project directory on macOS or Linux:
+
+```bash
+uv venv --python 3.14
+uv pip install --torch-backend=auto \
+  "mlfw @ git+https://github.com/gjegoj/framework.git@v3"
+.venv/bin/mlfw --help
+```
+
+For optional integrations, replace `mlfw` in the package specifier with `mlfw[onnx]`, `mlfw[mnn]`,
+`mlfw[export]`, `mlfw[peft]`, `mlfw[clearml]`, or `mlfw[all]`.
+For TensorRT on Linux hosts with CUDA 13 and an NVIDIA GPU, add the separate `tensorrt` extra (for example, `mlfw[all,tensorrt]`).
 
 ## Development
 
-To verify lint, formatting, strict mypy typechecking, and the full pytest suite, run the following commands:
+Run `make install` (`uv sync --extra all`) in the repository to install the general-purpose extras.
+On Linux GPU hosts, run `uv sync --extra all --extra tensorrt` to include TensorRT. Explore components or generate a JSON Schema:
+
+```bash
+uv run mlfw list
+uv run mlfw inspect losses focal
+uv run mlfw schema --output schema.json
+```
+
+<details>
+<summary><strong>Where to extend the framework</strong></summary>
+
+The [pipeline](src/mlfw/pipeline/) assembles the experiment. The [layering tests](tests/test_layering.py)
+keep dependencies pointing toward [core](src/mlfw/core/).
+
+- [Data](src/mlfw/data/) handles tabular sources, splits, and caching. [Transforms](src/mlfw/transforms/) include multi-view Albumentations pipelines, MixUp, CutMix, and Mosaic.
+- [Models](src/mlfw/models/) connect `timm` and `segmentation-models-pytorch` backbones to [tasks](src/mlfw/tasks/).
+- [TrainingModule](src/mlfw/training/module.py) computes losses, metrics, and training-only distillation terms. [Callbacks](src/mlfw/callbacks/) include EMA, Freeze, and Anneal.
+- [mlviz](src/mlviz/) renders HTML reports. [Exporters](src/mlfw/export/) verify predictions against PyTorch.
+
+</details>
+
+Run these checks before submitting changes:
 
 ```bash
 .venv/bin/ruff check
@@ -134,4 +205,5 @@ To verify lint, formatting, strict mypy typechecking, and the full pytest suite,
 make check
 ```
 
-To run all pre-commit hooks across tracked files, run `make pre-commit`. For design principles and working agreements, see [AGENTS.md](AGENTS.md). For planned and deferred work, see [BACKLOG.md](BACKLOG.md).
+See the [contribution guidelines](AGENTS.md), [config tests](tests/unit/config/test_shipped_configs.py), and [backlog](BACKLOG.md).
+Run `make pre-commit` to check tracked files and apply automatic fixes.

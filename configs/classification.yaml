@@ -31,32 +31,14 @@ run:
   seed: "${vars.seed}"
   output_dir: "runs/${run.project}/${run.name}"
 
+model: { _target_: timm, model_name: resnet18, pretrained: false }
+
 data:
   source: { _target_: table, path: data/mock/data.csv }
   split: { _target_: stratified, column: "${vars.target_column}", val_size: 0.2, test_size: 0.2, seed: "${vars.seed}" }
   inputs:
     image: { _target_: image, column: image_path, root_dir: data/mock }
   loader: { batch_size: "${vars.batch_size}", num_workers: "${vars.num_workers}" }
-
-transforms:
-  train:
-    _target_: albumentations
-    seed: "${vars.seed}"
-    steps:
-      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
-      - { _target_: HorizontalFlip, p: 0.5 }
-      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
-      - { _target_: ToTensorV2 }
-  val:
-    _target_: albumentations
-    seed: "${vars.seed}"
-    steps:
-      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
-      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
-      - { _target_: ToTensorV2 }
-  test: ${transforms.val}
-
-model: { _target_: timm, model_name: resnet18, pretrained: false }
 
 tasks:
   label:
@@ -76,6 +58,24 @@ training:
   accelerator: auto
   devices: auto
 
+transforms:
+  train:
+    _target_: albumentations
+    seed: "${vars.seed}"
+    steps:
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
+      - { _target_: HorizontalFlip, p: 0.5 }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  val:
+    _target_: albumentations
+    seed: "${vars.seed}"
+    steps:
+      - { _target_: Resize, height: "${vars.image_size[0]}", width: "${vars.image_size[1]}" }
+      - { _target_: Normalize, mean: "${vars.mean}", std: "${vars.std}" }
+      - { _target_: ToTensorV2 }
+  test: ${transforms.val}
+
 callbacks:
   checkpoint: { _target_: ModelCheckpoint, dirpath: "${run.output_dir}/checkpoints", filename: best, monitor: val/loss, mode: min }
   progress: { _target_: progress }
@@ -85,3 +85,4 @@ callbacks:
 #   onnx: { _target_: onnx, opset: 18, optimize: true, external_data: false, generic_names: false }
 #   pt2: { _target_: pt2 }
 #   mnn: { _target_: mnn, fp16: false, generic_names: false }
+#   tensorrt: { _target_: tensorrt, precision: fp16, min_batch: 1, opt_batch: 2, max_batch: 4 }
