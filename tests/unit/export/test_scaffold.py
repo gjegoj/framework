@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
@@ -553,6 +554,9 @@ def test_verify_artifact_checks_float64_large_int64_and_empty_batches(tmp_path: 
 
 
 def test_export_model_disables_active_cpu_autocast(tmp_path: Path) -> None:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
     model = _DummyImageModel().eval()
     model.add_head("cls", "embedding", LinearHead(4, 3))
     graph = DeployableModel(model, ["image"], ["cls"])
@@ -567,3 +571,25 @@ def test_export_model_disables_active_cpu_autocast(tmp_path: Path) -> None:
         )
     assert manifest.outputs[0].dtype == "float32"
     assert len(manifest.artifacts) == 2
+
+
+@pytest.mark.parametrize(
+    ("missing_module", "extra", "invoke"),
+    [
+        ("onnx", "mlfw[onnx]", lambda p: OnnxExporter().write(None, (), p)),  # type: ignore[arg-type]
+        ("onnxscript", "mlfw[onnx]", lambda p: OnnxExporter().write(None, (), p)),  # type: ignore[arg-type]
+        ("onnxruntime", "mlfw[onnx]", lambda p: OnnxExporter().load(p)),
+        ("MNN", "mlfw[mnn]", lambda p: MnnExporter().write(None, (), p)),  # type: ignore[arg-type]
+    ],
+)
+def test_missing_optional_export_dependency_reports_extra(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_module: str,
+    extra: str,
+    invoke: Any,
+) -> None:
+    monkeypatch.setitem(sys.modules, missing_module, None)
+    with pytest.raises(ConfigError) as exc_info:
+        invoke(tmp_path / "model.bin")
+    assert extra in str(exc_info.value)

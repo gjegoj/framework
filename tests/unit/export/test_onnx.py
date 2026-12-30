@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import onnx
 import pandas as pd
 import pytest
 import torch
@@ -22,6 +21,10 @@ from mlfw.models import ImageModel, LinearHead, Model
 from mlfw.pipeline import export_checkpoint, load_builtin_packages, run_experiment
 from mlfw.pipeline.export import resolve_task_export
 from mlfw.tasks import BinnedRegressionTask, ClassificationTask
+
+onnx = pytest.importorskip("onnx")
+pytest.importorskip("onnxruntime")
+pytest.importorskip("onnxscript")
 
 
 class _TwoInputModel(Model):

@@ -88,6 +88,9 @@ def test_pt2_exporter_wraps_invalid_archive_load_in_export_error(tmp_path: Path)
 
 
 def test_pipeline_exports_pt2_and_onnx_side_by_side(tmp_path: Path) -> None:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
     catalog = load_builtin_packages(ComponentCatalog())
     catalog.registry(Category.MODELS).register("tiny_conv")(_TinyConvModel)
 

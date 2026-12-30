@@ -242,6 +242,10 @@ def test_cosine_head_defaults_classification_export_to_raw_and_marks_cosines() -
 
 
 def test_custom_task_predict_manages_buffer_and_eval_mode_across_backends(tmp_path: Path) -> None:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
+
     class _BufferedEvalTask(Task):
         scale: Tensor
 

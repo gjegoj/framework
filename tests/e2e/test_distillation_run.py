@@ -46,6 +46,7 @@ class TinyImageModel(ImageModel):
 
 
 def _student_with_lora_teacher(path: Path) -> ExperimentConfig:
+    pytest.importorskip("peft")
     raw = load_raw_config(path)
     raw["model"] = {"_target_": f"{__name__}.TinyImageModel", "width": 6}
     raw["tasks"]["shade"]["head"] = {"_target_": "mlp", "hidden_features": 6, "features": {"hidden": "fc1"}}

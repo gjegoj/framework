@@ -91,7 +91,10 @@ class ClearMLTracker(ExperimentTracker):
         try:
             from clearml import Task
         except ImportError as exc:
-            raise ConfigError("Install clearml>=2.4.2 to enable ClearML tracking.") from exc
+            raise ConfigError(
+                "Install the 'clearml' extra (e.g. `uv sync --extra clearml` or `pip install 'mlfw[clearml]'`) "
+                "to enable ClearML tracking."
+            ) from exc
 
         if Task.current_task() is not None:
             raise ConfigError(

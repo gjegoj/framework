@@ -27,6 +27,9 @@ def test_ema_full_checkpoint_and_post_fit_export_match(
     classification_config: Callable[[], Path],
     tmp_path: Path,
 ) -> None:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
     config = load_config(classification_config())
     config.training.max_epochs = 2
     config.callbacks["ema"] = ComponentConfig(target="ema", decay=0.5)
@@ -59,6 +62,9 @@ def test_ema_full_checkpoint_and_post_fit_export_match(
 
 
 def test_smp_multitask_with_feature_hooks_segmentation_and_cosine_head_exports(tmp_path: Path) -> None:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
     img_dir = tmp_path / "imgs"
     img_dir.mkdir()
     mask = np.indices((32, 32)).sum(axis=0).astype(np.uint8) % 2
@@ -162,6 +168,9 @@ def test_smp_multitask_with_feature_hooks_segmentation_and_cosine_head_exports(t
 
 
 def test_mnn_fp16_exports_real_timm_multi_output_binned_regression_and_unseen_batch(tmp_path: Path) -> None:
+    pytest.importorskip("MNN")
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxscript")
     torch.manual_seed(0)
     model = TimmModel("resnet18", pretrained=False)
     task = BinnedRegressionTask(
@@ -208,6 +217,9 @@ def test_mnn_fp16_exports_real_timm_multi_output_binned_regression_and_unseen_ba
 
 
 def test_attach_new_head_with_frozen_backbone_and_carryover_head_exports_both(tmp_path: Path) -> None:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
     img_dir = tmp_path / "images"
     img_dir.mkdir()
     old_classes = [f"c{i}" for i in range(10)]

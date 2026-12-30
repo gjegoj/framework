@@ -30,8 +30,12 @@ _CONVERTER_LOGGERS = ("onnxscript", "onnx_ir")
 def _require_onnx() -> Any:
     try:
         import onnx
+        import onnxscript  # noqa: F401
     except ImportError as exc:
-        raise ConfigError("Install 'onnx' to enable ONNX model export.") from exc
+        raise ConfigError(
+            "Install the 'onnx' extra (e.g. `uv sync --extra onnx` or `pip install 'mlfw[onnx]'`) "
+            "to enable ONNX model export."
+        ) from exc
     return onnx
 
 
@@ -39,7 +43,10 @@ def _require_onnxruntime() -> Any:
     try:
         import onnxruntime
     except ImportError as exc:
-        raise ConfigError("Install 'onnxruntime' to verify ONNX model exports.") from exc
+        raise ConfigError(
+            "Install the 'onnx' extra (e.g. `uv sync --extra onnx` or `pip install 'mlfw[onnx]'`) "
+            "to verify ONNX model exports."
+        ) from exc
     return onnxruntime
 
 

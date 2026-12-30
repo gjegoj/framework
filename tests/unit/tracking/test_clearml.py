@@ -403,6 +403,9 @@ def test_clearml_log_artifact_respects_flags_sidecars_and_upload_failures(tmp_pa
 
 
 def test_run_experiment_uploads_config_manifest_and_exported_files_to_clearml(tmp_path: Path, sdk: Mock) -> None:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
     task = sdk.init.return_value
     task.upload_artifact.return_value = True
 
@@ -436,6 +439,9 @@ def test_run_experiment_isolates_artifact_upload_failure_and_keeps_local_exports
     sdk: Mock,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
     task = sdk.init.return_value
 
     def fail_on_sidecar(*, name: str, artifact_object: Any, wait_on_upload: bool) -> bool:

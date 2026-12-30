@@ -13,6 +13,10 @@ import torch
 from PIL import Image
 from torch import Tensor, nn
 
+pytest.importorskip("MNN")
+pytest.importorskip("onnx")
+pytest.importorskip("onnxscript")
+
 from mlfw.config import ExperimentConfig
 from mlfw.core import Category, ComponentCatalog, ConfigError, ExportError, Layout, TargetInfo, TensorInfo
 from mlfw.export import DeployableModel, MnnExporter, export_model

@@ -6,7 +6,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import onnx
 import pytest
 import timm
 import torch
@@ -14,6 +13,11 @@ import yaml
 
 from mlfw.config import load_config
 from mlfw.pipeline import evaluate_checkpoint, export_checkpoint, run_experiment
+
+pytest.importorskip("peft")
+onnx = pytest.importorskip("onnx")
+pytest.importorskip("onnxruntime")
+pytest.importorskip("onnxscript")
 
 pytestmark = pytest.mark.e2e
 

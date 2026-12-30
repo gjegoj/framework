@@ -545,75 +545,6 @@ wheels = [
 ]
 
 [[package]]
-name = "framework"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "albumentationsx", extra = ["headless"] },
-    { name = "clearml" },
-    { name = "lightning" },
-    { name = "mnn" },
-    { name = "numpy" },
-    { name = "omegaconf" },
-    { name = "onnx" },
-    { name = "onnxruntime" },
-    { name = "onnxscript" },
-    { name = "pandas" },
-    { name = "peft" },
-    { name = "pillow" },
-    { name = "pydantic" },
-    { name = "pyyaml" },
-    { name = "rich" },
-    { name = "scikit-learn" },
-    { name = "segmentation-models-pytorch" },
-    { name = "timm" },
-    { name = "torch" },
-    { name = "torchmetrics" },
-    { name = "typer" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "mypy" },
-    { name = "pre-commit" },
-    { name = "pytest" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "albumentationsx", extras = ["headless"], specifier = ">=2.6.9" },
-    { name = "clearml", specifier = ">=2.4.2" },
-    { name = "lightning", specifier = ">=2.6.6" },
-    { name = "mnn", specifier = ">=3.6.2" },
-    { name = "numpy", specifier = ">=2.5.5" },
-    { name = "omegaconf", specifier = ">=2.4.0" },
-    { name = "onnx", specifier = ">=1.24.0" },
-    { name = "onnxruntime", specifier = ">=1.32.0" },
-    { name = "onnxscript", specifier = ">=0.7.2" },
-    { name = "pandas", specifier = ">=3.1.2" },
-    { name = "peft", specifier = ">=0.22.0" },
-    { name = "pillow", specifier = ">=13.0.0" },
-    { name = "pydantic", specifier = ">=2.14.4" },
-    { name = "pyyaml", specifier = ">=6.0.4" },
-    { name = "rich", specifier = ">=15.0.0" },
-    { name = "scikit-learn", specifier = ">=1.9.1" },
-    { name = "segmentation-models-pytorch", specifier = ">=0.6.0" },
-    { name = "timm", specifier = ">=1.0.31" },
-    { name = "torch", specifier = ">=2.16.0" },
-    { name = "torchmetrics", specifier = ">=1.9.0" },
-    { name = "typer", specifier = ">=0.29.3" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "mypy", specifier = ">=2.4.1" },
-    { name = "pre-commit", specifier = ">=4.7.0" },
-    { name = "pytest", specifier = ">=9.2.0" },
-    { name = "ruff", specifier = ">=0.17.6" },
-]
-
-[[package]]
 name = "frozenlist"
 version = "1.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1142,6 +1073,106 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/9c/1d/082e098dd715e453fb4e9dcebaae581f9619f6b56f4cae0957335db50444/ml_dtypes-0.7.0-cp315-cp315t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0d0e6250683fe6fd30cdd161102c1c5eb8a04715667fba4e42a4690cbc104620", size = 472148, upload-time = "2026-11-16T16:21:22.031Z" },
     { url = "https://files.pythonhosted.org/packages/b8/81/5c8b4591b503f68122d08c82fffa58a75de14a4c9a3c61ab0d89830a3728/ml_dtypes-0.7.0-cp315-cp315t-win_amd64.whl", hash = "sha256:0f22e5b28370e2e9c5ce88b66a8ebab28009abbe6fdb8a089a7078c657eb2da9", size = 490371, upload-time = "2026-11-16T16:21:23.791Z" },
     { url = "https://files.pythonhosted.org/packages/8e/7d/0096f45dbfc6cebfd899bfa166aee40b89c8df121a76346a9ee9816704f2/ml_dtypes-0.7.0-cp315-cp315t-win_arm64.whl", hash = "sha256:118495dabbee38719343ce7bcaa7e33f503378c4694311791389375c1854aec8", size = 608942, upload-time = "2026-11-16T16:21:25.217Z" },
+]
+
+[[package]]
+name = "mlfw"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "albumentationsx", extra = ["headless"] },
+    { name = "lightning" },
+    { name = "numpy" },
+    { name = "omegaconf" },
+    { name = "pandas" },
+    { name = "pillow" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+    { name = "rich" },
+    { name = "scikit-learn" },
+    { name = "segmentation-models-pytorch" },
+    { name = "timm" },
+    { name = "torch" },
+    { name = "torchmetrics" },
+    { name = "typer" },
+]
+
+[package.optional-dependencies]
+all = [
+    { name = "clearml" },
+    { name = "mnn" },
+    { name = "onnx" },
+    { name = "onnxruntime" },
+    { name = "onnxscript" },
+    { name = "peft" },
+]
+clearml = [
+    { name = "clearml" },
+]
+export = [
+    { name = "mnn" },
+    { name = "onnx" },
+    { name = "onnxruntime" },
+    { name = "onnxscript" },
+]
+mnn = [
+    { name = "mnn" },
+    { name = "onnx" },
+    { name = "onnxruntime" },
+    { name = "onnxscript" },
+]
+onnx = [
+    { name = "onnx" },
+    { name = "onnxruntime" },
+    { name = "onnxscript" },
+]
+peft = [
+    { name = "peft" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "mypy" },
+    { name = "pre-commit" },
+    { name = "pytest" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "albumentationsx", extras = ["headless"], specifier = ">=2.6.9" },
+    { name = "clearml", marker = "extra == 'clearml'", specifier = ">=2.4.2" },
+    { name = "lightning", specifier = ">=2.6.6" },
+    { name = "mlfw", extras = ["onnx"], marker = "extra == 'mnn'" },
+    { name = "mlfw", extras = ["onnx", "mnn"], marker = "extra == 'export'" },
+    { name = "mlfw", extras = ["onnx", "mnn", "clearml", "peft"], marker = "extra == 'all'" },
+    { name = "mnn", marker = "extra == 'mnn'", specifier = ">=3.6.2" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "omegaconf", specifier = ">=2.4.0" },
+    { name = "onnx", marker = "extra == 'onnx'", specifier = ">=1.24.0" },
+    { name = "onnxruntime", marker = "extra == 'onnx'", specifier = ">=1.32.0" },
+    { name = "onnxscript", marker = "extra == 'onnx'", specifier = ">=0.7.2" },
+    { name = "pandas", specifier = ">=3.1.2" },
+    { name = "peft", marker = "extra == 'peft'", specifier = ">=0.22.0" },
+    { name = "pillow", specifier = ">=13.0.0" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "pyyaml", specifier = ">=6.0.4" },
+    { name = "rich", specifier = ">=15.0.0" },
+    { name = "scikit-learn", specifier = ">=1.9.1" },
+    { name = "segmentation-models-pytorch", specifier = ">=0.6.0" },
+    { name = "timm", specifier = ">=1.0.31" },
+    { name = "torch", specifier = ">=2.16.0" },
+    { name = "torchmetrics", specifier = ">=1.9.0" },
+    { name = "typer", specifier = ">=0.29.3" },
+]
+provides-extras = ["onnx", "mnn", "clearml", "peft", "export", "all"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "mypy", specifier = ">=2.4.1" },
+    { name = "pre-commit", specifier = ">=4.7.0" },
+    { name = "pytest", specifier = ">=9.2.0" },
+    { name = "ruff", specifier = ">=0.17.6" },
 ]
 
 [[package]]

@@ -162,6 +162,7 @@ def test_image_model_channels_last_preserves_order_and_logits_across_input_modes
 def test_enable_channels_last_skips_peft_tuner_layers_and_merges_cleanly(
     adapter_cls: type[Any], kwargs: dict[str, Any]
 ) -> None:
+    pytest.importorskip("peft")
     torch.manual_seed(0)
     model = _TinyConvModel()
     model.add_head("label", "pooled", LinearHead(8, 2))
@@ -176,6 +177,7 @@ def test_enable_channels_last_skips_peft_tuner_layers_and_merges_cleanly(
 
 
 def test_oft_adapter_attached_after_enable_channels_last_normalizes_conv_weight() -> None:
+    pytest.importorskip("peft")
     torch.manual_seed(0)
     model = _TinyConvModel()
     model.add_head("label", "pooled", LinearHead(8, 2))

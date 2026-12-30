@@ -170,7 +170,7 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Why:** Support hardware-specific NVIDIA GPU engines (`.engine`) and NCNN mobile graphs (`.param` + `.bin`) once target deployment hardware is available to verify parity empirically.
 - **What's needed:** Implement `TensorRtExporter` (compiled from intermediate ONNX with explicit `min/opt/max` batch optimization profiles on CUDA) and `NcnnExporter` (via `pnnx` on supported platforms) implementing `mlfw.export.Exporter`.
 
-### Optional Dependency Groups (`[project.optional-dependencies]`)
+### Optional Dependency Groups (`[project.optional-dependencies]`) (DONE)
 - **Why:** Keep the core installation lightweight and resilient across platforms/Docker images when `mlfw` is installed as a library, avoiding mandatory installs of native/heavy optional integrations (`onnx`, `onnxscript`, `onnxruntime`, `mnn`, `clearml`, and future `tensorrt`).
 - **What's needed:**
   - Move optional export and tracking packages into `[project.optional-dependencies]` (`onnx`, `mnn`, `clearml`, `export`) in `pyproject.toml`, keeping `make install` synced via `uv sync --all-extras` for local dev and CI.

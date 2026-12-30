@@ -6,10 +6,20 @@
 
 Before you begin, install Python 3.14 and [uv](https://docs.astral.sh/uv/).
 
-1. Sync project dependencies:
+1. Sync project dependencies for local development (all optional extras included):
 
    ```bash
    make install
+   ```
+
+   To install `mlfw` as a standalone package/CLI without cloning the repository (available extras: `onnx`, `mnn`, `clearml`, `peft`, `export`, `all`):
+
+   ```bash
+   # Core only (training, evaluation, and PT2 export)
+   uv pip install "mlfw @ git+https://github.com/gjegoj/framework.git@v3"
+
+   # Full installation with all optional integrations
+   uv pip install "mlfw[all] @ git+https://github.com/gjegoj/framework.git@v3"
    ```
 
 2. Generate synthetic mock data (or point `data.source.path` at your CSV):

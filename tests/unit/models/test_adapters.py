@@ -98,6 +98,7 @@ def test_lora_adapter_rejects_invalid_arguments(kwargs: dict[str, Any]) -> None:
 
 
 def test_lora_adapter_reports_available_modules_and_candidates() -> None:
+    pytest.importorskip("peft")
     model = _ToyModel()
     with pytest.raises(ConfigError, match=r"unknown module path 'missing'.*\['heads', 'encoder'\]"):
         LoraAdapter(model, module="missing", target_modules=["qkv"])
@@ -107,6 +108,7 @@ def test_lora_adapter_reports_available_modules_and_candidates() -> None:
 
 
 def test_lora_adapter_supports_suffix_list_zero_init_and_idempotent_merge() -> None:
+    pytest.importorskip("peft")
     torch.manual_seed(0)
     model = _ToyModel().eval()
     orig_keys = set(model.state_dict())
@@ -148,6 +150,7 @@ def test_lora_adapter_supports_suffix_list_zero_init_and_idempotent_merge() -> N
 
 
 def test_lora_adapter_supports_regex_dora_rslora_modules_to_save_and_train_bn() -> None:
+    pytest.importorskip("peft")
     torch.manual_seed(1)
     model = _ToyModel().eval()
     orig_keys = set(model.state_dict())
@@ -184,6 +187,7 @@ def test_lora_adapter_supports_regex_dora_rslora_modules_to_save_and_train_bn() 
 
 
 def test_feature_hooks_survive_lora_attach_and_merge() -> None:
+    pytest.importorskip("peft")
     torch.manual_seed(2)
     model = _ToyModel().eval()
     model.configure_features({"b0_proj": "encoder.blocks.0.proj"})
@@ -216,6 +220,7 @@ def test_feature_hooks_survive_lora_attach_and_merge() -> None:
     ],
 )
 def test_oft_loha_lokr_freeze_bn_merge_and_preserve_hooks(adapter_cls: type[Any], kwargs: dict[str, Any]) -> None:
+    pytest.importorskip("peft")
     torch.manual_seed(3)
     model = _ToyModel().eval()
     model.configure_features({"b0_proj": "encoder.blocks.0.proj"})
@@ -274,6 +279,7 @@ def test_oft_loha_lokr_validation_and_cli_discovery() -> None:
 
 
 def test_adapter_validation_bn_and_eval_mode() -> None:
+    pytest.importorskip("peft")
     # Invalid regex surfaces ConfigError naming target_modules.
     with pytest.raises(ConfigError, match=r"LoraAdapter\.target_modules: invalid regex"):
         LoraAdapter(_ToyModel(), target_modules="[")
@@ -325,6 +331,7 @@ def test_adapter_validation_bn_and_eval_mode() -> None:
 
 
 def test_adapter_hooks_grouped_conv_and_subclass() -> None:
+    pytest.importorskip("peft")
     from mlfw.models import Adapter, LinearHead
 
     # Grouped Conv2d: LoRA fails validate_mergeable(); OFT fails immediately on attach.
@@ -369,3 +376,9 @@ def test_adapter_hooks_grouped_conv_and_subclass() -> None:
     assert custom_adapter.trainable_parameters() == tuple(
         p for p in custom_model.encoder.parameters() if p.requires_grad
     )
+
+
+def test_missing_peft_reports_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "peft", None)
+    with pytest.raises(ConfigError, match=r"mlfw\[peft\]"):
+        LoraAdapter(_ToyModel(), target_modules=["qkv"], r=4, alpha=8)

@@ -31,7 +31,10 @@ def _require_mnn() -> Any:
     try:
         import MNN
     except ImportError as exc:
-        raise ConfigError("Install 'mnn' to enable MNN model export.") from exc
+        raise ConfigError(
+            "Install the 'mnn' extra (e.g. `uv sync --extra mnn` or `pip install 'mlfw[mnn]'`) "
+            "to enable MNN model export."
+        ) from exc
     return MNN
 
 

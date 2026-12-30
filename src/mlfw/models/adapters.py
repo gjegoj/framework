@@ -442,7 +442,10 @@ def _import_peft() -> Any:
     try:
         import peft
     except ImportError as exc:
-        raise ConfigError("Install peft>=0.22.0 to enable PEFT adapters.") from exc
+        raise ConfigError(
+            "Install the 'peft' extra (e.g. `uv sync --extra peft` or `pip install 'mlfw[peft]'`) "
+            "to enable PEFT adapters."
+        ) from exc
     return peft
 
 

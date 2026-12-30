@@ -1113,6 +1113,7 @@ def test_validate_in_batch_negatives_checks_only_active_stages(tmp_path: Path) -
 
 
 def test_lora_pipeline_cli_freeze_rules_and_warm_start_from_unadapted_checkpoint(tmp_path: Path) -> None:
+    pytest.importorskip("peft")
     from typing import Any
 
     from typer.testing import CliRunner
@@ -1211,6 +1212,10 @@ def test_lora_pipeline_cli_freeze_rules_and_warm_start_from_unadapted_checkpoint
 
 
 def test_adapter_warm_start_freeze_horizon_carryover_and_grouped_conv_export(tmp_path: Path) -> None:
+    pytest.importorskip("peft")
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnxscript")
     from typing import Any
 
     from mlfw.core import Layout, TensorInfo

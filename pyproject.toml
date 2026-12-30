@@ -1,20 +1,14 @@
 [project]
-name = "framework"
+name = "mlfw"
 version = "0.1.0"
 description = "Clean, explicit, config-driven CV & multimodal training framework"
 requires-python = ">=3.14"
 dependencies = [
     "albumentationsx[headless]>=2.6.9",
-    "clearml>=2.4.2",
     "lightning>=2.6.6",
-    "mnn>=3.6.2",
     "numpy>=2.5.5",
     "omegaconf>=2.4.0",
-    "onnx>=1.24.0",
-    "onnxruntime>=1.32.0",
-    "onnxscript>=0.7.2",
     "pandas>=3.1.2",
-    "peft>=0.22.0",
     "pillow>=13.0.0",
     "pydantic>=2.14.4",
     "pyyaml>=6.0.4",
@@ -25,6 +19,29 @@ dependencies = [
     "torch>=2.16.0",
     "torchmetrics>=1.9.0",
     "typer>=0.29.3",
+]
+
+[project.optional-dependencies]
+onnx = [
+    "onnx>=1.24.0",
+    "onnxruntime>=1.32.0",
+    "onnxscript>=0.7.2",
+]
+mnn = [
+    "mlfw[onnx]",
+    "mnn>=3.6.2",
+]
+clearml = [
+    "clearml>=2.4.2",
+]
+peft = [
+    "peft>=0.22.0",
+]
+export = [
+    "mlfw[onnx,mnn]",
+]
+all = [
+    "mlfw[onnx,mnn,clearml,peft]",
 ]
 
 [project.scripts]
