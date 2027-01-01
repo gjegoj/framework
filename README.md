@@ -49,27 +49,29 @@ trains ResNet-18, tests the best checkpoint, and supports optional export.
 3. Train for one epoch to distinguish red, green, and blue:
 
    ```bash
+   RUN_DIR="runs/demo-$(date +%Y%m%d-%H%M%S)"
    uv run mlfw train configs/classification.yaml \
-     vars.epochs=1 run.output_dir=runs/demo
+     vars.epochs=1 run.output_dir="$RUN_DIR"
    ```
 
-Look for accuracy and F1 in the **Test** column. The run saves the resolved config in `runs/demo/config.yaml`
-and the checkpoint with the lowest validation loss in `runs/demo/checkpoints/best.ckpt`.
+Look for accuracy and F1 in the **Test** column. The run saves the resolved config in `$RUN_DIR/config.yaml`
+and the checkpoint with the lowest validation loss in `$RUN_DIR/checkpoints/best.ckpt`.
 
 <details>
 <summary><strong>Test the checkpoint again or export it to PT2</strong></summary>
 
-The saved config includes your overrides. For repeat runs, use the checkpoint path in the run log.
+Use a fresh run directory for each new training run. Keep the resolved config and the checkpoint from the same run together.
+The saved config includes your overrides; the actual best checkpoint path is printed in the run log.
 
 ```bash
-uv run mlfw test --config runs/demo/config.yaml \
-  --checkpoint runs/demo/checkpoints/best.ckpt
+uv run mlfw test --config "$RUN_DIR/config.yaml" \
+  --checkpoint "$RUN_DIR/checkpoints/best.ckpt"
 
-uv run mlfw export --config runs/demo/config.yaml \
-  --checkpoint runs/demo/checkpoints/best.ckpt 'export.pt2={_target_: pt2}'
+uv run mlfw export --config "$RUN_DIR/config.yaml" \
+  --checkpoint "$RUN_DIR/checkpoints/best.ckpt" 'export.pt2={_target_: pt2}'
 ```
 
-Check `runs/demo/export/` for `model.pt2` and `model.json`. mlfw compares the exported model with PyTorch
+Check `$RUN_DIR/export/` for `model.pt2` and `model.json`. mlfw compares the exported model with PyTorch
 at multiple batch sizes. Use `--output-dir` to change the destination. Omit the override if the config defines `export`.
 For other formats, install the matching extra and use `onnx`, `mnn`, or `tensorrt` (TensorRT targets Linux with CUDA 13
 and an NVIDIA GPU; load engines only from trusted sources).

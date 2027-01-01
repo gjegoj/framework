@@ -24,7 +24,7 @@ from mlfw.pipeline.bootstrap import load_builtin_packages
 from mlfw.pipeline.callbacks import build_callbacks, validate_callbacks
 from mlfw.pipeline.data import build_batch_transform, build_data
 from mlfw.pipeline.distillation import build_distillation, validate_distillation
-from mlfw.pipeline.export import build_exporters, select_eval_dataset, validate_exports
+from mlfw.pipeline.export import build_exporters, check_export_runtime, select_eval_dataset, validate_exports
 from mlfw.pipeline.models import attach_adapter, build_model
 from mlfw.pipeline.optimization import (
     build_optimization,
@@ -199,6 +199,7 @@ def assemble_experiment(config: ExperimentConfig, catalog: ComponentCatalog) -> 
     """Build experiment components after declaration validation and any run-specific seeding."""
     trackers = _build_trackers(config, catalog)
     exporters = build_exporters(config, catalog)
+    check_export_runtime(exporters)
     prepared, grouping = build_data(config, catalog)
     active_stages = (Stage.TRAIN, Stage.VAL, Stage.TEST) if config.run.test else (Stage.TRAIN, Stage.VAL)
     built_tasks = build_tasks(config, catalog, prepared=prepared, grouping=grouping, active_stages=active_stages)
@@ -308,6 +309,7 @@ def build_export(config: ExperimentConfig, *, catalog: ComponentCatalog | None =
     """
     catalog = validate_export(config, catalog=catalog)
     exporters = build_exporters(config, catalog)
+    check_export_runtime(exporters)
     prepared, grouping = build_data(config, catalog, for_training=False)
     tasks = {
         task_name: build_task_shell(

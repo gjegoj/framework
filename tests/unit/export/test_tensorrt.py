@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -83,6 +84,21 @@ def test_missing_cuda_reports_device_requirement(tmp_path: Path, monkeypatch: py
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(ConfigError, match="CUDA"):
         TensorRtExporter().load(tmp_path / "model.engine")
+
+
+def test_runtime_preflight_checks_cuda_and_fp16_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "tensorrt", ModuleType("tensorrt"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(ConfigError, match="CUDA"):
+        TensorRtExporter().check_runtime()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for name in ("onnx", "onnxscript"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    TensorRtExporter().check_runtime()
+    with pytest.raises(ConfigError, match="FP16 conversion"):
+        TensorRtExporter(precision="fp16", verify=False).check_runtime()
 
 
 class _ConvModel(ImageModel):

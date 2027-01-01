@@ -1311,7 +1311,7 @@ def test_adapter_warm_start_freeze_horizon_carryover_and_grouped_conv_export(tmp
             "adapter": {"_target_": "lora", "module": "encoder", "target_modules": ["0"], "r": 2, "alpha": 4},
         }
     )
-    grouped_cfg.export["onnx"] = ComponentConfig(target="onnx")
+    grouped_cfg.export["pt2"] = ComponentConfig(target="pt2")
     with pytest.raises(ConfigError, match="cannot merge grouped convolution"):
         build_experiment(grouped_cfg, catalog=catalog)
 

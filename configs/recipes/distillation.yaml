@@ -2,8 +2,12 @@
 #
 # Quick start on mock data:
 #   uv run python scripts/make_mock_data.py
-#   uv run mlfw train configs/classification.yaml run.name=teacher model.model_name=resnet50
-#   uv run mlfw train configs/recipes/distillation.yaml
+#   TEACHER_DIR="runs/image-classification/teacher-$(date +%Y%m%d-%H%M%S)"
+#   uv run mlfw train configs/classification.yaml run.output_dir="$TEACHER_DIR" model.model_name=resnet50
+#   uv run mlfw train configs/recipes/distillation.yaml \
+#     distillation.teacher.config="$TEACHER_DIR/config.yaml" \
+#     distillation.teacher.checkpoint="$TEACHER_DIR/checkpoints/best.ckpt"
+# Use a fresh directory for each teacher run. Keep its resolved config and logged checkpoint together.
 #
 # For a pretrained backbone teacher (feature distillation only), replace `config`/`checkpoint` with:
 #   model: { _target_: timm, model_name: resnet50, pretrained: true }

@@ -1,7 +1,9 @@
 """Tests for experiment assembly."""
 
-from collections.abc import Mapping
+import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import ModuleType
 from typing import Any, cast
 
 import numpy as np
@@ -75,6 +77,38 @@ class _BackboneTinyModel(_TinyModel):
 
     def extract_features(self, inputs: Mapping[str, Any]) -> dict[str, torch.Tensor]:
         return {"pooled": self.encoder(next(iter(inputs.values())))}
+
+
+@pytest.mark.parametrize("assemble", [build_experiment, build_export])
+@pytest.mark.parametrize(
+    ("target", "missing"),
+    [("onnx", "onnx"), ("mnn", "MNN"), ("tensorrt", "tensorrt")],
+)
+def test_export_runtime_is_checked_before_data_loading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    assemble: Callable[[ExperimentConfig], object],
+    target: str,
+    missing: str,
+) -> None:
+    config = make_config(tmp_path)
+    config.export["portable"] = ComponentConfig(target=target)
+    (tmp_path / "data.csv").unlink()
+    monkeypatch.setitem(sys.modules, missing, None)
+    validate_experiment(config)  # Declaration validation remains usable without optional runtimes.
+    with pytest.raises(ConfigError, match=rf"export\.portable: .*mlfw\[{target}\]"):
+        assemble(config)
+
+
+def test_onnx_runtime_dependency_is_only_required_for_verification(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mlfw.export import OnnxExporter
+
+    for name in ("onnx", "onnxscript"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    with pytest.raises(ConfigError, match=r"mlfw\[onnx\]"):
+        OnnxExporter().check_runtime()
+    OnnxExporter(verify=False).check_runtime()
 
 
 def make_config(tmp_path: Path) -> ExperimentConfig:

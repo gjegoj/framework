@@ -542,10 +542,24 @@ def test_verify_artifact_checks_float64_large_int64_and_empty_batches(tmp_path: 
     i64_model.add_head("y", "embedding", nn.Identity())  # type: ignore[arg-type]
     i64_graph = DeployableModel(i64_model, ["x"], ["y"])
     i64_example = (torch.zeros(2, 2, dtype=torch.int64),)
-    i64_exp = _CustomOutputExporter(lambda t: t + 2**25 + 1, atol=1e-4, rtol=0.0)
+    i64_exp = _CustomOutputExporter(lambda t: t + 2**25 + 1, atol=1e-4, rtol=1e-3)
     i64_path = _write(i64_exp, i64_graph, i64_example, tmp_path / "i64")
     with pytest.raises(ExportError, match="Verification failed"):
         verify_artifact(i64_exp, i64_path, i64_graph, i64_example)
+
+    i64_ok = _CustomOutputExporter(lambda t: t + 2**25, atol=1e-4, rtol=1e-3)
+    assert verify_artifact(i64_ok, i64_path, i64_graph, i64_example).within_tolerance
+
+    bool_model = _FixedOutputModel(torch.bool, False).eval()
+    bool_model.add_head("y", "embedding", nn.Identity())  # type: ignore[arg-type]
+    bool_graph = DeployableModel(bool_model, ["x"], ["y"])
+    bool_example = (torch.zeros(2, 2, dtype=torch.bool),)
+    bool_ok = _CustomOutputExporter(lambda t: t, atol=2.0)
+    bool_path = _write(bool_ok, bool_graph, bool_example, tmp_path / "bool")
+    assert verify_artifact(bool_ok, bool_path, bool_graph, bool_example).within_tolerance
+    bool_exp = _CustomOutputExporter(torch.logical_not, atol=2.0)
+    with pytest.raises(ExportError, match="Verification failed"):
+        verify_artifact(bool_exp, bool_path, bool_graph, bool_example)
 
     empty_batches_exp = _CustomOutputExporter(lambda t: t, batches=())
     empty_path = _write(empty_batches_exp, f64_graph, f64_example, tmp_path / "eb")

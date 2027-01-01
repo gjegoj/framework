@@ -174,6 +174,10 @@ class Exporter(ABC):
         """
         return ABSOLUTE_TOLERANCE, RELATIVE_TOLERANCE
 
+    def check_runtime(self) -> None:
+        """Check runtime prerequisites before training or standalone export. No extras by default."""
+        return None
+
     def verify_batches(self, written_batch: int) -> tuple[int, ...]:
         """Return batch sizes tested during post-export numerical parity verification."""
         return (written_batch, 1) if written_batch != 1 else (1,)

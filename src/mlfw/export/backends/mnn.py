@@ -81,6 +81,10 @@ class MnnExporter(Exporter):
             return FP16_ABSOLUTE_TOLERANCE, FP16_RELATIVE_TOLERANCE
         return ABSOLUTE_TOLERANCE, RELATIVE_TOLERANCE
 
+    def check_runtime(self) -> None:
+        _require_mnn()
+        self._onnx.check_runtime()
+
     def write(self, graph: DeployableModel, example: tuple[Tensor, ...], path: Path) -> None:
         """Export an intermediate ONNX graph in a scratch directory and convert it to ``path``."""
         _require_mnn()
