@@ -322,9 +322,14 @@ def _resolve_anneal_target(
         return (lambda: task.weight, task.set_weight)
 
     loss = task.require_loss()
-    if isinstance(loss, CompositeLoss) and term in loss.losses and attribute == "loss_weight":
+    if isinstance(loss, CompositeLoss) and term == "weights":
+        if attribute not in loss.losses:
+            raise ConfigError(
+                f"Anneal: unknown loss term '{attribute}' on task '{callback.task}'. "
+                f"Available terms: {list(loss.losses)}."
+            )
         _require_nonnegative_anneal_range(callback)
-        return (lambda: loss.weights[term], lambda value: loss.set_weight(term, value))
+        return (lambda: loss.weights[attribute], lambda value: loss.set_weight(attribute, value))
 
     target = _resolve_anneal_loss_module(loss, task_name=callback.task, term=term, parameter=callback.parameter)
     current = getattr(target, attribute, _MISSING)
@@ -351,7 +356,7 @@ def _resolve_anneal_loss_module(
         if not term:
             raise ConfigError(
                 f"Anneal: task '{task_name}' uses a composite loss with terms {list(loss.losses)}; "
-                f"specify '<term>.{parameter}' or '<term>.loss_weight'.",
+                f"specify '<term>.{parameter}' or 'weights.<term>'.",
             )
         if term not in loss.losses:
             raise ConfigError(

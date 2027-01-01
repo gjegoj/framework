@@ -14,7 +14,6 @@ from mlfw.config.schema import (
     ForwardSection,
     HeadConfig,
     LoaderConfig,
-    LossTermConfig,
     MetricConfig,
     ModelConfig,
     ProfilerConfig,
@@ -26,7 +25,11 @@ from mlfw.config.schema import (
     TrainingConfig,
     TransformsConfig,
 )
-from mlfw.config.validation import validate_distillation_components, validate_experiment_components
+from mlfw.config.validation import (
+    split_forwarded_losses,
+    validate_distillation_components,
+    validate_experiment_components,
+)
 
 __all__ = [
     "PRUNE_NULL_SECTIONS",
@@ -41,7 +44,6 @@ __all__ = [
     "ForwardSection",
     "HeadConfig",
     "LoaderConfig",
-    "LossTermConfig",
     "MetricConfig",
     "ModelConfig",
     "ParamSummary",
@@ -60,6 +62,7 @@ __all__ = [
     "load_raw_config",
     "read_parameters",
     "resolve_callable",
+    "split_forwarded_losses",
     "validate_component",
     "validate_distillation_components",
     "validate_experiment_components",

@@ -382,13 +382,13 @@ def test_binned_regression_rejects_raw_scalar_regression_losses(bad_loss_cls: ty
     composite = CompositeLoss(
         losses={"hl_gauss": HLGaussLoss(task.loss_kwargs()["bin_centers"]), "bad": bad_loss_cls()},
     )
-    with pytest.raises(ConfigError, match=r"loss\.bad.*expectation"):
+    with pytest.raises(ConfigError, match=r"loss\.losses\.bad.*expectation"):
         task.set_loss(composite)
 
 
 def test_regression_rejects_binned_loss_on_continuous_predictions() -> None:
     task = RegressionTask(TargetInfo("age", num_outputs=1))
-    with pytest.raises(ConfigError, match=r"RegressionTask 'age'.*loss\.bins"):
+    with pytest.raises(ConfigError, match=r"RegressionTask 'age'.*loss\.losses\.bins"):
         task.set_loss(CompositeLoss({"value": nn.MSELoss(), "bins": TwoHotLoss([0, 1, 2])}))
 
 
@@ -435,7 +435,7 @@ def test_binned_regression_rejects_invalid_configs() -> None:
     mismatch_task = BinnedRegressionTask(info, num_bins=3)
     with pytest.raises(ConfigError, match="do not match task bin_centers"):
         mismatch_task.set_loss(TwoHotLoss([0.0, 1.0, 2.0]))
-    with pytest.raises(ConfigError, match=r"loss\.bad.*do not match task bin_centers"):
+    with pytest.raises(ConfigError, match=r"loss\.losses\.bad.*do not match task bin_centers"):
         mismatch_task.set_loss(
             CompositeLoss(losses={"hl": HLGaussLoss(mismatch_task.bin_centers), "bad": TwoHotLoss([0.0, 1.0, 2.0])}),
         )

@@ -10,7 +10,7 @@ from typing import Any, ClassVar, Literal
 from torch import Tensor, nn
 
 from mlfw.core import Batch, ConfigError, DataError, ModelError, ModelOutput, Stage, TargetInfo, TensorInfo
-from mlfw.losses import CompositeLoss, validate_supervised_loss
+from mlfw.losses import CompositeLoss, HierarchicalLoss, validate_supervised_loss
 from mlfw.tasks._export import TaskPredict
 
 
@@ -176,6 +176,8 @@ class Task(nn.Module, ABC):
             kwargs["num_classes"] = self.target_info.num_classes
         if self.logit_mode is not None:
             kwargs["mode"] = self.logit_mode
+        if self.logit_mode == "multiclass" and self.target_info.classes is not None:
+            kwargs["leaf_classes"] = list(self.target_info.classes)
         return kwargs
 
     def zero_loss(self, output: Tensor) -> TaskResult:
@@ -186,21 +188,23 @@ class Task(nn.Module, ABC):
     def apply_loss(self, *inputs: Tensor | None) -> TaskResult:
         """Run the configured loss and return its scalar value and any unweighted component logs."""
         loss = self.require_loss()
-        if isinstance(loss, CompositeLoss):
+        logs: dict[str, float | Tensor] = {}
+        if isinstance(loss, (CompositeLoss, HierarchicalLoss)):
             if len(inputs) != 2 or not isinstance(inputs[0], Tensor) or not isinstance(inputs[1], Tensor):
                 types = ", ".join(type(item).__name__ for item in inputs)
                 raise ConfigError(
-                    f"{self._context}: CompositeLoss requires two tensors (output, target), got ({types})."
+                    f"{self._context}: {type(loss).__name__} requires two tensors (output, target), got ({types})."
                 )
-            total, components = loss.forward_with_components(inputs[0], inputs[1])
-            return TaskResult(loss=total, logs=dict(components))
-        value = loss(*inputs)
+            value, components = loss.forward_with_components(inputs[0], inputs[1])
+            logs = dict(components)
+        else:
+            value = loss(*inputs)
         if not isinstance(value, Tensor) or value.ndim != 0:
             actual = f"shape {tuple(value.shape)}" if isinstance(value, Tensor) else type(value).__name__
             raise ModelError(
                 f"{self._context} loss ({type(loss).__name__}) must return a scalar (0D) tensor, got {actual}.",
             )
-        return TaskResult(loss=value)
+        return TaskResult(loss=value, logs=logs)
 
     def metric_kwargs(self, *, view: str | None = None) -> dict[str, Any]:
         """Return constructor arguments for metrics sharing the requested view."""
@@ -283,7 +287,12 @@ class Task(nn.Module, ABC):
 
     def _validate_loss(self, loss: nn.Module) -> None:
         """Check compatibility before replacing the current loss."""
-        validate_supervised_loss(loss, context=self._context)
+        validate_supervised_loss(
+            loss,
+            context=self._context,
+            target_info=self.target_info,
+            logit_mode=self.logit_mode,
+        )
 
     def _require_output(self, model_output: ModelOutput, batch: Batch) -> Tensor:
         output = model_output.outputs.get(self.name)

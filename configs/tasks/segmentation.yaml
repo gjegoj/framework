@@ -43,8 +43,11 @@ tasks:
       classes: [background, foreground, boundary]
       ignore_index: 255
     loss:
-      ce: { _target_: cross_entropy, loss_weight: 1.0 }
-      dice: { _target_: dice, loss_weight: 0.5 }
+      _target_: composite
+      losses:
+        ce: { _target_: cross_entropy }
+        dice: { _target_: dice }
+      weights: { ce: 1.0, dice: 0.5 }
     metrics:
       iou: { _target_: MulticlassJaccardIndex, average: macro }
 

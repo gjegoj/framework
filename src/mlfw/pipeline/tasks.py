@@ -8,10 +8,10 @@ from typing import Any
 
 from torch import nn
 
-from mlfw.config import ComponentConfig, ExperimentConfig, LossTermConfig, MetricConfig, TaskConfig, instantiate
+from mlfw.config import ComponentConfig, ExperimentConfig, MetricConfig, TaskConfig, instantiate, split_forwarded_losses
 from mlfw.core import Category, ComponentCatalog, ConfigError, FrameworkError, Registry, Stage, TargetInfo, TensorInfo
 from mlfw.data import PreparedData
-from mlfw.losses import CompositeLoss, iter_loss_terms
+from mlfw.losses import iter_loss_terms
 from mlfw.metrics.results import is_native_plot, matches_metric_key, validate_curve_options
 from mlfw.models import FeatureKey, Model
 from mlfw.pipeline.data import InputGrouping, validate_in_batch_negatives
@@ -21,12 +21,16 @@ from mlfw.tasks import Task
 
 @dataclass(frozen=True, slots=True)
 class BuiltTasks:
-    """All heads and the subset for which TrainingModule calls Task.compute_loss."""
+    """All constructed tasks (including schema-only carry-over heads), supervised subset, and metrics."""
 
     tasks: dict[str, Task]
     tasks_with_loss: dict[str, Task]
-    outputs: dict[str, TensorInfo]
     metrics: dict[str, dict[str | None, dict[str, Any]]]
+
+    @property
+    def outputs(self) -> dict[str, TensorInfo]:
+        """Required model head output layout per task."""
+        return {name: task.output_info for name, task in self.tasks.items()}
 
 
 def build_tasks(
@@ -40,7 +44,6 @@ def build_tasks(
     """Construct all configured tasks together with their losses, output info, and metrics."""
     tasks: dict[str, Task] = {}
     tasks_with_loss: dict[str, Task] = {}
-    task_outputs: dict[str, TensorInfo] = {}
     metrics: dict[str, dict[str | None, dict[str, Any]]] = {}
     has_projection = config.model.projection is not None
 
@@ -48,7 +51,6 @@ def build_tasks(
         task = build_task_shell(
             task_name, task_config, catalog, target_info=prepared.info.targets.get(task_name), grouping=grouping
         )
-        task_outputs[task_name] = task.output_info
         tasks[task_name] = task
         if not task.target_info.has_target and task_config.target_encoder is not None:
             _validate_schema_only_task(task_name, task_config)
@@ -69,7 +71,7 @@ def build_tasks(
                 task_config.metrics, catalog, task=task, has_tracking=bool(config.tracking)
             )
 
-    return BuiltTasks(tasks=tasks, tasks_with_loss=tasks_with_loss, outputs=task_outputs, metrics=metrics)
+    return BuiltTasks(tasks=tasks, tasks_with_loss=tasks_with_loss, metrics=metrics)
 
 
 def build_task_shell(
@@ -169,7 +171,7 @@ def _validate_grouped_task(task_name: str, task_config: TaskConfig, *, has_proje
 
 
 def _build_task_loss(
-    loss_config: ComponentConfig | dict[str, LossTermConfig],
+    loss_config: ComponentConfig,
     catalog: ComponentCatalog,
     *,
     task_name: str,
@@ -179,17 +181,19 @@ def _build_task_loss(
     registry = catalog.lookup(Category.LOSSES)
 
     def _build_loss_term(term_config: ComponentConfig, term_path: str) -> nn.Module:
+        split = split_forwarded_losses(term_config, registry, path=term_path)
+        if split is not None:
+            outer, children = split
+            built_children = {
+                child_name: _build_loss_term(child_cfg, f"{term_path}.losses.{child_name}")
+                for child_name, child_cfg in children.items()
+            }
+            context = _resolve_task_context(outer, loss_kwargs, term_path)
+            return instantiate_module(outer, registry, path=term_path, context=context, losses=built_children)
         context = _resolve_task_context(term_config, loss_kwargs, term_path)
         return instantiate_module(term_config, registry, path=term_path, context=context)
 
-    if isinstance(loss_config, ComponentConfig):
-        return _build_loss_term(loss_config, path)
-    losses = {
-        term_name: _build_loss_term(term_config, f"{path}.{term_name}")
-        for term_name, term_config in loss_config.items()
-    }
-    weights = {term_name: term_config.loss_weight for term_name, term_config in loss_config.items()}
-    return CompositeLoss(losses=losses, weights=weights)
+    return _build_loss_term(loss_config, path)
 
 
 def _build_task_metrics(

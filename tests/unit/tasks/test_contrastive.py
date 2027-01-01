@@ -436,7 +436,7 @@ def test_multilabel_task_rejects_nested_info_nce_and_reports_term_path() -> None
     ml_info = TargetInfo(name="tags", classes=("a", "b", "c"), num_outputs=3)
     composite = CompositeLoss({"bce": nn.BCEWithLogitsLoss(), "aux": InfoNCELoss(temperature=0.1)})
 
-    with pytest.raises(ConfigError, match=r"loss\.aux"):
+    with pytest.raises(ConfigError, match=r"loss\.losses\.aux"):
         MultilabelTask(ml_info).set_loss(composite)
 
 

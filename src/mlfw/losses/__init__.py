@@ -1,5 +1,9 @@
 """Registered losses and compatibility checks across loss families."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from segmentation_models_pytorch import losses as smp_losses
 from torch import nn
 
@@ -8,6 +12,7 @@ from mlfw.losses.classification import BinaryCrossEntropyLoss, CrossEntropyLoss,
 from mlfw.losses.composite import CompositeLoss, iter_loss_terms
 from mlfw.losses.contrastive import ContrastiveLoss, InfoNCELoss, NTXentLoss, TripletMarginLoss
 from mlfw.losses.distillation import CosineDistanceLoss, DistillationLoss, LogitKLLoss
+from mlfw.losses.hierarchical import HierarchicalLoss
 from mlfw.losses.metric_learning import ArcFaceLoss, CosineArcFaceLoss
 from mlfw.losses.ranking import MarginRankingLoss, RankingLoss, RankNetLoss
 from mlfw.losses.registry import loss_registry
@@ -19,6 +24,9 @@ from mlfw.losses.regression import (
     as_bin_centers,
     expected_bin_value,
 )
+
+if TYPE_CHECKING:
+    from mlfw.core import TargetInfo
 
 __all__ = [
     "ArcFaceLoss",
@@ -33,6 +41,7 @@ __all__ = [
     "ExpectationLoss",
     "FocalLoss",
     "HLGaussLoss",
+    "HierarchicalLoss",
     "InfoNCELoss",
     "LogitKLLoss",
     "MarginRankingLoss",
@@ -53,7 +62,7 @@ __all__ = [
 
 _SYMMETRIC_TORCH_DISTANCES = (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss)
 _SMP_MASK_LOSSES = (smp_losses.DiceLoss, smp_losses.JaccardLoss)
-_MASK_LOSSES = (CrossEntropyLoss, BinaryCrossEntropyLoss, FocalLoss, *_SMP_MASK_LOSSES)
+_MASK_LOSSES = (CrossEntropyLoss, BinaryCrossEntropyLoss, FocalLoss, HierarchicalLoss, *_SMP_MASK_LOSSES)
 
 
 def handles_all_ignored(loss: nn.Module, *, ignore_index: int) -> bool:
@@ -86,8 +95,19 @@ def validate_distillation_loss(loss: nn.Module, *, path: str) -> None:
         raise ConfigError(f"{path}.reduction must produce a scalar. Use 'mean' or 'sum'.")
 
 
-def validate_supervised_loss(loss: nn.Module, *, context: str, binary: bool = False) -> None:
-    """Check every supervised loss term, including shape alignment requirements for single-logit tasks."""
+def validate_supervised_loss(
+    loss: nn.Module,
+    *,
+    context: str,
+    binary: bool = False,
+    target_info: TargetInfo | None = None,
+    logit_mode: str | None = None,
+) -> None:
+    """Check every supervised loss term, including shape alignment and hierarchical task compatibility."""
+    if binary and logit_mode is not None and logit_mode != "binary":
+        raise ConfigError(f"{context}: conflicting validation flags binary=True and logit_mode={logit_mode!r}.")
+    effective_mode = "binary" if binary else logit_mode
+
     for path, term in iter_loss_terms(loss):
         # Native three-argument losses can also enter through the torch.nn fallback or a dotted path.
         if isinstance(
@@ -103,8 +123,27 @@ def validate_supervised_loss(loss: nn.Module, *, context: str, binary: bool = Fa
             ),
         ):
             raise ConfigError(f"{context} does not accept {type(term).__name__} at {path}.")
-        if binary and isinstance(term, nn.BCEWithLogitsLoss):
+        if effective_mode == "binary" and isinstance(term, nn.BCEWithLogitsLoss):
             raise ConfigError(
                 f"{context} does not accept raw torch.nn.BCEWithLogitsLoss at {path}. "
                 "Use '_target_: bce' for shape alignment and ignore_index support."
             )
+        if (target_info is not None or effective_mode is not None) and isinstance(term, HierarchicalLoss):
+            if effective_mode != "multiclass":
+                raise ConfigError(
+                    f"{context} does not accept HierarchicalLoss at {path}: "
+                    f"requires logit_mode='multiclass', got {effective_mode!r}."
+                )
+            if target_info is not None:
+                if target_info.classes is None or term.leaf_classes != target_info.classes:
+                    actual = None if target_info.classes is None else list(target_info.classes)
+                    raise ConfigError(
+                        f"{context} at {path}: HierarchicalLoss leaf_classes {list(term.leaf_classes)} "
+                        f"do not match task classes {actual}."
+                    )
+                expected_ignore = -100 if target_info.ignore_index is None else target_info.ignore_index
+                if term.ignore_index != expected_ignore:
+                    raise ConfigError(
+                        f"{context} at {path}: HierarchicalLoss ignore_index={term.ignore_index} "
+                        f"does not match task ignore_index={expected_ignore}."
+                    )

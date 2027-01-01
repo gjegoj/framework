@@ -26,7 +26,7 @@ def test_distillation_losses_are_registered_but_cannot_be_supervised(name: str, 
     assert loss_registry.get(name) is type(loss)
     with pytest.raises(ConfigError, match=type(loss).__name__):
         validate_supervised_loss(loss, context="task")
-    with pytest.raises(ConfigError, match=r"loss\.invalid"):
+    with pytest.raises(ConfigError, match=r"loss\.losses\.invalid"):
         validate_supervised_loss(CompositeLoss({"valid": nn.MSELoss(), "invalid": loss}), context="task")
 
 

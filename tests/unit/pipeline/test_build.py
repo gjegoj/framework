@@ -943,6 +943,7 @@ def test_build_experiment_assembles_flat_composite_loss_with_task_loss_kwargs(tm
     from segmentation_models_pytorch.losses import DiceLoss
 
     from mlfw.losses import CompositeLoss
+    from mlfw.tasks import Task
 
     rows = []
     for idx in range(4):
@@ -988,8 +989,12 @@ def test_build_experiment_assembles_flat_composite_loss_with_task_loss_kwargs(tm
                         "ignore_index": 255,
                     },
                     "loss": {
-                        "ce": {"_target_": "CrossEntropyLoss", "loss_weight": 0.4},
-                        "dice": {"_target_": "dice", "loss_weight": 0.6},
+                        "_target_": "composite",
+                        "losses": {
+                            "ce": {"_target_": "CrossEntropyLoss"},
+                            "dice": {"_target_": "dice"},
+                        },
+                        "weights": {"ce": 0.4, "dice": 0.6},
                     },
                 },
             },
@@ -998,6 +1003,7 @@ def test_build_experiment_assembles_flat_composite_loss_with_task_loss_kwargs(tm
     )
     built = build_experiment(config)
     seg_task = built.training_module.tasks["mask"]
+    assert isinstance(seg_task, Task)
     assert isinstance(seg_task.loss, CompositeLoss)
     assert seg_task.loss.weights == {"ce": 0.4, "dice": 0.6}
     assert isinstance(seg_task.loss.losses["ce"], nn.CrossEntropyLoss)
@@ -1005,6 +1011,15 @@ def test_build_experiment_assembles_flat_composite_loss_with_task_loss_kwargs(tm
     assert isinstance(seg_task.loss.losses["dice"], DiceLoss)
     assert seg_task.loss.losses["dice"].mode == "multiclass"
     assert seg_task.loss.losses["dice"].ignore_index == 255
+
+    # 2-pixel mask proves ignore_index=255 reaches both children inside CompositeLoss.
+    logits = torch.zeros((1, 2, 1, 2), requires_grad=True)
+    pix_mask = torch.tensor([[[1, 255]]])
+    pix_loss = seg_task.apply_loss(logits, pix_mask).loss
+    pix_loss.backward()
+    assert logits.grad is not None
+    assert not torch.equal(logits.grad[0, :, 0, 0], torch.zeros(2))
+    assert torch.equal(logits.grad[0, :, 0, 1], torch.zeros(2))
 
     batch = next(iter(built.data.train_dataloader()))
     loss = built.training_module.training_step(batch, 0)
@@ -1045,11 +1060,11 @@ def test_validate_head_loss_pairs_supports_custom_cosine_head_composite_path_and
     task_cosine.set_loss(CosineArcFaceLoss())
     validate_head_loss_pairs(_StubModel(_CustomCosineHead()), {"identity": task_cosine})  # type: ignore[arg-type]
 
-    # 2. LinearHead + CosineArcFaceLoss inside CompositeLoss reports exact path tasks.identity.loss.margin.
+    # 2. LinearHead + CosineArcFaceLoss inside CompositeLoss reports exact path tasks.identity.loss.losses.margin.
     composite = CompositeLoss(losses={"ce": nn.CrossEntropyLoss(), "margin": CosineArcFaceLoss()})
     task_comp = ClassificationTask(info)
     task_comp.set_loss(composite)
-    with pytest.raises(ConfigError, match=r"tasks\.identity\.loss\.margin"):
+    with pytest.raises(ConfigError, match=r"tasks\.identity\.loss\.losses\.margin"):
         validate_head_loss_pairs(_StubModel(LinearHead(4, 3)), {"identity": task_comp})  # type: ignore[arg-type]
 
     # 3. Custom wrapper loss that computes cosines internally passes with ordinary LinearHead.
@@ -1090,6 +1105,32 @@ def test_build_validates_binned_regression_bin_centers_and_metric_views(tmp_path
 
     built = build_experiment(ExperimentConfig.model_validate(base_raw))
     assert built.training_module.tasks["age"].state_dict() == {}
+
+    from mlfw.losses import CompositeLoss, ExpectationLoss, HLGaussLoss
+
+    comp_raw = {
+        **base_raw,
+        "tasks": {
+            "age": {
+                **base_raw["tasks"]["age"],
+                "loss": {
+                    "_target_": "composite",
+                    "losses": {
+                        "hl": {"_target_": "hl_gauss"},
+                        "exp": {"_target_": "expectation", "distance": {"_target_": "l1"}},
+                    },
+                    "weights": {"exp": 0.2},
+                },
+            },
+        },
+    }
+    comp_built = build_experiment(ExperimentConfig.model_validate(comp_raw))
+    comp_loss = comp_built.training_module.tasks["age"].loss
+    assert isinstance(comp_loss, CompositeLoss)
+    assert isinstance(comp_loss.losses["hl"], HLGaussLoss)
+    assert isinstance(comp_loss.losses["exp"], ExpectationLoss)
+    assert isinstance(comp_loss.losses["exp"].distance, nn.L1Loss)
+    assert comp_loss.weights == {"hl": 1.0, "exp": 0.2}
 
     bad_centers_raw = {
         **base_raw,
@@ -1616,7 +1657,6 @@ def test_build_validates_ema_summary_and_progress_callbacks(tmp_path: Path) -> N
 
 def test_build_resolves_anneal_targets_for_single_and_composite_losses(tmp_path: Path) -> None:
     from mlfw.callbacks import Anneal
-    from mlfw.config import LossTermConfig
     from mlfw.losses import CrossEntropyLoss, FocalLoss, InfoNCELoss
     from mlfw.pipeline.callbacks import _resolve_anneal_target
     from mlfw.tasks import ClassificationTask
@@ -1642,17 +1682,21 @@ def test_build_resolves_anneal_targets_for_single_and_composite_losses(tmp_path:
     )
     assert len(build_experiment(cfg).callbacks) == 2
 
-    # CompositeLoss resolves both <term>.loss_weight and <term>.<attribute>.
+    # CompositeLoss resolves both weights.<term> and <term>.<attribute>.
     comp_cfg = _image_classification_config(tmp_path)
     comp_cfg.training.max_epochs = 4
-    comp_cfg.tasks["label"].loss = {
-        "ce": LossTermConfig(target="cross_entropy", loss_weight=1.0),
-        "focal": LossTermConfig(target="focal", loss_weight=0.5, gamma=2.0),
-    }
+    comp_cfg.tasks["label"].loss = ComponentConfig(
+        target="composite",
+        losses={
+            "ce": {"_target_": "cross_entropy"},
+            "focal": {"_target_": "focal", "gamma": 2.0},
+        },
+        weights={"ce": 1.0, "focal": 0.5},
+    )
     comp_cfg.callbacks["a_weight"] = ComponentConfig(
         target="anneal",
         task="label",
-        parameter="focal.loss_weight",
+        parameter="weights.focal",
         start=0.0,
         end=1.0,
     )
@@ -1691,14 +1735,16 @@ def test_build_resolves_anneal_targets_for_single_and_composite_losses(tmp_path:
 
 
 def test_build_rejects_invalid_anneal_targets_bounds_and_duplicates(tmp_path: Path) -> None:
-    from mlfw.config import LossTermConfig
-
     comp_cfg = _image_classification_config(tmp_path)
     comp_cfg.training.max_epochs = 4
-    comp_cfg.tasks["label"].loss = {
-        "ce": LossTermConfig(target="cross_entropy", loss_weight=1.0),
-        "focal": LossTermConfig(target="focal", loss_weight=0.5, gamma=2.0),
-    }
+    comp_cfg.tasks["label"].loss = ComponentConfig(
+        target="composite",
+        losses={
+            "ce": {"_target_": "cross_entropy"},
+            "focal": {"_target_": "focal", "gamma": 2.0},
+        },
+        weights={"ce": 1.0, "focal": 0.5},
+    )
 
     comp_no_term = comp_cfg.model_copy(deep=True)
     comp_no_term.callbacks["a"] = ComponentConfig(target="anneal", task="label", parameter="gamma", start=0.0, end=1.0)
@@ -1709,7 +1755,7 @@ def test_build_rejects_invalid_anneal_targets_bounds_and_duplicates(tmp_path: Pa
     comp_bad_term.callbacks["a"] = ComponentConfig(
         target="anneal",
         task="label",
-        parameter="dice.loss_weight",
+        parameter="weights.dice",
         start=0.0,
         end=1.0,
     )

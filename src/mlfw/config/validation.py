@@ -3,12 +3,92 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Mapping
+from typing import Any
 
-from mlfw.config.instantiate import validate_component
+from pydantic import ValidationError
+
+from mlfw.config.instantiate import resolve_callable, validate_component
+from mlfw.config.introspect import unwrap_callable
 from mlfw.config.schema import ComponentConfig, ExperimentConfig, TaskConfig, TransformsConfig
-from mlfw.core.errors import ConfigError
-from mlfw.core.registry import CATALOG, ComponentCatalog
+from mlfw.core.errors import ConfigError, RegistryError
+from mlfw.core.registry import CATALOG, ComponentCatalog, Registry
 from mlfw.core.taxonomy import Category, Stage
+
+
+def split_forwarded_losses(
+    component: ComponentConfig,
+    registry: Registry[Any],
+    *,
+    path: str,
+) -> tuple[ComponentConfig, dict[str, ComponentConfig]] | None:
+    """Separate ``losses`` from a container declaring ``forwards_task_context = True``.
+
+    Returns ``(outer, children)`` where ``outer`` retains all non-``losses`` arguments so unknown
+    keys (such as typos in ``weights``) are still checked, or ``None`` when the component does not
+    forward task context or cannot be resolved (leaving error formatting to the caller).
+    """
+    extras = component.extra_kwargs()
+    if "losses" not in extras:
+        return None
+    try:
+        factory = resolve_callable(component, registry)
+    except ConfigError, RegistryError:
+        return None
+    if getattr(unwrap_callable(factory), "forwards_task_context", False) is not True:
+        return None
+
+    raw_losses = extras.pop("losses")
+    if not isinstance(raw_losses, Mapping) or not raw_losses:
+        raise ConfigError(
+            f"[{path}.losses] Expected a non-empty mapping of loss components, got {type(raw_losses).__name__}."
+        )
+
+    children: dict[str, ComponentConfig] = {}
+    for name, child_raw in raw_losses.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"[{path}.losses] Expected non-empty string loss term names, got {name!r}.")
+        child_path = f"{path}.losses.{name}"
+        try:
+            children[name] = ComponentConfig.model_validate(child_raw, by_alias=True, by_name=False)
+        except ValidationError as exc:
+            raise ConfigError(f"[{child_path}] {exc}") from exc
+
+    outer = ComponentConfig.model_validate({"_target_": component.target, **extras}, by_alias=True, by_name=False)
+    return outer, children
+
+
+def _validate_loss_component(
+    component: ComponentConfig,
+    registry: Registry[Any],
+    *,
+    section: str,
+    framework_kwargs: Collection[str],
+    deferred_params: Collection[str],
+) -> None:
+    split = split_forwarded_losses(component, registry, path=section)
+    if split is None:
+        validate_component(
+            component, registry, section=section, framework_kwargs=framework_kwargs, injected=deferred_params
+        )
+        return
+    outer, children = split
+    validate_component(
+        outer,
+        registry,
+        section=section,
+        framework_kwargs=(*framework_kwargs, "losses"),
+        injected=deferred_params,
+    )
+    for child_name, child_cfg in children.items():
+        child_section = f"{section}.losses.{child_name}"
+        _reject_supplied_kwargs(child_section, child_cfg, framework_kwargs)
+        _validate_loss_component(
+            child_cfg,
+            registry,
+            section=child_section,
+            framework_kwargs=framework_kwargs,
+            deferred_params=deferred_params,
+        )
 
 
 def _iter_task_components(name: str, task: TaskConfig) -> Iterator[tuple[str, Category, ComponentConfig]]:
@@ -18,11 +98,8 @@ def _iter_task_components(name: str, task: TaskConfig) -> Iterator[tuple[str, Ca
         yield f"{path}.target_encoder", Category.TARGETS, task.target_encoder
     if task.head is not None:
         yield f"{path}.head", Category.HEADS, task.head
-    if isinstance(task.loss, ComponentConfig):
+    if task.loss is not None:
         yield f"{path}.loss", Category.LOSSES, task.loss
-    elif isinstance(task.loss, dict):
-        for term_name, term in task.loss.items():
-            yield f"{path}.loss.{term_name}", Category.LOSSES, term
     for metric_name, metric in task.metrics.items():
         yield f"{path}.metrics.{metric_name}", Category.METRICS, metric
 
@@ -128,6 +205,15 @@ def validate_experiment_components(
         deferred_params = registry.injected_params
         if isinstance(component, TaskConfig):
             deferred_params = deferred_params.union({"weight"})
-        validate_component(
-            component, registry, section=section, framework_kwargs=framework_kwargs, injected=deferred_params
-        )
+        if category is Category.LOSSES:
+            _validate_loss_component(
+                component,
+                registry,
+                section=section,
+                framework_kwargs=framework_kwargs,
+                deferred_params=deferred_params,
+            )
+        else:
+            validate_component(
+                component, registry, section=section, framework_kwargs=framework_kwargs, injected=deferred_params
+            )

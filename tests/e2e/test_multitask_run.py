@@ -196,8 +196,12 @@ def test_multitask_e2e_covers_binary_multilabel_regression_and_composite_loss(
                 "ignore_index": 255,
             },
             "loss": {
-                "bce": {"_target_": "bce", "loss_weight": 0.5},
-                "dice": {"_target_": "dice", "loss_weight": 0.5},
+                "_target_": "composite",
+                "losses": {
+                    "bce": {"_target_": "bce"},
+                    "dice": {"_target_": "dice"},
+                },
+                "weights": {"bce": 0.5, "dice": 0.5},
             },
             "metrics": {"iou": {"_target_": "BinaryJaccardIndex"}},
         },

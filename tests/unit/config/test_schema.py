@@ -15,7 +15,7 @@ from mlfw.config import (
     ExperimentConfig,
     HeadConfig,
     LoaderConfig,
-    LossTermConfig,
+    MetricConfig,
     ModelConfig,
     SchedulerConfig,
     TaskConfig,
@@ -28,9 +28,9 @@ from mlfw.core import Category, ComponentCatalog, ConfigError, Stage
 
 def test_extra_kwargs_exclude_fields_managed_by_the_schema() -> None:
     head = HeadConfig(target="linear", in_features=32, bias=False)
-    term = LossTermConfig(target="cross_entropy", loss_weight=0.5, weight=[1.0, 2.0])
+    metric = MetricConfig(target="MulticlassAccuracy", view="bins", average="micro")
     assert head.extra_kwargs() == {"bias": False}
-    assert term.extra_kwargs() == {"weight": [1.0, 2.0]}
+    assert metric.extra_kwargs() == {"average": "micro"}
 
 
 @dataclass
@@ -162,11 +162,12 @@ def test_yaml_requires_underscored_selector(write_yaml: Callable[[str, str], Pat
 
 
 def test_target_is_a_valid_loss_term_name_and_python_configs_round_trip(write_yaml: Callable[[str, str], Path]) -> None:
-    yaml = _experiment_yaml(loss="{target: {_target_: mse}, aux: {_target_: l1}}")
+    yaml = _experiment_yaml(loss="{_target_: composite, losses: {target: {_target_: mse}, aux: {_target_: l1}}}")
     config = load_config(write_yaml("loss.yaml", yaml))
     loss = config.tasks["y"].loss
-    assert isinstance(loss, dict)
-    assert {name: term.target for name, term in loss.items()} == {"target": "mse", "aux": "l1"}
+    assert isinstance(loss, ComponentConfig)
+    assert loss.target == "composite"
+    assert loss.extra_kwargs()["losses"] == {"target": {"_target_": "mse"}, "aux": {"_target_": "l1"}}
     assert ExperimentConfig.model_validate(config.model_dump()) == config
 
 
@@ -395,49 +396,34 @@ def test_task_config_rejects_invalid_loss_weight(weight: object) -> None:
         TaskConfig.model_validate({"_target_": "classification", "weight": weight})
 
 
-def test_task_config_parses_single_and_flat_multi_loss_with_loss_weight() -> None:
+def test_task_config_requires_explicit_target_for_single_and_composite_losses() -> None:
     single = TaskConfig.model_validate({"_target_": "classification", "loss": {"_target_": "focal", "gamma": 2.0}})
     assert isinstance(single.loss, ComponentConfig)
     assert single.loss.target == "focal"
 
-    multi = TaskConfig.model_validate(
+    explicit_comp = TaskConfig.model_validate(
         {
             "_target_": "segmentation",
             "loss": {
-                "ce": {"_target_": "CrossEntropyLoss", "weight": [0.2, 1.0], "loss_weight": 0.4},
-                "dice": {"_target_": "dice"},
+                "_target_": "composite",
+                "losses": {
+                    "ce": {"_target_": "CrossEntropyLoss", "weight": [0.2, 1.0]},
+                    "dice": {"_target_": "dice"},
+                },
+                "weights": {"ce": 0.4, "dice": 0.6},
             },
         },
     )
-    assert isinstance(multi.loss, dict)
-    assert multi.loss["ce"].loss_weight == 0.4
-    assert multi.loss["ce"].extra_kwargs() == {"weight": [0.2, 1.0]}
-    assert multi.loss["dice"].loss_weight == 1.0
+    assert isinstance(explicit_comp.loss, ComponentConfig)
+    assert explicit_comp.loss.target == "composite"
+    assert explicit_comp.loss.extra_kwargs()["weights"] == {"ce": 0.4, "dice": 0.6}
 
-    with pytest.raises(ValidationError, match="empty"):
+    with pytest.raises(ValidationError, match="_target_"):
         TaskConfig.model_validate({"_target_": "segmentation", "loss": {}})
-
-
-@pytest.mark.parametrize("weight", [0.0, -0.1, True, "0.4"])
-def test_task_config_rejects_invalid_loss_term_weight(weight: object) -> None:
-    with pytest.raises(ValidationError, match="loss_weight"):
+    with pytest.raises(ValidationError, match="_target_"):
         TaskConfig.model_validate(
-            {"_target_": "segmentation", "loss": {"ce": {"_target_": "CrossEntropyLoss", "loss_weight": weight}}},
+            {"_target_": "segmentation", "loss": {"ce": {"_target_": "CrossEntropyLoss"}}},
         )
-
-
-def test_task_config_allows_zero_loss_weight_when_another_term_is_positive() -> None:
-    task = TaskConfig.model_validate(
-        {
-            "_target_": "segmentation",
-            "loss": {
-                "ce": {"_target_": "CrossEntropyLoss", "loss_weight": 1.0},
-                "dice": {"_target_": "dice", "loss_weight": 0.0},
-            },
-        },
-    )
-    assert isinstance(task.loss, dict)
-    assert task.loss["dice"].loss_weight == 0.0
 
 
 def test_task_config_parses_metric_view_and_excludes_it_from_extra_kwargs() -> None:

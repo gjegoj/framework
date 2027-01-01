@@ -73,7 +73,7 @@ class Anneal(Callback):
 
     Args:
         task (str): Name of the configured task whose weight or loss parameter is annealed.
-        parameter (str): Target path: ``'weight'``, ``'<attribute>'``, ``'<term>.loss_weight'``, or
+        parameter (str): Target path: ``'weight'``, ``'<attribute>'``, ``'weights.<term>'``, or
             ``'<term>.<attribute>'``.
         start (float): Initial value held until ``after`` epoch (default epoch ``0``).
         end (float): Final value reached at ``until`` epoch (default final epoch) and held afterward.

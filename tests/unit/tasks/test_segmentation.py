@@ -35,7 +35,12 @@ def test_mask_metadata_drives_prediction_loss_and_metrics() -> None:
     batch = Batch(inputs={}, size=1, targets={"mask": mask})
 
     assert task.output_info == TensorInfo(layout=Layout.SPATIAL, channels=2)
-    assert task.loss_kwargs() == {"ignore_index": 255, "num_classes": 2, "mode": "multiclass"}
+    assert task.loss_kwargs() == {
+        "ignore_index": 255,
+        "num_classes": 2,
+        "mode": "multiclass",
+        "leaf_classes": ["bg", "fg"],
+    }
     assert task.metric_kwargs() == {"num_classes": 2, "ignore_index": 255}
     result = task.compute_loss(output, batch, Stage.TRAIN)
     torch.testing.assert_close(result.loss, nn.CrossEntropyLoss()(logits[..., :1], mask[..., :1]))

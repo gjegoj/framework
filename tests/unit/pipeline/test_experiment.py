@@ -11,7 +11,6 @@ from mlfw.config import (
     ComponentConfig,
     ExperimentConfig,
     HeadConfig,
-    LossTermConfig,
     MetricConfig,
     SchedulerConfig,
     format_config_yaml,
@@ -1475,7 +1474,7 @@ def test_evaluate_checkpoint_reads_weighted_task_checkpoint_once(
     cfg = make_config(tmp_path)
     assert cfg.data.split is not None
     cfg.data.split = cfg.data.split.model_copy(update={"test_size": 0.25})
-    cfg.tasks["label"].loss = LossTermConfig(target="cross_entropy", weight=[1.0, 2.0])
+    cfg.tasks["label"].loss = ComponentConfig(target="cross_entropy", weight=[1.0, 2.0])
     cfg.callbacks["checkpoint"] = ComponentConfig(
         target="ModelCheckpoint",
         monitor="val/loss",

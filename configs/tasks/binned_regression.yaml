@@ -35,8 +35,11 @@ tasks:
     num_bins: 21
     target_encoder: { _target_: continuous, column: age, value_range: [0.0, 100.0] }
     loss:
-      hl_gauss: { _target_: hl_gauss, loss_weight: 1.0 }
-      expectation: { _target_: expectation, distance: { _target_: l1 }, loss_weight: 0.2 }
+      _target_: composite
+      losses:
+        hl_gauss: { _target_: hl_gauss }
+        expectation: { _target_: expectation, distance: { _target_: l1 } }
+      weights: { hl_gauss: 1.0, expectation: 0.2 }
     metrics:
       mae: { _target_: MeanAbsoluteError }
       bin_acc: { _target_: MulticlassAccuracy, view: bins, average: micro }

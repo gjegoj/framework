@@ -19,7 +19,7 @@ from mlfw.core import (
     TargetInfo,
     TensorInfo,
 )
-from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, validate_supervised_loss
+from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss
 from mlfw.tasks._export import Sigmoid, Softmax
 from mlfw.tasks.base import MetricInputs, Task, TaskExport, TaskResult
 from mlfw.tasks.registry import task_registry
@@ -183,9 +183,6 @@ class BinaryClassificationTask(Task):
         if target.is_floating_point():
             target = target >= 0.5
         return MetricInputs(probabilities, target.long(), row_indices=row_indices)
-
-    def _validate_loss(self, loss: nn.Module) -> None:
-        validate_supervised_loss(loss, context=self._context, binary=True)
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
         logits = self._require_output(model_output, batch)

@@ -93,7 +93,12 @@ def test_classification_task_derives_head_width_and_uses_cross_entropy_with_igno
 
     assert task.output_info == TensorInfo(layout=Layout.GLOBAL, channels=3)
     assert task.metric_kwargs() == {"num_classes": 3, "ignore_index": -100}
-    assert task.loss_kwargs() == {"ignore_index": -100, "num_classes": 3, "mode": "multiclass"}
+    assert task.loss_kwargs() == {
+        "ignore_index": -100,
+        "num_classes": 3,
+        "mode": "multiclass",
+        "leaf_classes": ["a", "b", "c"],
+    }
     assert torch.allclose(result.loss, nn.CrossEntropyLoss(ignore_index=-100)(outputs["breed"], targets))
     assert result.loss.requires_grad
     assert CATALOG.registry("tasks").get("classification") is ClassificationTask
@@ -261,7 +266,7 @@ def test_binary_classification_reports_the_rejected_bce_term_and_keeps_its_loss(
     original = task.loss
     nested = CompositeLoss({"aux": CompositeLoss({"raw": nn.BCEWithLogitsLoss()})})
 
-    with pytest.raises(ConfigError, match=r"defect.*loss\.aux\.raw.*_target_: bce"):
+    with pytest.raises(ConfigError, match=r"defect.*loss\.losses\.aux\.losses\.raw.*_target_: bce"):
         task.set_loss(nested)
     assert task.loss is original
 

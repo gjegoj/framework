@@ -328,17 +328,6 @@ class HeadConfig(ComponentConfig):
     )
 
 
-class LossTermConfig(ComponentConfig):
-    """Named loss term inside a multi-loss task declaration."""
-
-    loss_weight: StrictFloat = Field(
-        default=1.0,
-        ge=0.0,
-        allow_inf_nan=False,
-        description="Nonnegative scalar weight applied to this loss term in CompositeLoss.",
-    )
-
-
 class MetricConfig(ComponentConfig):
     """Metric component declaration with optional task metric view selection."""
 
@@ -378,9 +367,9 @@ class TaskConfig(ComponentConfig):
         ),
     )
     head: HeadConfig | None = Field(default=None, description="Optional task head override.")
-    loss: ComponentConfig | dict[str, LossTermConfig] | None = Field(
+    loss: ComponentConfig | None = Field(
         default=None,
-        description="Optional single loss component or named mapping of loss terms with loss_weight.",
+        description="Optional task loss component (e.g. 'cross_entropy', 'composite', or 'hierarchical').",
     )
     metrics: dict[str, MetricConfig] = Field(
         default_factory=dict,
@@ -413,23 +402,6 @@ class TaskConfig(ComponentConfig):
         if not cleaned:
             raise ValueError("Task 'export' cannot be empty or whitespace.")
         return cleaned
-
-    @field_validator("loss", mode="before")
-    @classmethod
-    def _validate_loss(cls, value: Any) -> Any:
-        if isinstance(value, Mapping) and not value:
-            raise ValueError("Task 'loss' mapping cannot be empty.")
-        return value
-
-    @field_validator("loss", mode="after")
-    @classmethod
-    def _validate_loss_weights(
-        cls,
-        value: ComponentConfig | dict[str, LossTermConfig] | None,
-    ) -> ComponentConfig | dict[str, LossTermConfig] | None:
-        if isinstance(value, dict) and not any(term.loss_weight > 0.0 for term in value.values()):
-            raise ValueError("Task 'loss' mapping requires at least one term with positive loss_weight.")
-        return value
 
 
 class TeacherConfig(BaseModel):

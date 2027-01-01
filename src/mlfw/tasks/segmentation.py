@@ -19,7 +19,7 @@ from mlfw.core import (
     TargetInfo,
     TensorInfo,
 )
-from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, handles_all_ignored, validate_supervised_loss
+from mlfw.losses import BinaryCrossEntropyLoss, CrossEntropyLoss, handles_all_ignored
 from mlfw.tasks._export import Sigmoid, Softmax
 from mlfw.tasks.base import MetricInputs, Task, TaskExport, TaskResult
 from mlfw.tasks.registry import task_registry
@@ -142,9 +142,6 @@ class BinarySegmentationTask(Task):
         """Squeeze channel dimension ``(B, 1, H, W) -> (B, H, W)`` to match binary segmentation metrics."""
         logits, mask = self._prepare_batch(model_output, batch)
         return MetricInputs(self.predict(logits).squeeze(1), mask)
-
-    def _validate_loss(self, loss: nn.Module) -> None:
-        validate_supervised_loss(loss, context=self._context, binary=True)
 
     def _prepare_batch(self, model_output: ModelOutput, batch: Batch) -> tuple[Tensor, Tensor]:
         logits = self._require_output(model_output, batch)

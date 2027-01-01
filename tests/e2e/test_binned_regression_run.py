@@ -107,12 +107,15 @@ def test_binned_regression_yaml_swaps_two_hot_to_hl_gauss_plus_expectation_and_v
                 "num_bins": 21,
                 "target_encoder": {"_target_": "continuous", "column": "age", "value_range": [0.0, 100.0]},
                 "loss": {
-                    "hl_gauss": {"_target_": "hl_gauss", "loss_weight": 1.0},
-                    "expectation": {
-                        "_target_": "expectation",
-                        "distance": {"_target_": "huber", "delta": 2.0},
-                        "loss_weight": 0.5,
+                    "_target_": "composite",
+                    "losses": {
+                        "hl_gauss": {"_target_": "hl_gauss"},
+                        "expectation": {
+                            "_target_": "expectation",
+                            "distance": {"_target_": "huber", "delta": 2.0},
+                        },
                     },
+                    "weights": {"hl_gauss": 1.0, "expectation": 0.5},
                 },
                 "metrics": {
                     "mae": {"_target_": "MeanAbsoluteError"},
@@ -166,8 +169,12 @@ def test_binned_regression_multi_output_pipeline(tmp_path: Path) -> None:
                     "value_range": [-90.0, 90.0],
                 },
                 "loss": {
-                    "two_hot": {"_target_": "two_hot", "loss_weight": 1.0},
-                    "expectation": {"_target_": "expectation", "loss_weight": 0.5},
+                    "_target_": "composite",
+                    "losses": {
+                        "two_hot": {"_target_": "two_hot"},
+                        "expectation": {"_target_": "expectation"},
+                    },
+                    "weights": {"two_hot": 1.0, "expectation": 0.5},
                 },
                 "metrics": {
                     "mae": {"_target_": "MeanAbsoluteError"},
