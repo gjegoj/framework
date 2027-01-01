@@ -57,11 +57,15 @@ trains ResNet-18, tests the best checkpoint, and supports optional export.
 Look for accuracy and F1 in the **Test** column. The run saves the resolved config in `$RUN_DIR/config.yaml`
 and the checkpoint with the lowest validation loss in `$RUN_DIR/checkpoints/best.ckpt`.
 
+Each new training run needs its own output directory. By default, `run.name` selects `runs/<project>/<name>`.
+If `run.output_dir` already contains `config.yaml`, choose a fresh directory, even when starting from weights
+with `run.checkpoint`. To continue an existing run, set `run.resume` to a full Lightning checkpoint.
+
 <details>
 <summary><strong>Test the checkpoint again or export it to PT2</strong></summary>
 
-Use a fresh run directory for each new training run. Keep the resolved config and the checkpoint from the same run together.
-The saved config includes your overrides; the actual best checkpoint path is printed in the run log.
+Keep the resolved config and the checkpoint from the same run together. The saved config includes your overrides.
+The run log shows the actual best checkpoint path.
 
 ```bash
 uv run mlfw test --config "$RUN_DIR/config.yaml" \

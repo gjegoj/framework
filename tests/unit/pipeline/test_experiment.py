@@ -208,11 +208,32 @@ def test_failed_retry_preserves_config_and_checkpoint(tmp_path: Path) -> None:
 
     config.tasks["label"].lr = None
     config.training.scheduler = None
+    config.training.optimizer = ComponentConfig(target="SGD", lr=-0.1)
+    with pytest.raises(ConfigError, match=r"already exists.*run\.output_dir.*run\.resume"):
+        run_experiment(config)
+    assert saved_config.read_bytes() == original
+    assert run_log.read_bytes() == original_log
+    assert result.best_checkpoint.read_bytes() == checkpoint
+
+    config.training.optimizer = ComponentConfig(target="SGD", lr=0.1)
+    config.run.resume = result.best_checkpoint
     config.data.source = ComponentConfig(target="table", path=tmp_path / "missing.csv")
     with pytest.raises(DataError, match="does not exist"):
         run_experiment(config)
     assert saved_config.read_bytes() == original
     assert result.best_checkpoint.read_bytes() == checkpoint
+
+
+def test_warm_start_cannot_reuse_an_existing_run_directory(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.callbacks["checkpoint"] = ComponentConfig(target="ModelCheckpoint", filename="best")
+    previous = run_experiment(config)
+    assert previous.best_checkpoint is not None
+
+    config.run.name = "fine-tune"
+    config.run.checkpoint = previous.best_checkpoint
+    with pytest.raises(ConfigError, match=r"fine-tune.*already exists.*run\.output_dir"):
+        run_experiment(config)
 
 
 def test_run_experiment_resets_logging_handlers_after_completion(tmp_path: Path) -> None:
@@ -273,7 +294,8 @@ def test_run_experiment_skips_test_split_when_run_test_is_false(tmp_path: Path) 
     assert not any(name.startswith("test/") for name in result.metrics)
 
 
-def test_run_experiment_resumes_from_full_checkpoint(tmp_path: Path) -> None:
+@pytest.mark.parametrize("output_dir", ["run", "resumed"])
+def test_run_experiment_resumes_from_full_checkpoint(tmp_path: Path, output_dir: str) -> None:
     import lightning
 
     catalog = load_builtin_packages(ComponentCatalog())
@@ -310,7 +332,7 @@ def test_run_experiment_resumes_from_full_checkpoint(tmp_path: Path) -> None:
     seen_epochs.clear()
     momentum_states.clear()
     resumed_cfg = make_config(tmp_path)
-    resumed_cfg.run.output_dir = tmp_path / "resumed"
+    resumed_cfg.run.output_dir = tmp_path / output_dir
     resumed_cfg.run.resume = first.best_checkpoint
     resumed_cfg.training.optimizer = ComponentConfig(target="SGD", lr=0.05, momentum=0.9)
     resumed_cfg.training.max_epochs = 2
@@ -321,6 +343,7 @@ def test_run_experiment_resumes_from_full_checkpoint(tmp_path: Path) -> None:
     )
     resumed_cfg.callbacks["recorder"] = ComponentConfig(target="recorder")
     resumed = run_experiment(resumed_cfg, catalog=catalog)
+    assert load_config(resumed.run_dir / "config.yaml").training.max_epochs == 2
     assert math.isfinite(resumed.metrics["train/loss"])
     assert seen_epochs == [1]
     assert momentum_states == [True]

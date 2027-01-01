@@ -14,7 +14,7 @@ import torch
 from lightning.pytorch.callbacks import ModelCheckpoint
 from torch import Tensor
 
-from mlfw.config import ExperimentConfig, format_config_yaml
+from mlfw.config import ExperimentConfig, RunConfig, format_config_yaml
 from mlfw.core import (
     ArtifactKind,
     ComponentCatalog,
@@ -53,6 +53,8 @@ from mlfw.training import TrackerLogger, TrainingModule
 
 log = logging.getLogger(__name__)
 
+_RUN_CONFIG_NAME = "config.yaml"
+
 
 def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> RunResult:
     """Run fit and optional test with a complete custom catalog or the process defaults."""
@@ -62,6 +64,8 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
         _require_checkpoint(run.checkpoint)
     if run.resume is not None:
         _validate_resume_checkpoint(run.resume)
+    elif global_rank() == 0 and (run.output_dir / _RUN_CONFIG_NAME).exists():
+        raise _existing_run_error(run)
     try:
         configure_logging(run.log_level, run.output_dir / "run.log")
         lightning.seed_everything(run.seed, workers=True)
@@ -223,6 +227,13 @@ def _load_evaluation_weights(built: BuiltTest, checkpoint_path: Path) -> None:
         apply_state_dict(tasks, state, source=checkpoint_path, root_prefix="tasks.")
 
 
+def _existing_run_error(run: RunConfig) -> ConfigError:
+    return ConfigError(
+        f"Cannot start run '{run.name}' because '{run.output_dir / _RUN_CONFIG_NAME}' already exists. "
+        "Choose a new run.name or run.output_dir, or set run.resume to a full checkpoint to continue training."
+    )
+
+
 def _record_run_start(config: ExperimentConfig, loggers: Sequence[TrackerLogger]) -> None:
     if sys.argv and sys.argv[0]:
         command = shlex.join((Path(sys.argv[0]).name or sys.argv[0], *sys.argv[1:]))
@@ -231,8 +242,13 @@ def _record_run_start(config: ExperimentConfig, loggers: Sequence[TrackerLogger]
         return
     rendered_config = format_config_yaml(config)
     config.run.output_dir.mkdir(parents=True, exist_ok=True)
-    config_path = config.run.output_dir / "config.yaml"
-    config_path.write_text(rendered_config, encoding="utf-8")
+    config_path = config.run.output_dir / _RUN_CONFIG_NAME
+    # Another launch may have saved its config while this one was assembling the experiment.
+    try:
+        with config_path.open("x" if config.run.resume is None else "w", encoding="utf-8") as file:
+            file.write(rendered_config)
+    except FileExistsError as exc:
+        raise _existing_run_error(config.run) from exc
     log_renderable(log, render_config_panel(rendered_config), "Resolved config:")
     for logger in loggers:
         logger.log_artifact(config_path, kind=ArtifactKind.CONFIG)
