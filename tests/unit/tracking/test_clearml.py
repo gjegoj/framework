@@ -111,6 +111,7 @@ def test_rejected_edit_preserves_previous_run_and_closes_both_tasks(tmp_path: Pa
     checkpoint = result.best_checkpoint.read_bytes()
     path = result.run_dir / "config.yaml"
     previous = path.read_bytes()
+    config.run.resume = result.best_checkpoint
     config.tracking = {
         "one": ComponentConfig(target="record"),
         "team": ComponentConfig(target="clearml", project_name="colors", task_name="team"),

@@ -110,9 +110,8 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Why** — With an empty catalog, validation requires arguments such as `torch.optim.SGD`'s `params` even though the pipeline supplies them.
 - **What's needed** — During the configuration review, align CLI and Python validation with assembly. Preserve direct validation with built-ins and keep short names local to the supplied catalog.
 
-### Reusing Run Directories
-- **Why** — A retry can still fail during fitting, including optimizer construction, after writing a new configuration alongside an older checkpoint.
-- **What's needed** — Decide how to distinguish a new run from a resume when the output directory already contains artifacts. Keep each checkpoint associated with the configuration that produced it.
+### Reusing Run Directories (DONE)
+- **Done (2027-01-01)** — New training runs, including warm starts, reject an existing `run.output_dir/config.yaml` before opening the run log. Only an explicit `run.resume` can reuse a saved run. Exclusive config creation also prevents simultaneous launches from overwriting one another's config.
 - **Acceptance case** — Train with SGD at `lr=0.05`, then retry in the same directory with `lr=-0.1`. The failed retry must leave the original checkpoint and its configuration intact.
 
 ## 2026-12-16

@@ -17,6 +17,8 @@ from mlfw.export.deployable import DeployableModel, as_outputs
 class Parity:
     """Numerical agreement between an exported artifact and the source PyTorch graph.
 
+    Non-floating outputs must match exactly; tolerances apply to floating outputs only.
+
     Attributes:
         batches (tuple[int, ...]): Batch sizes tested during verification.
         max_diff (float): Absolute difference at the element with the highest ``allowance_used``.
@@ -78,13 +80,15 @@ def verify_artifact(
         for name, produced, reference in zip(graph.output_names, actual, expected, strict=True):
             if reference.numel() == 0:
                 continue
-            if reference.is_floating_point():
-                ref_vals = reference.double().flatten()
-                gap = (produced.double().flatten() - ref_vals).abs()
-            else:
-                ref_vals = reference.to(torch.int64).flatten()
-                gap = (produced.to(torch.int64).flatten() - ref_vals).abs().double()
-                ref_vals = ref_vals.double()
+            if not reference.is_floating_point():
+                if not torch.equal(produced, reference):
+                    raise ExportError(
+                        f"Verification failed for '{path.name}' output '{name}' at batch size {batch_size}: "
+                        f"{reference.dtype} values must match exactly."
+                    )
+                continue
+            ref_vals = reference.double().flatten()
+            gap = (produced.double().flatten() - ref_vals).abs()
             allowance = exporter.atol + exporter.rtol * ref_vals.abs()
             ratio = torch.where(gap > 0, gap / allowance, torch.zeros_like(gap))
             index = int(ratio.argmax())

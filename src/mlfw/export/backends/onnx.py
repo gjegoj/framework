@@ -120,6 +120,11 @@ class OnnxExporter(Exporter):
         self.generic_names = generic_names
         self._cached_info: tuple[tuple[Path, int, int], dict[str, Any]] | None = None
 
+    def check_runtime(self) -> None:
+        _require_onnx()
+        if self.verify:
+            _require_onnxruntime()
+
     def write(self, graph: DeployableModel, example: tuple[Tensor, ...], path: Path) -> None:
         """Export ``graph`` to ``path`` and verify that the requested ``opset`` was not silently replaced."""
         _require_onnx()

@@ -116,6 +116,15 @@ def build_exporters(config: ExperimentConfig, catalog: ComponentCatalog) -> dict
     return exporters
 
 
+def check_export_runtime(exporters: Mapping[str, Exporter]) -> None:
+    """Check the selected exporters before loading data or building a model."""
+    for name, exporter in exporters.items():
+        try:
+            exporter.check_runtime()
+        except ConfigError as exc:
+            raise ConfigError(f"export.{name}: {exc}") from exc
+
+
 def resolve_task_export(
     task: Task,
     requested: str | None = None,

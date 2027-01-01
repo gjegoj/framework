@@ -58,6 +58,12 @@ def test_cli_train_runs_same_config_and_installed_command_is_available(
     assert "Resolved config:" in run_log
     assert "Final metrics:" not in run_log
 
+    duplicate = CliRunner().invoke(app, ["train", str(config_path), "run.seed=43"])
+    assert duplicate.exit_code == 1, duplicate.output
+    assert "run.output_dir" in duplicate.output
+    assert "run.resume" in duplicate.output
+    assert (config_path.parent / "output" / "run.log").read_text(encoding="utf-8") == run_log
+
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     installed = subprocess.run(["mlfw", "--help"], capture_output=True, text=True, env=env, check=False)

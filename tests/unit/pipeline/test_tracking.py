@@ -11,7 +11,7 @@ import torch
 from torchmetrics import Metric
 
 from mlfw.config import ComponentConfig, ExperimentConfig, HeadConfig, MetricConfig
-from mlfw.core import Category, ComponentCatalog, Curve, ExperimentTracker, FrameworkError, Matrix
+from mlfw.core import Category, ComponentCatalog, ConfigError, Curve, ExperimentTracker, FrameworkError, Matrix
 from mlfw.models import LinearHead
 from mlfw.pipeline import load_builtin_packages, run_experiment
 from unit.pipeline.test_build import make_config
@@ -102,6 +102,7 @@ def test_failed_start_preserves_previous_run(tmp_path: Path) -> None:
     checkpoint = previous.best_checkpoint.read_bytes()
     path = previous.run_dir / "config.yaml"
     original = path.read_bytes()
+    config.run.resume = previous.best_checkpoint
     config.training.optimizer = ComponentConfig(target="SGD", lr=0.1)
     first, second, last = RecordingTracker(), RecordingTracker(), RecordingTracker()
     _track(config, catalog, first=first, team=second, last=last)
@@ -116,6 +117,23 @@ def test_failed_start_preserves_previous_run(tmp_path: Path) -> None:
     assert last.configs == last.finishes == []
     assert path.read_bytes() == original
     assert previous.best_checkpoint.read_bytes() == checkpoint
+
+
+def test_another_run_saves_its_config_during_startup(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    catalog = load_builtin_packages(ComponentCatalog())
+    tracker = RecordingTracker()
+    _track(config, catalog, team=tracker)
+    path = config.run.output_dir / "config.yaml"
+    with (
+        patch.object(tracker, "start", side_effect=lambda _: path.write_text("other run")),
+        patch.object(lightning.Trainer, "fit") as fit,
+        pytest.raises(ConfigError, match="already exists"),
+    ):
+        run_experiment(config, catalog=catalog)
+    fit.assert_not_called()
+    assert path.read_text() == "other run"
+    assert tracker.finishes == [True]
 
 
 def _regression_run(tmp_path: Path, catalog: ComponentCatalog) -> ExperimentConfig:

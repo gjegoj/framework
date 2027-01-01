@@ -44,15 +44,20 @@ def _require_tensorrt() -> Any:
     return tensorrt
 
 
-def _convert_to_fp16(path: Path) -> None:
-    """TensorRT 11 infers precision from the graph. Keep the public input and output types unchanged."""
+def _require_fp16_conversion() -> tuple[Any, Any]:
     try:
         import onnx
         from onnxruntime.transformers.onnx_model import OnnxModel
     except ImportError as exc:
         raise ConfigError("Install 'mlfw[tensorrt]' with ONNX Runtime for FP16 conversion.") from exc
 
-    model = OnnxModel(onnx.load(path))
+    return onnx, OnnxModel
+
+
+def _convert_to_fp16(path: Path) -> None:
+    """TensorRT 11 infers precision from the graph. Keep the public input and output types unchanged."""
+    onnx, onnx_model = _require_fp16_conversion()
+    model = onnx_model(onnx.load(path))
     model.convert_float_to_float16(use_symbolic_shape_infer=False, keep_io_types=True)
     model.save_model_to_file(str(path))
 
@@ -111,6 +116,12 @@ class TensorRtExporter(Exporter):
 
     def _default_tolerances(self) -> tuple[float, float]:
         return (1e-2, 1e-2) if self.precision == "fp16" else super()._default_tolerances()
+
+    def check_runtime(self) -> None:
+        _require_tensorrt()
+        self._onnx.check_runtime()
+        if self.precision == "fp16":
+            _require_fp16_conversion()
 
     def verify_batches(self, written_batch: int) -> tuple[int, ...]:
         return tuple(sorted({self.min_batch, self.opt_batch, self.max_batch}))
