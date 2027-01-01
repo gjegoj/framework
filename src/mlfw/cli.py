@@ -15,8 +15,17 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
-from mlfw.config import ExperimentConfig, TaskConfig, format_config_yaml, inspect_callable, load_config
+from mlfw.config import (
+    ExperimentConfig,
+    TaskConfig,
+    format_config_yaml,
+    format_hpo_yaml,
+    inspect_callable,
+    load_config,
+    load_hpo_config,
+)
 from mlfw.core import Category, ComponentCatalog, FrameworkError, RegistryError
+from mlfw.hpo import HpoResult, run_hpo, validate_hpo
 from mlfw.pipeline import (
     FRAMEWORK_KWARGS,
     Palette,
@@ -134,6 +143,39 @@ def _render_metrics_table(metrics: Mapping[str, float]) -> Table:
     return table
 
 
+def _render_hpo_table(result: HpoResult) -> Table:
+    """Build a compact Rich summary table for a completed HPO study.
+
+    Args:
+        result (HpoResult): Summary returned by :func:`mlfw.hpo.run_hpo`.
+
+    Returns:
+        Rich table displaying study paths, best trial details, trial counts, and ClearML summary ID.
+    """
+    table = Table(title="HPO Summary", border_style=Palette.MUTED)
+    table.add_column("Field", style=Palette.ACCENT)
+    table.add_column("Value", style=Palette.SUCCESS, overflow="fold")
+
+    best_trial = "-" if result.best_trial_number is None else str(result.best_trial_number)
+    best_value = "-" if result.best_value is None else f"{result.best_value:.6f}"
+    best_config = "-" if result.best_config_path is None else str(result.best_config_path)
+    trials_summary = (
+        f"{result.counts.get('complete', 0)} complete / "
+        f"{result.counts.get('pruned', 0)} pruned / "
+        f"{result.counts.get('failed', 0)} failed"
+    )
+
+    table.add_row("Study dir", Text(str(result.study_dir)))
+    table.add_row("Best trial", Text(best_trial))
+    table.add_row("Best value", Text(best_value))
+    table.add_row("Trials", Text(trials_summary))
+    table.add_row("best_config.yaml", Text(best_config))
+    table.add_row("trials.csv", Text(str(result.trials_csv)))
+    if result.summary_task_id is not None:
+        table.add_row("ClearML summary", Text(result.summary_task_id))
+    return table
+
+
 def _write_schema(output: Path | None) -> None:
     payload = json.dumps(ExperimentConfig.model_json_schema(), indent=2, ensure_ascii=False)
     if output is not None:
@@ -142,6 +184,31 @@ def _write_schema(output: Path | None) -> None:
         get_console().print(f"[{Palette.SUCCESS}]JSON schema written to {output}[/{Palette.SUCCESS}]")
         return
     typer.echo(payload)
+
+
+def _register_hpo_command(cli: typer.Typer, catalog: ComponentCatalog | None) -> None:
+    @cli.command()
+    def hpo(
+        config: Annotated[Path, typer.Argument(help="Path to HPO YAML configuration.")],
+        validate_only: Annotated[
+            bool,
+            typer.Option("--validate-only", help="Validate HPO config and search branches without running trials."),
+        ] = False,
+        overrides: Annotated[list[str] | None, typer.Argument(help="Dotlist overrides.")] = None,
+    ) -> None:
+        """Run or validate an Optuna hyperparameter optimization study."""
+        console = get_console()
+        with _exit_on_error(console):
+            hpo_config = load_hpo_config(config, overrides=overrides)
+            if validate_only:
+                validate_hpo(hpo_config, catalog=catalog)
+                console.print(
+                    f"[{Palette.SUCCESS}]HPO configuration and search branches are valid.[/{Palette.SUCCESS}]"
+                )
+                console.print(render_config_panel(format_hpo_yaml(hpo_config)))
+                return
+            result = run_hpo(hpo_config, catalog=catalog)
+            console.print(_render_hpo_table(result))
 
 
 def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
@@ -242,6 +309,8 @@ def create_app(catalog: ComponentCatalog | None = None) -> typer.Typer:
                 catalog=catalog,
             )
             console.print(render_export_table(manifest))
+
+    _register_hpo_command(cli, catalog)
 
     return cli
 

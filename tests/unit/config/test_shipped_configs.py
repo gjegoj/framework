@@ -7,11 +7,14 @@ from pathlib import Path
 import pytest
 import yaml
 
-from mlfw.config import ExperimentConfig, format_config_yaml, load_config
+from mlfw.config import ExperimentConfig, format_config_yaml, load_config, load_hpo_config
+from mlfw.hpo import validate_hpo
 from mlfw.pipeline import validate_experiment
 
 CONFIGS_ROOT = Path(__file__).resolve().parents[3] / "configs"
-SHIPPED_CONFIGS = sorted(CONFIGS_ROOT.rglob("*.yaml"), key=lambda path: path.relative_to(CONFIGS_ROOT).as_posix())
+_ALL_CONFIGS = sorted(CONFIGS_ROOT.rglob("*.yaml"), key=lambda path: path.relative_to(CONFIGS_ROOT).as_posix())
+HPO_CONFIGS = [path for path in _ALL_CONFIGS if path.relative_to(CONFIGS_ROOT).parts[0] == "hpo"]
+SHIPPED_CONFIGS = [path for path in _ALL_CONFIGS if path.relative_to(CONFIGS_ROOT).parts[0] != "hpo"]
 CANONICAL_TOP_LEVEL_KEYS: tuple[str, ...] = (
     "extends",
     "vars",
@@ -33,6 +36,7 @@ def test_shipped_configs_cover_root_tasks_and_recipes() -> None:
     assert any(len(path.parts) == 1 for path in rel_paths)
     assert any(path.parts[0] == "tasks" for path in rel_paths)
     assert any(path.parts[0] == "recipes" for path in rel_paths)
+    assert HPO_CONFIGS, "Expected at least one shipped HPO config under configs/hpo/."
 
 
 def test_experiment_config_and_formatted_yaml_follow_canonical_key_order() -> None:
@@ -58,3 +62,12 @@ def test_shipped_config_validates_and_orders_keys(config_path: Path) -> None:
         f"{config_path.name} top-level keys {list(raw)} do not match canonical order {list(CANONICAL_TOP_LEVEL_KEYS)}"
     )
     validate_experiment(load_config(config_path))
+
+
+@pytest.mark.parametrize(
+    "config_path",
+    HPO_CONFIGS,
+    ids=[path.relative_to(CONFIGS_ROOT).as_posix() for path in HPO_CONFIGS],
+)
+def test_shipped_hpo_config_validates(config_path: Path) -> None:
+    validate_hpo(load_hpo_config(config_path))

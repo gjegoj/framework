@@ -1519,3 +1519,23 @@ def test_evaluate_checkpoint_reads_weighted_task_checkpoint_once(
     metrics = evaluate_checkpoint(cfg, checkpoint=trained.best_checkpoint).metrics
     assert load_calls == 1
     assert metrics["test/loss"] == pytest.approx(trained.metrics["test/loss"], abs=1e-6)
+
+
+def test_run_experiment_attaches_extra_callbacks(tmp_path: Path) -> None:
+    import lightning
+    from lightning.pytorch.callbacks import Callback
+
+    events: list[str] = []
+
+    class RecordingCallback(Callback):
+        def on_fit_start(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule) -> None:
+            del trainer, pl_module
+            events.append("fit_start")
+
+        def on_fit_end(self, trainer: lightning.Trainer, pl_module: lightning.LightningModule) -> None:
+            del trainer, pl_module
+            events.append("fit_end")
+
+    config = make_config(tmp_path)
+    run_experiment(config, extra_callbacks=[RecordingCallback()])
+    assert events == ["fit_start", "fit_end"]

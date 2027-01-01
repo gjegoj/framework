@@ -11,7 +11,7 @@ from pathlib import Path
 
 import lightning
 import torch
-from lightning.pytorch.callbacks import ModelCheckpoint
+from lightning.pytorch.callbacks import Callback, ModelCheckpoint
 from torch import Tensor
 
 from mlfw.config import ExperimentConfig, RunConfig, format_config_yaml
@@ -56,8 +56,19 @@ log = logging.getLogger(__name__)
 _RUN_CONFIG_NAME = "config.yaml"
 
 
-def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None = None) -> RunResult:
-    """Run fit and optional test with a complete custom catalog or the process defaults."""
+def run_experiment(
+    config: ExperimentConfig,
+    *,
+    catalog: ComponentCatalog | None = None,
+    extra_callbacks: Sequence[Callback] = (),
+) -> RunResult:
+    """Run fit and optional test with a complete custom catalog or the process defaults.
+
+    Args:
+        config (ExperimentConfig): Validated experiment configuration.
+        catalog (ComponentCatalog | None): Optional component catalog; defaults to process builtins.
+        extra_callbacks (Sequence[Callback]): Additional Lightning callbacks attached to the trainer.
+    """
     catalog = validate_experiment(config, catalog=catalog)
     run = config.run
     if run.checkpoint is not None:
@@ -76,7 +87,7 @@ def run_experiment(config: ExperimentConfig, *, catalog: ComponentCatalog | None
         with trainer_session(
             config,
             built,
-            callbacks=built.callbacks,
+            callbacks=[*built.callbacks, *extra_callbacks],
             profiler=built.profiler,
         ) as (trainer, loggers):
             _record_run_start(config, loggers)

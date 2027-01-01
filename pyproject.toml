@@ -41,11 +41,14 @@ clearml = [
 peft = [
     "peft>=0.22.0",
 ]
+hpo = [
+    "optuna>=5.0.0",
+]
 export = [
     "mlfw[onnx,mnn]",
 ]
 all = [
-    "mlfw[onnx,mnn,clearml,peft]",
+    "mlfw[onnx,mnn,clearml,peft,hpo]",
 ]
 
 [project.scripts]
@@ -119,3 +122,5 @@ no_implicit_optional = true
 [tool.typos.default.extend-words]
 # Noise-contrastive estimation (InfoNCE)
 nce = "nce"
+# Tree-structured Parzen Estimator (Optuna TPESampler)
+tpe = "tpe"

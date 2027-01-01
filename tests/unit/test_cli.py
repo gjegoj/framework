@@ -562,3 +562,100 @@ training:
     assert "0.8500" in res.output
     assert "test/y/acc" in res.output
     assert "test/source/" not in res.output
+
+
+def test_cli_hpo_validate_only_and_summary_table(
+    isolated_cli: typer.Typer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mlfw.hpo import HpoResult
+
+    base_path = tmp_path / "base.yaml"
+    base_path.write_text("run: { name: base }\n", encoding="utf-8")
+    hpo_path = tmp_path / "hpo.yaml"
+    hpo_path.write_text(
+        f"""
+name: demo-study
+base_config: {base_path.name}
+objective:
+  metric: val/loss
+  direction: minimize
+n_trials: 5
+search_space:
+  training.optimizer.lr:
+    type: float
+    low: 1.0e-4
+    high: 1.0e-2
+    log: true
+""",
+        encoding="utf-8",
+    )
+
+    calls: list[tuple[str, object]] = []
+
+    def fake_validate(config: object, *, catalog: object = None) -> None:
+        del catalog
+        calls.append(("validate", config))
+
+    study_dir = tmp_path / "study"
+    best_config_path = study_dir / "best_config.yaml"
+    trials_csv = study_dir / "trials.csv"
+    summary_result = HpoResult(
+        study_dir=study_dir,
+        study_db=study_dir / "study.db",
+        trials_csv=trials_csv,
+        best_config_path=best_config_path,
+        best_trial_number=3,
+        best_value=0.912345,
+        counts={"complete": 4, "pruned": 1, "failed": 2},
+        trials=[],
+        summary_task_id="clearml-sum-42",
+    )
+
+    def fake_run(config: object, *, catalog: object = None) -> HpoResult:
+        del catalog
+        calls.append(("run", config))
+        return summary_result
+
+    monkeypatch.setattr("mlfw.cli.validate_hpo", fake_validate)
+    monkeypatch.setattr("mlfw.cli.run_hpo", fake_run)
+
+    res_validate = runner.invoke(
+        isolated_cli,
+        ["hpo", str(hpo_path), "--validate-only"],
+        env={"COLUMNS": "240"},
+    )
+    assert res_validate.exit_code == 0, res_validate.output
+    assert [name for name, _ in calls] == ["validate"]
+    assert "valid" in res_validate.output.lower()
+    assert "demo-study" in res_validate.output
+
+    calls.clear()
+    res_run = runner.invoke(isolated_cli, ["hpo", str(hpo_path)], env={"COLUMNS": "240"})
+    assert res_run.exit_code == 0, res_run.output
+    assert [name for name, _ in calls] == ["run"]
+    assert "3" in res_run.output
+    assert "0.912345" in res_run.output
+    assert "4 complete" in res_run.output
+    assert "1 pruned" in res_run.output
+    assert "2 failed" in res_run.output
+    assert str(best_config_path) in res_run.output
+    assert str(trials_csv) in res_run.output
+    assert "clearml-sum-42" in res_run.output
+
+    no_summary_result = HpoResult(
+        study_dir=study_dir,
+        study_db=study_dir / "study.db",
+        trials_csv=trials_csv,
+        best_config_path=best_config_path,
+        best_trial_number=3,
+        best_value=0.912345,
+        counts={"complete": 4, "pruned": 1, "failed": 2},
+        trials=[],
+        summary_task_id=None,
+    )
+    monkeypatch.setattr("mlfw.cli.run_hpo", lambda config, *, catalog=None: no_summary_result)
+    res_no_summary = runner.invoke(isolated_cli, ["hpo", str(hpo_path)], env={"COLUMNS": "240"})
+    assert res_no_summary.exit_code == 0, res_no_summary.output
+    assert "ClearML summary" not in res_no_summary.output

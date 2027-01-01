@@ -38,7 +38,8 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
         "tracking",
         "export",
     },
-    "cli": {"core", "config", "pipeline"},
+    "hpo": {"core", "config", "pipeline", "tracking"},
+    "cli": {"core", "config", "pipeline", "hpo"},
     "api": {"core", "config", "pipeline"},
 }
 
@@ -61,7 +62,8 @@ THIRD_PARTY_QUARANTINE: dict[str, set[str]] = {
     "pandas": {"data"},
     "sklearn": {"data"},
     "cv2": {"data"},
-    "lightning": {"training", "callbacks", "pipeline"},
+    "lightning": {"training", "callbacks", "pipeline", "hpo"},
+    "optuna": {"hpo"},
     "onnx": {"export"},
     "onnxruntime": {"export"},
     "onnxscript": {"export"},

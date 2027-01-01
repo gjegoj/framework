@@ -603,3 +603,712 @@ def test_clearml_log_summary_skips_non_finite_and_isolates_errors(
     assert "single value denied" in caplog.text
     assert pl_logger.error is None
     tracker.finish(failed=False)
+
+
+def test_clearml_last_task_id_extra_params_and_mark_aborted(sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLTracker
+
+    tracker = ClearMLTracker("colors", "trial-1")
+    assert tracker.last_task_id is None
+    with pytest.raises(FrameworkError, match="Start the ClearML tracker"):
+        tracker.log_extra_params("hpo", {"lr": 0.001})
+
+    task = sdk.init.return_value
+    tracker.start({"training": {"epochs": 2}})
+    assert tracker.last_task_id == "task-id"
+
+    with pytest.raises(ConfigError, match="section"):
+        tracker.log_extra_params("   ", {"lr": 0.001})
+
+    task.set_parameters_as_dict.reset_mock()
+    tracker.log_extra_params("hpo", {"lr": 0.001, "variant": "adamw"})
+    task.set_parameters_as_dict.assert_called_once_with({"hpo": {"lr": 0.001, "variant": "adamw"}})
+
+    tracker.finish(failed=False)
+    assert tracker.last_task_id == "task-id"
+    task.mark_completed.assert_called_once_with(ignore_errors=False)
+
+    # Aborted task logs tag, flushes, marks stopped (not completed/failed), and closes.
+    sdk.reset_mock()
+    sdk.current_task.return_value = None
+    sdk.is_offline.return_value = False
+    aborted_task = sdk.init.return_value
+    aborted_task.id = "task-id-2"
+    aborted_task.get_parameters.return_value = {"training/epochs": "2"}
+    sdk.get_task.return_value.get_parameters.return_value = {"training/epochs": "2"}
+
+    tracker.start({"training": {"epochs": 2}})
+    assert tracker.last_task_id == "task-id-2"
+    tracker.mark_aborted("pruned_at_epoch_2", tag="pruned")
+    tracker.finish(failed=False)
+    assert aborted_task.method_calls[-4:] == [
+        call.add_tags(["pruned"]),
+        call.flush(wait_for_uploads=True),
+        call.close(),
+        call.mark_stopped(force=True, status_message="pruned_at_epoch_2"),
+    ]
+    aborted_task.mark_completed.assert_not_called()
+    aborted_task.mark_failed.assert_not_called()
+    assert tracker.last_task_id == "task-id-2"
+
+    # A second start resets aborted state so finish(failed=False) calls mark_completed.
+    sdk.reset_mock()
+    sdk.current_task.return_value = None
+    sdk.is_offline.return_value = False
+    third_task = sdk.init.return_value
+    third_task.id = "task-id-3"
+    third_task.get_parameters.return_value = {"training/epochs": "2"}
+    sdk.get_task.return_value.get_parameters.return_value = {"training/epochs": "2"}
+
+    tracker.start({"training": {"epochs": 2}})
+    tracker.finish(failed=False)
+    third_task.add_tags.assert_not_called()
+    third_task.mark_stopped.assert_not_called()
+    third_task.mark_completed.assert_called_once_with(ignore_errors=False)
+    third_task.close.assert_called_once()
+
+
+def test_clearml_closes_task_on_keyboard_interrupt_and_runtime_error(sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLTracker
+
+    for exc in (RuntimeError("CUDA out of memory"), KeyboardInterrupt()):
+        sdk.reset_mock()
+        sdk.current_task.return_value = None
+        sdk.is_offline.return_value = False
+        task = sdk.init.return_value
+        task.id = "failing-task"
+        task.get_parameters.return_value = {"a": "1"}
+        sdk.get_task.return_value.get_parameters.return_value = {"a": "1"}
+        tracker = ClearMLTracker("colors", "fail-trial")
+        tracker.start({"a": 1})
+        with pytest.raises(type(exc)):
+            try:
+                raise exc
+            finally:
+                tracker.finish(failed=True)
+        task.flush.assert_called_once_with(wait_for_uploads=True)
+        task.mark_failed.assert_called_once_with(ignore_errors=False)
+        task.close.assert_called_once()
+        assert tracker.last_task_id == "failing-task"
+
+
+def test_clearml_hpo_summary_legacy_symbols_removed() -> None:
+    from mlfw import tracking
+    from mlfw.tracking import clearml as clearml_mod
+
+    assert not hasattr(tracking, "publish_clearml_hpo_summary")
+    assert not hasattr(clearml_mod, "publish_clearml_hpo_summary")
+    assert not hasattr(clearml_mod, "_report_hpo_plots")
+    assert not hasattr(clearml_mod, "_report_hpo_values_and_files")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"project_name": " "},
+        {"study_name": ""},
+        {"metric": "  "},
+        {"direction": ""},
+        {"output_uri": "   "},
+        {"output_uri": 123},
+    ],
+)
+def test_clearml_hpo_summary_validates_inputs(kwargs: dict[str, Any]) -> None:
+    from mlfw.tracking import ClearMLHpoSummary
+
+    base: dict[str, Any] = {
+        "project_name": "colors",
+        "study_name": "sweep-1",
+        "metric": "val/acc",
+        "direction": "maximize",
+        "hpo_meta": {"sampler": "tpe"},
+    }
+    base.update(kwargs)
+    with pytest.raises(ConfigError):
+        ClearMLHpoSummary(**base)
+
+
+def test_clearml_hpo_summary_open_create_update_and_finish_completed(tmp_path: Path, sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLHpoSnapshot, ClearMLHpoSummary
+
+    sdk.TaskTypes.optimizer = "optimizer"
+    created_task = sdk.create.return_value
+    created_task.id = "summary-task-id"
+    created_task.output_uri = None
+    created_task.get_parameters.return_value = {
+        "hpo/study_name": "sweep-1",
+        "hpo/metric": "val/acc",
+        "hpo/direction": "maximize",
+        "General/seed": "42",
+    }
+    created_task.upload_artifact.return_value = True
+    logger = created_task.get_logger.return_value
+
+    best_cfg = tmp_path / "best_config.yaml"
+    best_cfg.write_text("training:\n  optimizer:\n    lr: 0.001\n", encoding="utf-8")
+    trials_csv = tmp_path / "trials.csv"
+    trials_csv.write_text("number,state,value\n0,COMPLETE,0.5\n1,COMPLETE,0.8\n", encoding="utf-8")
+
+    summary = ClearMLHpoSummary(
+        project_name="colors",
+        study_name="sweep-1",
+        metric="val/acc",
+        direction="maximize",
+        hpo_meta={
+            "study_name": "ignored",
+            "metric": "ignored",
+            "direction": "ignored",
+            "sampler": "tpe",
+            "n_trials": 3,
+        },
+        output_uri="s3://bucket/hpo",
+    )
+    assert summary.is_offline is False
+    assert summary.task_id is None
+
+    task_id = summary.open()
+    assert task_id == "summary-task-id"
+    assert summary.task_id == "summary-task-id"
+    assert summary.is_offline is False
+    sdk.create.assert_called_once_with(
+        project_name="colors",
+        task_name="sweep-1-summary",
+        task_type="optimizer",
+        detect_repository=False,
+        add_task_init_call=False,
+        packages=False,
+    )
+    assert created_task.output_uri == "s3://bucket/hpo"
+    created_task.add_tags.assert_called_once_with(["hpo", "study:sweep-1", "summary"])
+    expected_hpo = {
+        "study_name": "sweep-1",
+        "metric": "val/acc",
+        "direction": "maximize",
+        "sampler": "tpe",
+        "n_trials": 3,
+    }
+    created_task.set_parameters_as_dict.assert_called_once_with({"hpo": expected_hpo})
+    created_task.mark_started.assert_called_once_with(force=True)
+    sdk.init.assert_not_called()
+
+    snapshot = ClearMLHpoSnapshot(
+        trials_table=(
+            ("number", "state", "value"),
+            (0, "COMPLETE", 0.5),
+            (1, "COMPLETE", 0.8),
+        ),
+        objective_history=[(0, 0.5, 0.5), (1, 0.8, 0.8)],
+        best_params={"training.optimizer": "sgd", "training.optimizer.momentum": 0.9},
+        best_objective=0.8,
+        best_trial_number=1,
+        counts={"complete": 2, "pruned": 1, "failed": 0},
+        param_importances={"lr": 0.8, "bad": float("nan"), "bs": 0.2},
+        best_config_path=best_cfg,
+        trials_csv_path=trials_csv,
+    )
+    summary.update(snapshot)
+
+    assert logger.report_scalar.call_args_list == [
+        call(title="objective", series="trial", value=0.5, iteration=0),
+        call(title="objective", series="best", value=0.5, iteration=0),
+        call(title="objective", series="trial", value=0.8, iteration=1),
+        call(title="objective", series="best", value=0.8, iteration=1),
+    ]
+    table_kwargs = logger.report_table.call_args.kwargs
+    assert table_kwargs["title"] == "trials"
+    assert table_kwargs["series"] == "summary"
+    assert table_kwargs["iteration"] == 0
+    assert table_kwargs["table_plot"] == [
+        ["number", "state", "value"],
+        [0, "COMPLETE", 0.5],
+        [1, "COMPLETE", 0.8],
+    ]
+    assert all(isinstance(row, list) for row in table_kwargs["table_plot"])
+    logger.report_histogram.assert_called_once_with(
+        title="param_importance",
+        series="importance",
+        iteration=0,
+        values=[0.8, 0.2],
+        xlabels=["lr", "bs"],
+        xaxis="Parameter",
+        yaxis="Importance",
+    )
+    assert logger.report_single_value.call_args_list == [
+        call(name="best_objective", value=0.8),
+        call(name="best_trial", value=1),
+        call(name="n_complete", value=2),
+        call(name="n_pruned", value=1),
+        call(name="n_failed", value=0),
+    ]
+    created_task.set_parameters.assert_called_once_with(
+        {
+            "General/seed": "42",
+            "hpo/study_name": "sweep-1",
+            "hpo/metric": "val/acc",
+            "hpo/direction": "maximize",
+            "hpo/sampler": "tpe",
+            "hpo/n_trials": 3,
+            "best/training.optimizer": "sgd",
+            "best/training.optimizer.momentum": 0.9,
+        }
+    )
+    assert created_task.connect_configuration.call_args_list == [
+        call(trials_csv, name="trials.csv"),
+        call(best_cfg, name="best_config.yaml"),
+    ]
+    assert created_task.upload_artifact.call_args_list == [
+        call(name="trials.csv", artifact_object=trials_csv, wait_on_upload=True),
+        call(name="best_config.yaml", artifact_object=best_cfg, wait_on_upload=True),
+    ]
+    created_task.flush.assert_called_once_with(wait_for_uploads=True)
+
+    created_task.method_calls.clear()
+    assert summary.finish() == "summary-task-id"
+    assert summary.finish() == "summary-task-id"
+    assert created_task.method_calls == [
+        call.flush(wait_for_uploads=True),
+        call.close(),
+        call.mark_completed(ignore_errors=False),
+    ]
+
+
+def test_clearml_hpo_summary_replaces_best_params_on_choice_branch_switch(tmp_path: Path, sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLHpoSnapshot, ClearMLHpoSummary
+
+    sdk.TaskTypes.optimizer = "optimizer"
+    task = sdk.create.return_value
+    task.id = "switch-task"
+    task.upload_artifact.return_value = True
+
+    stored_params: dict[str, Any] = {"General/note": "keep-me"}
+    task.get_parameters.side_effect = lambda: dict(stored_params)
+
+    def _replace_params(new_params: dict[str, Any]) -> None:
+        stored_params.clear()
+        stored_params.update(new_params)
+
+    task.set_parameters.side_effect = _replace_params
+
+    best_cfg = tmp_path / "best_config.yaml"
+    best_cfg.write_text("lr: 0.001\n", encoding="utf-8")
+    trials_csv = tmp_path / "trials.csv"
+    trials_csv.write_text("number,value\n0,0.5\n", encoding="utf-8")
+
+    summary = ClearMLHpoSummary(
+        project_name="colors",
+        study_name="sweep-switch",
+        metric="val/loss",
+        direction="minimize",
+        hpo_meta={"sampler": "tpe", "nested": {"tags": ["a", "b"], "empty": {}, "opt": None}},
+    )
+    summary.open()
+    summary.update(
+        ClearMLHpoSnapshot(
+            trials_table=[],
+            objective_history=[(0, 0.5, 0.5)],
+            best_params={
+                "training.optimizer": "sgd",
+                "training.optimizer.momentum": 0.9,
+                "nested": {"alpha": 0.1, "off": None},
+            },
+            best_objective=0.5,
+            best_trial_number=0,
+            counts={"complete": 1, "pruned": 0, "failed": 0},
+            best_config_path=best_cfg,
+            trials_csv_path=trials_csv,
+        )
+    )
+    assert stored_params["best/training.optimizer"] == "sgd"
+    assert stored_params["best/training.optimizer.momentum"] == 0.9
+    assert stored_params["best/nested/alpha"] == 0.1
+    assert stored_params["best/nested/off"] == ""
+    assert stored_params["General/note"] == "keep-me"
+    assert stored_params["hpo/nested/tags"] == '["a", "b"]'
+    assert stored_params["hpo/nested/empty"] == "{}"
+    assert stored_params["hpo/nested/opt"] == ""
+
+    # Choice branch switches from sgd to adamw: momentum must disappear; trials.csv re-uploads; best_config skips.
+    task.connect_configuration.reset_mock()
+    task.upload_artifact.reset_mock()
+    summary.update(
+        ClearMLHpoSnapshot(
+            trials_table=[],
+            objective_history=[(0, 0.5, 0.5), (1, 0.4, 0.4)],
+            best_params={"training.optimizer": "adamw", "training.optimizer.weight_decay": 0.01},
+            best_objective=0.4,
+            best_trial_number=0,
+            counts={"complete": 2, "pruned": 0, "failed": 0},
+            best_config_path=best_cfg,
+            trials_csv_path=trials_csv,
+        )
+    )
+    assert "best/training.optimizer.momentum" not in stored_params
+    assert "best/nested/alpha" not in stored_params
+    assert stored_params["best/training.optimizer"] == "adamw"
+    assert stored_params["best/training.optimizer.weight_decay"] == 0.01
+    assert stored_params["General/note"] == "keep-me"
+    assert stored_params["hpo/study_name"] == "sweep-switch"
+    assert task.upload_artifact.call_args_list == [
+        call(name="trials.csv", artifact_object=trials_csv, wait_on_upload=True),
+    ]
+
+    # When best_trial_number changes, best_config.yaml uploads again.
+    task.upload_artifact.reset_mock()
+    summary.update(
+        ClearMLHpoSnapshot(
+            trials_table=[],
+            objective_history=[(0, 0.5, 0.5), (1, 0.4, 0.4)],
+            best_params={"training.optimizer": "adamw"},
+            best_objective=0.4,
+            best_trial_number=1,
+            counts={"complete": 2, "pruned": 0, "failed": 0},
+            best_config_path=best_cfg,
+            trials_csv_path=trials_csv,
+        )
+    )
+    assert task.upload_artifact.call_args_list == [
+        call(name="trials.csv", artifact_object=trials_csv, wait_on_upload=True),
+        call(name="best_config.yaml", artifact_object=best_cfg, wait_on_upload=True),
+    ]
+
+
+def test_clearml_hpo_summary_flush_failure_does_not_advance_cursors(tmp_path: Path, sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLHpoSnapshot, ClearMLHpoSummary
+
+    sdk.TaskTypes.optimizer = "optimizer"
+    task = sdk.create.return_value
+    task.id = "retry-task"
+    task.get_parameters.return_value = {}
+    task.upload_artifact.return_value = True
+    logger = task.get_logger.return_value
+
+    best_cfg = tmp_path / "best_config.yaml"
+    best_cfg.write_text("lr: 0.001\n", encoding="utf-8")
+
+    summary = ClearMLHpoSummary(
+        project_name="colors",
+        study_name="sweep-retry",
+        metric="val/loss",
+        direction="minimize",
+        hpo_meta={},
+    )
+    summary.open()
+
+    snap = ClearMLHpoSnapshot(
+        trials_table=[],
+        objective_history=[(0, 0.5, 0.5), (1, 0.4, 0.4)],
+        best_params={"lr": 0.001},
+        best_objective=0.4,
+        best_trial_number=1,
+        counts={"complete": 2, "pruned": 0, "failed": 0},
+        best_config_path=best_cfg,
+    )
+
+    task.flush.side_effect = RuntimeError("transient network error")
+    with pytest.raises(RuntimeError, match="transient network error"):
+        summary.update(snap)
+
+    # Second update after flush recovers must re-report trials 0 & 1 and re-upload best_config.yaml.
+    logger.report_scalar.reset_mock()
+    task.upload_artifact.reset_mock()
+    task.flush.side_effect = None
+    summary.update(snap)
+
+    assert logger.report_scalar.call_args_list == [
+        call(title="objective", series="trial", value=0.5, iteration=0),
+        call(title="objective", series="best", value=0.5, iteration=0),
+        call(title="objective", series="trial", value=0.4, iteration=1),
+        call(title="objective", series="best", value=0.4, iteration=1),
+    ]
+    assert task.upload_artifact.call_args_list == [
+        call(name="best_config.yaml", artifact_object=best_cfg, wait_on_upload=True),
+    ]
+
+    # Third update with same history skips already-committed trials and best_config.yaml.
+    logger.report_scalar.reset_mock()
+    task.upload_artifact.reset_mock()
+    summary.update(snap)
+    logger.report_scalar.assert_not_called()
+    task.upload_artifact.assert_not_called()
+
+
+def test_clearml_hpo_summary_reuses_existing_task_and_skips_reported_trials(sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLHpoSnapshot, ClearMLHpoSummary
+
+    sdk.TaskTypes.optimizer = "optimizer"
+    existing = sdk.get_task.return_value
+    existing.id = "existing-id"
+    existing.get_archived.return_value = False
+    existing.get_reported_scalars.return_value = {"objective": {"trial": {"x": [0.0, 1.0]}}}
+    existing.get_parameters.return_value = {}
+    existing.upload_artifact.return_value = True
+    logger = existing.get_logger.return_value
+
+    summary = ClearMLHpoSummary(
+        project_name="colors",
+        study_name="sweep-resume",
+        metric="val/loss",
+        direction="minimize",
+        hpo_meta={},
+    )
+    assert summary.open(existing_task_id="existing-id") == "existing-id"
+    sdk.create.assert_not_called()
+    existing.mark_started.assert_called_once_with(force=True)
+
+    summary.update(
+        ClearMLHpoSnapshot(
+            trials_table=[],
+            objective_history=[(0, 0.5, 0.5), (1, 0.4, 0.4), (2, 0.3, 0.3)],
+            best_params={"lr": 0.001},
+            best_objective=0.3,
+            best_trial_number=2,
+            counts={"complete": 3, "pruned": 0, "failed": 0},
+        )
+    )
+    assert logger.report_scalar.call_args_list == [
+        call(title="objective", series="trial", value=0.3, iteration=2),
+        call(title="objective", series="best", value=0.3, iteration=2),
+    ]
+
+
+def test_clearml_hpo_summary_falls_back_on_archived_or_missing_task(
+    sdk: Mock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from mlfw.tracking import ClearMLHpoSnapshot, ClearMLHpoSummary
+
+    sdk.TaskTypes.optimizer = "optimizer"
+    archived = Mock(id="old-archived")
+    archived.get_archived.return_value = True
+
+    created = sdk.create.return_value
+    created.id = "fresh-id"
+    created.get_parameters.return_value = {}
+    created.upload_artifact.return_value = True
+
+    summary = ClearMLHpoSummary(
+        project_name="colors",
+        study_name="sweep-fallback",
+        metric="val/loss",
+        direction="minimize",
+        hpo_meta={},
+    )
+
+    # Case 1: archived task triggers warning + fallback Task.create + reset _reported_trials.
+    sdk.get_task.return_value = archived
+    with caplog.at_level("WARNING", logger="mlfw.tracking.clearml"):
+        assert summary.open(existing_task_id="old-archived") == "fresh-id"
+    assert "old-archived" in caplog.text
+    assert "archived" in caplog.text
+    sdk.create.assert_called_once()
+    summary.update(
+        ClearMLHpoSnapshot(
+            trials_table=[],
+            objective_history=[(0, 0.9, 0.9)],
+            best_params=None,
+            best_objective=0.9,
+            best_trial_number=0,
+            counts={"complete": 1, "pruned": 0, "failed": 0},
+        )
+    )
+    assert created.get_logger.return_value.report_scalar.call_args_list == [
+        call(title="objective", series="trial", value=0.9, iteration=0),
+        call(title="objective", series="best", value=0.9, iteration=0),
+    ]
+
+    # Case 2: get_task raises triggers warning + fallback Task.create + resets _reported_trials.
+    sdk.create.reset_mock()
+    created.get_logger.return_value.report_scalar.reset_mock()
+    created.id = "fresh-id-2"
+    caplog.clear()
+    sdk.get_task.side_effect = RuntimeError("task deleted")
+    with caplog.at_level("WARNING", logger="mlfw.tracking.clearml"):
+        assert summary.open(existing_task_id="deleted-id") == "fresh-id-2"
+    assert "deleted-id" in caplog.text
+    sdk.create.assert_called_once()
+    summary.update(
+        ClearMLHpoSnapshot(
+            trials_table=[],
+            objective_history=[(0, 0.9, 0.9)],
+            best_params=None,
+            best_objective=0.9,
+            best_trial_number=0,
+            counts={"complete": 1, "pruned": 0, "failed": 0},
+        )
+    )
+    assert created.get_logger.return_value.report_scalar.call_args_list == [
+        call(title="objective", series="trial", value=0.9, iteration=0),
+        call(title="objective", series="best", value=0.9, iteration=0),
+    ]
+
+
+def test_clearml_hpo_summary_finish_status_order_and_idempotency(sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLHpoSummary
+
+    sdk.TaskTypes.optimizer = "optimizer"
+
+    cases: list[tuple[bool, str | None, Any]] = [
+        (False, None, call.mark_completed(ignore_errors=False)),
+        (False, "stopped early", call.mark_stopped(force=True, status_message="stopped early")),
+        (True, None, call.mark_failed(ignore_errors=False)),
+        (True, "ignored", call.mark_failed(ignore_errors=False)),
+    ]
+    for idx, (failed, aborted_reason, expected_status) in enumerate(cases):
+        task = Mock(id=f"task-{idx}")
+        sdk.create.return_value = task
+        summary = ClearMLHpoSummary(
+            project_name="colors",
+            study_name=f"study-{idx}",
+            metric="val/loss",
+            direction="minimize",
+            hpo_meta={},
+        )
+        assert summary.open() == f"task-{idx}"
+        task.method_calls.clear()
+        assert summary.finish(failed=failed, aborted_reason=aborted_reason) == f"task-{idx}"
+        assert summary.finish(failed=failed, aborted_reason=aborted_reason) == f"task-{idx}"
+        assert task.method_calls == [
+            call.flush(wait_for_uploads=True),
+            call.close(),
+            expected_status,
+        ]
+
+
+def test_clearml_hpo_summary_offline_mode_defers_to_finish(tmp_path: Path, sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLHpoSnapshot, ClearMLHpoSummary
+
+    sdk.TaskTypes.optimizer = "optimizer"
+    sdk.is_offline.return_value = True
+    offline_task = sdk.init.return_value
+    offline_task.id = "offline-summary-id"
+    offline_task.get_parameters.return_value = {}
+    offline_task.upload_artifact.return_value = True
+    logger = offline_task.get_logger.return_value
+
+    trials_csv = tmp_path / "trials.csv"
+    trials_csv.write_text("number,value\n0,0.5\n", encoding="utf-8")
+
+    summary = ClearMLHpoSummary(
+        project_name="colors",
+        study_name="sweep-offline",
+        metric="val/loss",
+        direction="minimize",
+        hpo_meta={"sampler": "tpe"},
+        output_uri="s3://bucket/hpo",
+    )
+    assert summary.open() is None
+    assert summary.is_offline is True
+    assert summary.task_id is None
+    sdk.create.assert_not_called()
+    sdk.init.assert_not_called()
+
+    # Empty offline finish without any snapshot is a no-op.
+    assert summary.finish() is None
+    sdk.init.assert_not_called()
+
+    summary.update(
+        ClearMLHpoSnapshot(
+            trials_table=[["number", "value"], [0, 0.5]],
+            objective_history=[(0, 0.5, 0.5)],
+            best_params={"lr": 0.01},
+            best_objective=0.5,
+            best_trial_number=0,
+            counts={"complete": 1, "pruned": 0, "failed": 0},
+        )
+    )
+    latest = ClearMLHpoSnapshot(
+        trials_table=[["number", "value"], [0, 0.5], [1, 0.3]],
+        objective_history=[(0, 0.5, 0.5), (1, 0.3, 0.3)],
+        best_params={"lr": 0.001},
+        best_objective=0.3,
+        best_trial_number=1,
+        counts={"complete": 2, "pruned": 0, "failed": 0},
+        trials_csv_path=trials_csv,
+    )
+    summary.update(latest)
+    sdk.init.assert_not_called()
+
+    # Refuse offline finish if another ClearML task is active.
+    sdk.current_task.return_value = Mock(id="other")
+    with pytest.raises(ConfigError, match="active task"):
+        summary.finish()
+    sdk.init.assert_not_called()
+
+    sdk.current_task.return_value = None
+    assert summary.finish(aborted_reason="user interrupted") == "offline-summary-id"
+    assert summary.task_id == "offline-summary-id"
+    sdk.set_random_seed.assert_called_once_with(None)
+    sdk.init.assert_called_once_with(
+        project_name="colors",
+        task_name="sweep-offline-summary",
+        task_type="optimizer",
+        tags=["hpo", "study:sweep-offline", "summary"],
+        reuse_last_task_id=False,
+        auto_connect_frameworks=False,
+        auto_connect_arg_parser=False,
+        auto_resource_monitoring=False,
+        auto_connect_streams=True,
+        output_uri="s3://bucket/hpo",
+    )
+    assert logger.report_scalar.call_args_list == [
+        call(title="objective", series="trial", value=0.5, iteration=0),
+        call(title="objective", series="best", value=0.5, iteration=0),
+        call(title="objective", series="trial", value=0.3, iteration=1),
+        call(title="objective", series="best", value=0.3, iteration=1),
+    ]
+    offline_task.upload_artifact.assert_called_once_with(
+        name="trials.csv",
+        artifact_object=trials_csv,
+        wait_on_upload=True,
+    )
+    assert offline_task.method_calls[-3:] == [
+        call.flush(wait_for_uploads=True),
+        call.close(),
+        call.mark_stopped(force=True, status_message="user interrupted"),
+    ]
+    # Second finish() is a no-op.
+    assert summary.finish() == "offline-summary-id"
+    sdk.init.assert_called_once()
+
+
+def test_clearml_hpo_summary_skips_non_finite_and_raises_on_declined_upload(tmp_path: Path, sdk: Mock) -> None:
+    from mlfw.tracking import ClearMLHpoSnapshot, ClearMLHpoSummary
+
+    sdk.TaskTypes.optimizer = "optimizer"
+    task = sdk.create.return_value
+    task.id = "edge-task"
+    task.get_parameters.return_value = {}
+    task.upload_artifact.return_value = False
+    logger = task.get_logger.return_value
+
+    trials_csv = tmp_path / "trials.csv"
+    trials_csv.write_text("number,value\n0,0.5\n", encoding="utf-8")
+
+    summary = ClearMLHpoSummary(
+        project_name="colors",
+        study_name="sweep-edge",
+        metric="val/loss",
+        direction="minimize",
+        hpo_meta={},
+    )
+    summary.open()
+    with pytest.raises(FrameworkError, match="declined upload"):
+        summary.update(
+            ClearMLHpoSnapshot(
+                trials_table=[],
+                objective_history=[(0, float("nan"), float("inf"))],
+                best_params=None,
+                best_objective=float("nan"),
+                best_trial_number=None,
+                counts={"complete": 0, "pruned": 0, "failed": 1},
+                param_importances={"lr": float("nan")},
+                trials_csv_path=trials_csv,
+            )
+        )
+    logger.report_scalar.assert_not_called()
+    logger.report_histogram.assert_not_called()
+    assert logger.report_single_value.call_args_list == [
+        call(name="n_complete", value=0),
+        call(name="n_pruned", value=0),
+        call(name="n_failed", value=1),
+    ]

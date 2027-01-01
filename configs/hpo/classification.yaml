@@ -1,0 +1,57 @@
+# Hyperparameter optimization example for image classification.
+#
+# Quick start (requires the `hpo` extra: `uv sync --extra hpo`):
+#   uv run mlfw hpo configs/hpo/classification.yaml --validate-only
+#   uv run mlfw hpo configs/hpo/classification.yaml
+
+name: classification-sweep
+base_config: ../classification.yaml
+
+objective:
+  metric: val/label/f1
+  direction: maximize
+
+n_trials: 20
+keep_checkpoints: best
+
+overrides:
+  training.max_epochs: 10
+
+sampler:
+  _target_: TPESampler
+  seed: 42
+
+pruner:
+  _target_: MedianPruner
+  n_startup_trials: 5
+  n_warmup_steps: 3
+
+search_space:
+  training.optimizer.lr:
+    type: float
+    low: 1.0e-5
+    high: 1.0e-2
+    log: true
+  data.loader.batch_size:
+    type: categorical
+    choices: [8, 16, 32]
+  optimizer_variant:
+    type: choice
+    variants:
+      adamw:
+        overrides:
+          training.optimizer._target_: AdamW
+        params:
+          training.optimizer.weight_decay:
+            type: float
+            low: 1.0e-5
+            high: 0.1
+            log: true
+      sgd:
+        overrides:
+          training.optimizer._target_: SGD
+        params:
+          training.optimizer.momentum:
+            type: float
+            low: 0.8
+            high: 0.99

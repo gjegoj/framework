@@ -44,6 +44,25 @@ Each file in `configs/recipes/` extends [classification.yaml](classification.yam
 | [recipes/clearml.yaml](recipes/clearml.yaml) | `ClearMLTracker`, auto-tags, `dataset_summary`, confusion matrix, ROC, PR | Requires `mlfw[clearml]` |
 | [recipes/export.yaml](recipes/export.yaml) | Post-fit `onnx`, `pt2`, `mnn`, and optional `tensorrt` export with verification | Requires `mlfw[onnx]` / `mlfw[mnn]`; `tensorrt` requires Linux NVIDIA GPU + `mlfw[tensorrt]` |
 
+## HPO
+
+Optuna-based hyperparameter sweep configs live under `configs/hpo/` (requires `mlfw[hpo]`):
+
+| Config | Base config | Objective | Notes |
+| --- | --- | --- | --- |
+| [hpo/classification.yaml](hpo/classification.yaml) | [classification.yaml](classification.yaml) | `val/label/f1` (`maximize`) | 20 trials, `TPESampler(seed=42)`, `MedianPruner`, tunes `lr`, `batch_size`, and `AdamW`/`SGD` |
+
+Validate all search branches before running trials, then start the sweep:
+
+```bash
+mlfw hpo configs/hpo/classification.yaml --validate-only
+mlfw hpo configs/hpo/classification.yaml
+```
+
+Re-running the same study resumes from `study.db` and updates `trials.csv` and `best_config.yaml`.
+Pass `base_config=../recipes/clearml.yaml` to log per-trial runs and a live summary task in ClearML.
+Both `sampler` and `pruner` support nested `_target_` entries (for example, `PatientPruner` wrapping `MedianPruner`).
+
 ## Customize a starter
 
 Each recipe in `configs/recipes/` already inherits `classification.yaml`. To reuse settings from a recipe with another task starter, extend that task starter and copy only the fields you need:

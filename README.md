@@ -163,6 +163,21 @@ Keep the model and batch size fixed. Measure one change at a time after warmup.
 
 </details>
 
+<details>
+<summary><strong>Run hyperparameter search with Optuna</strong></summary>
+
+Requires `mlfw[hpo]`. Validate the [classification sweep](configs/hpo/classification.yaml), then run trials:
+
+```bash
+uv run mlfw hpo configs/hpo/classification.yaml --validate-only
+uv run mlfw hpo configs/hpo/classification.yaml
+```
+
+Re-running the same study resumes from `study.db` and updates `trials.csv` and `best_config.yaml`.
+To track trials and a live optimizer summary in ClearML, pass `base_config=../recipes/clearml.yaml`.
+
+</details>
+
 ## Install the CLI
 
 If you have your own configs, install the core package for training, evaluation, and PT2 export.
@@ -176,7 +191,7 @@ uv pip install --torch-backend=auto \
 ```
 
 For optional integrations, replace `mlfw` in the package specifier with `mlfw[onnx]`, `mlfw[mnn]`,
-`mlfw[export]`, `mlfw[peft]`, `mlfw[clearml]`, or `mlfw[all]`.
+`mlfw[export]`, `mlfw[peft]`, `mlfw[clearml]`, `mlfw[hpo]`, or `mlfw[all]`.
 For TensorRT on Linux hosts with CUDA 13 and an NVIDIA GPU, add the separate `tensorrt` extra (for example, `mlfw[all,tensorrt]`).
 
 ## Development
@@ -199,7 +214,7 @@ keep dependencies pointing toward [core](src/mlfw/core/).
 - [Data](src/mlfw/data/) handles tabular sources, splits, and caching. [Transforms](src/mlfw/transforms/) include multi-view Albumentations pipelines, MixUp, CutMix, and Mosaic.
 - [Models](src/mlfw/models/) connect `timm` and `segmentation-models-pytorch` backbones to [tasks](src/mlfw/tasks/).
 - [TrainingModule](src/mlfw/training/module.py) computes losses, metrics, and training-only distillation terms. [Callbacks](src/mlfw/callbacks/) include EMA, Freeze, and Anneal.
-- [mlviz](src/mlviz/) renders HTML reports. [Exporters](src/mlfw/export/) verify predictions against PyTorch.
+- [mlviz](src/mlviz/) renders HTML reports. [Exporters](src/mlfw/export/) verify predictions against PyTorch. [HPO](src/mlfw/hpo/) runs Optuna sweeps with optional ClearML summaries.
 
 </details>
 
