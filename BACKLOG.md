@@ -87,9 +87,9 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 
 ## 2026-12-13
 
-### DataLoader `pin_memory` for `Batch`
+### DataLoader `pin_memory` for `Batch` (DONE)
 - **Why** — PyTorch skips the tensors inside our custom `Batch` when `data.loader.pin_memory` is enabled.
-- **What's needed** — Verify pinning of inputs and targets on CUDA with a `Batch.pin_memory()` prototype. Compare throughput and host memory usage with pinning enabled and disabled for single images and grouped views.
+- **Done** — Implemented `Batch.pin_memory()` in `src/mlfw/core/entities.py` (tested in `tests/unit/core/test_entities.py`).
 
 ### Review Regression Tasks for Simplification (DONE)
 - **Why** — [RegressionTask and BinnedRegressionTask](src/mlfw/tasks/regression.py) handle scalar and multi-output targets differently across losses and metrics. Some of that complexity may be avoidable.
@@ -97,10 +97,9 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 
 ## 2026-12-15
 
-### Replacing Collections in Inherited Configs and CLI Overrides
+### Replacing Collections in Inherited Configs and CLI Overrides (DONE)
 - **Why** — Overriding `{0: red, 1: green, 2: blue}` with `{0: cat, 1: dog}` retains `blue` and builds a three-output head. Switching between a list and a mapping fails during composition.
-- **What's needed** — Define how to replace a collection explicitly while preserving partial updates to ordinary mappings. Test both `extends` and CLI overrides without special-casing `classes` in the loader.
-- **Workaround** — Declare the complete vocabulary in a fresh variable such as `vars.pets` and reference it as `classes: ${vars.pets}` in the child config.
+- **Done (2027-01-02)** — Added `_replace_: true` for explicit full-mapping replacement and automatic `dict ↔ list` container switching uniformly across YAML `extends`, CLI dotlist overrides, and HPO `overrides:` in `src/mlfw/config/loader.py`, with element-level list-index override protection and no domain key special-casing.
 
 ### Custom Loss Arguments
 - **Why** — A task author must declare a new argument in the loss registry for static validation and supply its value in `Task.loss_kwargs()`. The registry declaration applies to every task, so a missing value may only surface during assembly.

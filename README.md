@@ -138,6 +138,7 @@ vars:
 
 Run `uv run mlfw validate configs/demo.yaml` and check the resolved settings. Use `_target_` to select
 a component by name (`AdamW`) or Python path (`torch.optim.SGD`). Changing `_target_` drops the old component's arguments.
+Use `_replace_: true` inside a mapping to replace an inherited mapping instead of merging it; switching between a list and a mapping replaces automatically.
 
 These recipes inherit [classification.yaml](configs/classification.yaml). To use one with a different task,
 copy the settings you need. Adding the whole recipe to an `extends` list can replace your model and data source.

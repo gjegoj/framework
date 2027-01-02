@@ -329,3 +329,372 @@ training: { optimizer: { _target_: SGD, lr: 0.01 } }
     )
     with pytest.raises(ConfigError, match="name"):
         load_config(missing_name)
+
+
+def _contains_key(node: object, target: str) -> bool:
+    if isinstance(node, dict):
+        return target in node or any(_contains_key(value, target) for value in node.values())
+    if isinstance(node, list):
+        return any(_contains_key(item, target) for item in node)
+    return False
+
+
+def test_replace_directive_replaces_mapping_in_extends_and_mixins(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
+    write_yaml(
+        "base.yaml",
+        """
+classes: {0: red, 1: green, 2: blue}
+head: {_target_: linear, bias: true, dropout: 0.2}
+callbacks: {ema: {decay: 0.99}}
+""",
+    )
+    child = write_yaml(
+        "child.yaml",
+        """
+extends: base.yaml
+classes: {_replace_: true, 0: cat, 1: dog}
+empty: {_replace_: true}
+head: {_replace_: true, _target_: linear, bias: false}
+callbacks: {_replace_: true}
+""",
+    )
+    loaded = load_raw_config(child)
+    assert loaded["classes"] == {0: "cat", 1: "dog"}
+    assert loaded["empty"] == {}
+    assert loaded["head"] == {"_target_": "linear", "bias": False}
+    assert loaded["callbacks"] == {}
+
+    write_yaml("mixin.yaml", "classes: {_replace_: true, 0: fox, 1: wolf}\n")
+    combo = write_yaml("combo.yaml", "extends: [base.yaml, mixin.yaml]\n")
+    assert load_raw_config(combo)["classes"] == {0: "fox", 1: "wolf"}
+
+    # Single-merge consumption: a mixin with its own `extends` consumes `_replace_` against its own base.
+    write_yaml("common.yaml", "classes: {0: a, 1: b}\n")
+    write_yaml("ext_mixin.yaml", "extends: common.yaml\nclasses: {_replace_: true, 0: fox}\n")
+    combo_ext = write_yaml("combo_ext.yaml", "extends: [base.yaml, ext_mixin.yaml]\n")
+    assert load_raw_config(combo_ext)["classes"] == {0: "fox", 1: "green", 2: "blue"}
+
+
+def test_replace_markers_never_leak_from_standalone_base_nested_or_list_items(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
+    standalone = write_yaml(
+        "standalone.yaml",
+        """
+a: {_replace_: true, x: 1, nested: {_replace_: true, y: 2}}
+items:
+  - {_replace_: true, z: 3}
+""",
+    )
+    loaded_standalone = load_raw_config(standalone)
+    assert not _contains_key(loaded_standalone, "_replace_")
+    assert loaded_standalone["a"] == {"x": 1, "nested": {"y": 2}}
+    assert loaded_standalone["items"] == [{"z": 3}]
+    assert load_raw_config(standalone, ["a.k=4"])["a"] == {"x": 1, "nested": {"y": 2}, "k": 4}
+
+    write_yaml(
+        "base.yaml",
+        """
+a: {_replace_: true, x: 1}
+opt: {_target_: AdamW, lr: 0.01}
+""",
+    )
+    child = write_yaml(
+        "child.yaml",
+        """
+extends: base.yaml
+a: {y: 2}
+new_section: {_replace_: true, k: 1, inner: {_replace_: true, m: 2}}
+replaced: {_replace_: true, sub: {_replace_: true, v: 9}}
+opt: {_target_: SGD, nested: {_replace_: true, a: 1}}
+steps:
+  - {_replace_: true, s: 1}
+""",
+    )
+    loaded_child = load_raw_config(child)
+    assert not _contains_key(loaded_child, "_replace_")
+    assert loaded_child["a"] == {"x": 1, "y": 2}
+    assert loaded_child["new_section"] == {"k": 1, "inner": {"m": 2}}
+    assert loaded_child["replaced"] == {"sub": {"v": 9}}
+    assert loaded_child["opt"] == {"_target_": "SGD", "nested": {"a": 1}}
+    assert loaded_child["steps"] == [{"s": 1}]
+
+
+def test_container_type_switches_between_dict_and_list_in_extends_and_cli(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
+    dict_base = write_yaml("dict_base.yaml", "classes: {0: red, 1: green}\n")
+    dict_to_list = write_yaml("dict_to_list.yaml", "extends: dict_base.yaml\nclasses: [cat, dog]\n")
+    dict_to_empty_list = write_yaml("dict_to_empty_list.yaml", "extends: dict_base.yaml\nclasses: []\n")
+
+    assert load_raw_config(dict_to_list)["classes"] == ["cat", "dog"]
+    assert load_raw_config(dict_to_empty_list)["classes"] == []
+    assert load_raw_config(dict_base, ["classes=[cat, dog]"])["classes"] == ["cat", "dog"]
+    assert load_raw_config(dict_base, ["classes=[]"])["classes"] == []
+
+    list_base = write_yaml("list_base.yaml", "classes: [red, green]\n")
+    list_to_dict = write_yaml("list_to_dict.yaml", "extends: list_base.yaml\nclasses: {0: cat, 1: dog}\n")
+    list_to_empty_dict = write_yaml("list_to_empty_dict.yaml", "extends: list_base.yaml\nclasses: {}\n")
+
+    assert load_raw_config(list_to_dict)["classes"] == {0: "cat", 1: "dog"}
+    assert load_raw_config(list_to_empty_dict)["classes"] == {}
+    assert load_raw_config(list_base, ["classes={0: cat, 1: dog}"])["classes"] == {0: "cat", 1: "dog"}
+    assert load_raw_config(list_base, ["classes={}"])["classes"] == {}
+    for bad_index in ("classes[0]=cat", "classes.0=cat"):
+        with pytest.raises(ConfigError, match="whole list") as exc_info:
+            load_raw_config(list_base, [bad_index])
+        assert str(exc_info.value).count("Invalid CLI override") == 1
+
+    # Same-CLI list -> dict switch with sibling/nested dotted edits succeeds in any order.
+    for args in (
+        ["classes={a: {x: 1}}", "classes.a.y=2"],
+        ["classes.a.y=2", "classes={a: {x: 1}}"],
+        ["classes={_replace_: true, a: 1}", "classes.b=2"],
+        ["classes.b=2", "classes={_replace_: true, a: 1}"],
+        ["classes={_replace_: true, 0: cat}", "classes.1=dog"],
+        ["classes.1=dog", "classes={_replace_: true, 0: cat}"],
+        ["classes._replace_=true", "classes.0=cat"],
+        ["classes.0=cat", "classes._replace_=true"],
+    ):
+        result = load_raw_config(list_base, args)["classes"]
+        assert isinstance(result, dict)
+
+    # Interpolated lists must also reject element-level edits instead of becoming dicts.
+    interp_list = write_yaml(
+        "interp_list.yaml",
+        """
+vars:
+  size: [64, 64]
+  alias: ${vars.size}
+size: ${vars.alias}
+train:
+  tags: [t1, t2]
+val: ${train}
+""",
+    )
+    for bad_interp in ("size[0]=96", "size.0=96", "vars.alias[0]=96", "val.tags[0]=x", "val.tags.0=x"):
+        with pytest.raises(ConfigError, match="whole list"):
+            load_raw_config(interp_list, [bad_interp])
+
+    # Bracketed dict keys containing dots must not bypass the list-element guard.
+    dotted_key_list = write_yaml("dotted_key_list.yaml", "a:\n  b.c: [1, 2]\n")
+    with pytest.raises(ConfigError, match="whole list"):
+        load_raw_config(dotted_key_list, ["a[b.c][0]=9"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_replace_and_container_switches_preserve_interpolation_semantics(
+    write_yaml: Callable[[str, str], Path],
+    reverse: bool,
+) -> None:
+    dict_interp = write_yaml(
+        "dict_interp.yaml",
+        """
+vars:
+  pets: {0: red, 1: green}
+base_classes: ${vars.pets}
+classes: ${vars.pets}
+""",
+    )
+    replaced = load_raw_config(dict_interp, ["classes={_replace_: true, 0: cat}"])
+    assert replaced["base_classes"] == {0: "red", 1: "green"}
+    assert replaced["classes"] == {0: "cat"}
+
+    switched_to_list = load_raw_config(dict_interp, ["classes=[cat, dog]"])
+    assert switched_to_list["base_classes"] == {0: "red", 1: "green"}
+    assert switched_to_list["classes"] == ["cat", "dog"]
+
+    list_interp = write_yaml(
+        "list_interp.yaml",
+        """
+vars:
+  pets: [red, green]
+base_classes: ${vars.pets}
+classes: ${vars.pets}
+""",
+    )
+    switched_to_dict = load_raw_config(list_interp, ["classes={0: cat}"])
+    assert switched_to_dict["base_classes"] == ["red", "green"]
+    assert switched_to_dict["classes"] == {0: "cat"}
+
+    chain = write_yaml(
+        "chain.yaml",
+        """
+train:
+  classes: {0: a, 1: b}
+  tags: [t1, t2]
+  seed: 1
+val: ${train}
+test: ${val}
+""",
+    )
+    replace_args = ["val.classes={_replace_: true, 0: x}", "test.seed=2"]
+    if reverse:
+        replace_args.reverse()
+    loaded_replace = load_raw_config(chain, replace_args)
+    assert loaded_replace["train"]["classes"] == {0: "a", 1: "b"}
+    assert loaded_replace["val"]["classes"] == {0: "x"}
+    assert loaded_replace["test"]["classes"] == {0: "x"}
+    assert loaded_replace["test"]["seed"] == 2
+
+    switch_args = ["val.tags={0: k}", "test.classes=[only]"]
+    if reverse:
+        switch_args.reverse()
+    loaded_switch = load_raw_config(chain, switch_args)
+    assert loaded_switch["train"]["tags"] == ["t1", "t2"]
+    assert loaded_switch["val"]["tags"] == {0: "k"}
+    assert loaded_switch["test"]["tags"] == {0: "k"}
+    assert loaded_switch["test"]["classes"] == ["only"]
+
+    mandatory = write_yaml("mandatory.yaml", "vars:\n  opt: ???\noptimizer: ${vars.opt}\n")
+    replacement = "optimizer={_replace_: true, _target_: SGD, lr: 0.1}"
+    with pytest.raises(ConfigError, match=r"vars\.opt"):
+        load_raw_config(mandatory, [replacement])
+    filled = load_raw_config(mandatory, [replacement, "vars.opt={_target_: AdamW, weight_decay: 0.01}"])
+    assert filled["optimizer"] == {"_target_": "SGD", "lr": 0.1}
+
+
+def test_replace_and_container_switches_inside_vars_respect_struct_rules(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
+    base = write_yaml("base.yaml", "vars: {pets: {0: red, 1: green}}\nclasses: ${vars.pets}\n")
+    child = write_yaml("child.yaml", "extends: base.yaml\nvars: {pets: {_replace_: true, 0: fox}}\n")
+
+    assert load_raw_config(child)["classes"] == {0: "fox"}
+    assert load_raw_config(base, ["vars.pets={_replace_: true, 0: fox, 3: wolf}"])["classes"] == {
+        0: "fox",
+        3: "wolf",
+    }
+    assert load_raw_config(base, ["vars.pets=[cat, dog]"])["classes"] == ["cat", "dog"]
+
+    with pytest.raises(ConfigError, match=r"vars\.pets\._replace_"):
+        load_raw_config(base, ["vars.pets._replace_=true"])
+
+
+def test_cli_replace_supports_inline_dotted_mixed_and_any_order(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
+    base = write_yaml(
+        "base.yaml",
+        """
+classes: {0: red, 1: green, 2: blue}
+callbacks: {ema: {decay: 0.99}}
+""",
+    )
+    assert load_raw_config(base, ["classes={_replace_: true, 0: cat, 1: dog}"])["classes"] == {0: "cat", 1: "dog"}
+
+    dotted = ["classes._replace_=true", "classes.0=cat", "classes.1=dog"]
+    assert load_raw_config(base, dotted)["classes"] == {"0": "cat", "1": "dog"}
+    assert load_raw_config(base, list(reversed(dotted)))["classes"] == {"0": "cat", "1": "dog"}
+
+    assert load_raw_config(base, ["classes={_replace_: true, 0: cat}", "classes.1=dog"])["classes"] == {
+        0: "cat",
+        "1": "dog",
+    }
+    assert load_raw_config(base, ["callbacks={_replace_: true}"])["callbacks"] == {}
+    assert load_raw_config(base, ["callbacks._replace_=true"])["callbacks"] == {}
+
+
+@pytest.mark.parametrize(
+    ("yaml_content", "expected_path"),
+    [
+        ("_replace_: true\n", "_replace_"),
+        ("vars: {_replace_: true, lr: 0.1}\n", r"vars\._replace_"),
+        ("classes: {_replace_: false, 0: cat}\n", r"classes\._replace_"),
+        ('classes: {_replace_: "true", 0: cat}\n', r"classes\._replace_"),
+        ("classes: {_replace_: 1, 0: cat}\n", r"classes\._replace_"),
+        ("classes: {_replace_: null, 0: cat}\n", r"classes\._replace_"),
+        ('vars: {flag: true}\nclasses: {_replace_: "${vars.flag}", 0: cat}\n', r"classes\._replace_"),
+        ("classes:\n  _replace_: ???\n  0: cat\n", r"classes\._replace_"),
+    ],
+)
+def test_invalid_replace_directives_in_yaml_are_rejected(
+    write_yaml: Callable[[str, str], Path],
+    yaml_content: str,
+    expected_path: str,
+) -> None:
+    cfg = write_yaml("bad_replace.yaml", yaml_content)
+    with pytest.raises(ConfigError, match=expected_path):
+        load_raw_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("override", "expected_path"),
+    [
+        ("_replace_=true", "_replace_"),
+        ("vars={_replace_: true, lrr: 0.1}", r"vars\._replace_"),
+        ("classes={_replace_: false, 0: cat}", r"classes\._replace_"),
+        ("classes._replace_='true'", r"classes\._replace_"),
+        ("classes._replace_=1", r"classes\._replace_"),
+        ("classes._replace_=null", r"classes\._replace_"),
+        ("classes._replace_='${vars.flag}'", r"classes\._replace_"),
+        ("classes._replace_=???", r"classes\._replace_"),
+    ],
+)
+def test_invalid_replace_directives_in_cli_are_rejected(
+    write_yaml: Callable[[str, str], Path],
+    override: str,
+    expected_path: str,
+) -> None:
+    base = write_yaml("base.yaml", "vars: {flag: true, lr: 0.1}\nclasses: {0: red}\n")
+    with pytest.raises(ConfigError, match=expected_path):
+        load_raw_config(base, [override])
+
+
+def test_load_config_replaces_inherited_class_vocabulary_via_replace_and_list(
+    write_yaml: Callable[[str, str], Path],
+) -> None:
+    from mlfw.config import load_config
+
+    base = write_yaml(
+        "base.yaml",
+        """
+run: { name: replace_demo }
+data:
+  source: { _target_: table, path: train.csv }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, model_name: resnet18 }
+tasks:
+  label:
+    _target_: classification
+    target_encoder:
+      _target_: label
+      column: label
+      classes: {0: red, 1: green, 2: blue}
+training: { optimizer: { _target_: SGD, lr: 0.01 } }
+""",
+    )
+    child = write_yaml(
+        "child.yaml",
+        """
+extends: base.yaml
+tasks:
+  label:
+    target_encoder:
+      classes: {_replace_: true, 0: cat, 1: dog}
+""",
+    )
+
+    from_yaml = load_config(child)
+    yaml_encoder = from_yaml.tasks["label"].target_encoder
+    assert yaml_encoder is not None
+    assert yaml_encoder.extra_kwargs()["classes"] == {0: "cat", 1: "dog"}
+
+    from_cli_dotted = load_config(
+        base,
+        [
+            "tasks.label.target_encoder.classes._replace_=true",
+            "tasks.label.target_encoder.classes.0=cat",
+            "tasks.label.target_encoder.classes.1=dog",
+        ],
+    )
+    dotted_encoder = from_cli_dotted.tasks["label"].target_encoder
+    assert dotted_encoder is not None
+    assert dotted_encoder.extra_kwargs()["classes"] == {"0": "cat", "1": "dog"}
+
+    from_cli_list = load_config(base, ["tasks.label.target_encoder.classes=[cat, dog]"])
+    list_encoder = from_cli_list.tasks["label"].target_encoder
+    assert list_encoder is not None
+    assert list_encoder.extra_kwargs()["classes"] == ["cat", "dog"]

@@ -251,3 +251,101 @@ def test_load_hpo_config_wraps_missing_and_invalid_yaml_in_config_error(tmp_path
     non_mapping_path.write_text("- a\n- b\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="mapping"):
         load_hpo_config(non_mapping_path)
+
+
+def test_load_hpo_config_preserves_replace_markers_for_base_config(tmp_path: Path) -> None:
+    from mlfw.config import load_config
+    from mlfw.hpo.space import format_dotlist_override
+
+    base_path = tmp_path / "base.yaml"
+    base_path.write_text(
+        """
+run: { name: hpo_replace_demo }
+data:
+  source: { _target_: table, path: train.csv }
+  inputs: { image: { _target_: image, column: path } }
+model: { _target_: timm, model_name: resnet18 }
+tasks:
+  label:
+    _target_: classification
+    target_encoder:
+      _target_: label
+      column: label
+      classes: {0: red, 1: green, 2: blue}
+training: { optimizer: { _target_: SGD, lr: 0.01 } }
+""",
+        encoding="utf-8",
+    )
+
+    sweep_path = tmp_path / "sweep.yaml"
+    sweep_path.write_text(
+        """
+name: replace_sweep
+base_config: base.yaml
+objective: { metric: val/loss, direction: minimize }
+n_trials: 2
+overrides:
+  tasks.label.target_encoder.classes:
+    _replace_: true
+    "0": cat
+    "1": dog
+search_space:
+  opt:
+    type: choice
+    variants:
+      sgd:
+        overrides:
+          training.optimizer:
+            _replace_: true
+            _target_: SGD
+            lr: 0.1
+  tasks.label.target_encoder.classes:
+    type: categorical
+    choices:
+      - _replace_: true
+        "0": cat
+        "1": dog
+      - [cat, dog]
+""",
+        encoding="utf-8",
+    )
+
+    hpo = load_hpo_config(sweep_path)
+    assert hpo.overrides["tasks.label.target_encoder.classes"]["_replace_"] is True
+    opt_node = hpo.search_space["opt"]
+    assert isinstance(opt_node, ChoiceRange)
+    assert opt_node.variants["sgd"].overrides["training.optimizer"]["_replace_"] is True
+    cls_node = hpo.search_space["tasks.label.target_encoder.classes"]
+    assert isinstance(cls_node, CategoricalRange)
+    assert cls_node.choices[0]["_replace_"] is True
+
+    dotlist = [format_dotlist_override(key, value) for key, value in hpo.overrides.items()]
+    exp = load_config(hpo.base_config, overrides=dotlist)
+    encoder = exp.tasks["label"].target_encoder
+    assert encoder is not None
+    assert encoder.extra_kwargs()["classes"] == {"0": "cat", "1": "dog"}
+
+
+def test_load_hpo_config_cli_override_replaces_hpo_mapping(tmp_path: Path) -> None:
+    sweep_path = tmp_path / "sweep.yaml"
+    sweep_path.write_text(
+        """
+name: cli_replace_sweep
+base_config: base.yaml
+objective: { metric: val/loss, direction: minimize }
+n_trials: 2
+overrides:
+  training.max_epochs: 10
+  training.lr: 0.01
+search_space:
+  training.optimizer.lr:
+    type: float
+    low: 1e-4
+    high: 1e-2
+    log: true
+""",
+        encoding="utf-8",
+    )
+
+    cfg = load_hpo_config(sweep_path, overrides=["overrides={_replace_: true, training.max_epochs: 3}"])
+    assert cfg.overrides == {"training.max_epochs": 3}
