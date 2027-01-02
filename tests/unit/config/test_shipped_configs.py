@@ -66,6 +66,18 @@ def test_shipped_config_validates_and_orders_keys(config_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "config_path",
+    SHIPPED_CONFIGS,
+    ids=[path.relative_to(CONFIGS_ROOT).as_posix() for path in SHIPPED_CONFIGS],
+)
+def test_shipped_config_json_round_trip_validates(config_path: Path, tmp_path: Path) -> None:
+    rendered = format_config_yaml(load_config(config_path))
+    round_trip_path = tmp_path / config_path.name
+    round_trip_path.write_text(rendered, encoding="utf-8")
+    validate_experiment(load_config(round_trip_path))
+
+
+@pytest.mark.parametrize(
+    "config_path",
     HPO_CONFIGS,
     ids=[path.relative_to(CONFIGS_ROOT).as_posix() for path in HPO_CONFIGS],
 )

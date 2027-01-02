@@ -20,8 +20,6 @@ from mlfw.models.registry import adapter_registry
 log = logging.getLogger(__name__)
 
 _ADAPTER_NAME = "default"
-_VALID_LORA_BIAS_MODES = ("none", "all", "lora_only")
-_VALID_OFT_BIAS_MODES = ("none", "all", "oft_only")
 _SUPPORTED_TYPES = (nn.Linear, nn.Conv2d, nn.Conv1d, nn.Embedding, nn.MultiheadAttention)
 
 
@@ -38,10 +36,8 @@ class Adapter(ABC):
     """In-place parameter-efficient adapter attached to a named submodule of a ``Model``."""
 
     def __init__(self, model: nn.Module, *, module: str = "encoder", train_bn: bool = False) -> None:
-        if not isinstance(module, str) or not module.strip():
+        if not module.strip():
             raise ConfigError(f"Adapter.module must be a nonblank submodule path, got {module!r}.")
-        if not isinstance(train_bn, bool):
-            raise ConfigError(f"Adapter.train_bn must be a bool, got {train_bn!r}.")
         path = module.strip()
         try:
             self.target: nn.Module = model.get_submodule(path)
@@ -155,7 +151,7 @@ class LoraAdapter(_PeftAdapter):
             or regex string matched against submodule paths inside ``module``.
         module (str): Dotted submodule path relative to ``model`` (defaults to ``'encoder'``).
         r (int): LoRA rank ``>= 1``. Defaults to ``8``.
-        alpha (int): LoRA scaling factor ``>= 1`` (forwarded as ``lora_alpha``). Defaults to ``16``.
+        alpha (int | float): LoRA scaling factor ``> 0`` (forwarded as ``lora_alpha``). Defaults to ``16``.
         dropout (float): LoRA dropout probability in ``[0, 1)``. Defaults to ``0.0``.
         bias (Literal['none', 'all', 'lora_only']): Which biases remain trainable. Defaults to ``'none'``.
         use_rslora (bool): Use rank-stabilized scaling (``alpha / sqrt(r)``). Defaults to ``False``.
@@ -182,13 +178,10 @@ class LoraAdapter(_PeftAdapter):
         super().__init__(model, module=module, train_bn=train_bn)
         normalized_targets = _normalize_target_modules(target_modules, label="LoraAdapter")
         normalized_save = _normalize_modules_to_save(modules_to_save, label="LoraAdapter")
-        _validate_positive_int(r, label="LoraAdapter.r")
-        _validate_positive_number(alpha, label="LoraAdapter.alpha")
-        _validate_probability(dropout, label="LoraAdapter.dropout")
-        if bias not in _VALID_LORA_BIAS_MODES:
-            raise ConfigError(f"LoraAdapter.bias must be one of {_VALID_LORA_BIAS_MODES}, got {bias!r}.")
-        _validate_bool(use_rslora, label="LoraAdapter.use_rslora")
-        _validate_bool(use_dora, label="LoraAdapter.use_dora")
+        if r < 1:
+            raise ConfigError(f"LoraAdapter.r must be an integer >= 1, got {r!r}.")
+        if not (math.isfinite(alpha) and alpha > 0):
+            raise ConfigError(f"LoraAdapter.alpha must be a finite number > 0, got {alpha!r}.")
 
         peft = _import_peft()
         peft_config = peft.LoraConfig(
@@ -267,31 +260,21 @@ class OftAdapter(_PeftAdapter):
         super().__init__(model, module=module, train_bn=train_bn)
         normalized_targets = _normalize_target_modules(target_modules, label="OftAdapter")
         normalized_save = _normalize_modules_to_save(modules_to_save, label="OftAdapter")
-        _validate_nonnegative_int(oft_block_size, label="OftAdapter.oft_block_size")
-        _validate_nonnegative_int(r, label="OftAdapter.r")
-        if (oft_block_size > 0) == (r > 0):
-            raise ConfigError(
-                "OftAdapter: specify either oft_block_size > 0 (with r=0) or r > 0 (with oft_block_size=0), not both."
-            )
-        if bias not in _VALID_OFT_BIAS_MODES:
-            raise ConfigError(f"OftAdapter.bias must be one of {_VALID_OFT_BIAS_MODES}, got {bias!r}.")
-        _validate_bool(coft, label="OftAdapter.coft")
-        _validate_positive_number(eps, label="OftAdapter.eps")
-        _validate_bool(block_share, label="OftAdapter.block_share")
-        _validate_bool(use_cayley_neumann, label="OftAdapter.use_cayley_neumann")
-
         peft = _import_peft()
-        peft_config = peft.OFTConfig(
-            r=r,
-            oft_block_size=oft_block_size,
-            target_modules=normalized_targets,
-            bias=bias,
-            coft=coft,
-            eps=float(eps),
-            block_share=block_share,
-            use_cayley_neumann=use_cayley_neumann,
-            modules_to_save=normalized_save,
-        )
+        try:
+            peft_config = peft.OFTConfig(
+                r=r,
+                oft_block_size=oft_block_size,
+                target_modules=normalized_targets,
+                bias=bias,
+                coft=coft,
+                eps=float(eps),
+                block_share=block_share,
+                use_cayley_neumann=use_cayley_neumann,
+                modules_to_save=normalized_save,
+            )
+        except ValueError as exc:
+            raise ConfigError(f"OftAdapter: {exc}") from exc
         self._attach_peft(
             label="OftAdapter",
             model_cls=peft.OFTModel,
@@ -341,10 +324,10 @@ class LoHaAdapter(_PeftAdapter):
         super().__init__(model, module=module, train_bn=train_bn)
         normalized_targets = _normalize_target_modules(target_modules, label="LoHaAdapter")
         normalized_save = _normalize_modules_to_save(modules_to_save, label="LoHaAdapter")
-        _validate_positive_int(r, label="LoHaAdapter.r")
-        _validate_positive_number(alpha, label="LoHaAdapter.alpha")
-        _validate_probability(module_dropout, label="LoHaAdapter.module_dropout")
-        _validate_bool(use_effective_conv2d, label="LoHaAdapter.use_effective_conv2d")
+        if r < 1:
+            raise ConfigError(f"LoHaAdapter.r must be an integer >= 1, got {r!r}.")
+        if not (math.isfinite(alpha) and alpha > 0):
+            raise ConfigError(f"LoHaAdapter.alpha must be a finite number > 0, got {alpha!r}.")
 
         peft = _import_peft()
         # Omit rank_dropout: PEFT 0.22.0 divides the mask by drop.mean() without guarding against all-zero masks (NaN).
@@ -403,18 +386,10 @@ class LoKrAdapter(_PeftAdapter):
         super().__init__(model, module=module, train_bn=train_bn)
         normalized_targets = _normalize_target_modules(target_modules, label="LoKrAdapter")
         normalized_save = _normalize_modules_to_save(modules_to_save, label="LoKrAdapter")
-        _validate_positive_int(r, label="LoKrAdapter.r")
-        _validate_positive_number(alpha, label="LoKrAdapter.alpha")
-        _validate_probability(rank_dropout, label="LoKrAdapter.rank_dropout")
-        _validate_probability(module_dropout, label="LoKrAdapter.module_dropout")
-        _validate_bool(decompose_both, label="LoKrAdapter.decompose_both")
-        if (
-            isinstance(decompose_factor, bool)
-            or not isinstance(decompose_factor, int)
-            or (decompose_factor != -1 and decompose_factor < 2)
-        ):
-            raise ConfigError(f"LoKrAdapter.decompose_factor must be -1 or an integer >= 2, got {decompose_factor!r}.")
-        _validate_bool(use_effective_conv2d, label="LoKrAdapter.use_effective_conv2d")
+        if r < 1:
+            raise ConfigError(f"LoKrAdapter.r must be an integer >= 1, got {r!r}.")
+        if not (math.isfinite(alpha) and alpha > 0):
+            raise ConfigError(f"LoKrAdapter.alpha must be a finite number > 0, got {alpha!r}.")
 
         peft = _import_peft()
         peft_config = peft.LoKrConfig(
@@ -499,11 +474,7 @@ def _normalize_target_modules(target_modules: str | Sequence[str], *, label: str
         except re.error as exc:
             raise ConfigError(f"{label}.target_modules: invalid regex {cleaned!r}: {exc}") from exc
         return cleaned
-    if isinstance(target_modules, (bytes, bytearray)) or not isinstance(target_modules, Sequence):
-        raise ConfigError(
-            f"{label}.target_modules must be a regex string or sequence of module names, got {target_modules!r}."
-        )
-    items = [item.strip() if isinstance(item, str) else "" for item in target_modules]
+    items = [item.strip() for item in target_modules]
     if not items or any(not item for item in items):
         raise ConfigError(
             f"{label}.target_modules must be a non-empty sequence of nonblank strings, got {target_modules!r}."
@@ -514,46 +485,12 @@ def _normalize_target_modules(target_modules: str | Sequence[str], *, label: str
 def _normalize_modules_to_save(modules_to_save: Sequence[str] | None, *, label: str) -> list[str] | None:
     if modules_to_save is None:
         return None
-    if isinstance(modules_to_save, (str, bytes, bytearray)) or not isinstance(modules_to_save, Sequence):
-        raise ConfigError(
-            f"{label}.modules_to_save must be a sequence of module names or None, got {modules_to_save!r}."
-        )
-    items = [item.strip() if isinstance(item, str) else "" for item in modules_to_save]
+    items = [item.strip() for item in modules_to_save]
     if not items or any(not item for item in items):
         raise ConfigError(
             f"{label}.modules_to_save must be a non-empty sequence of nonblank strings, got {modules_to_save!r}."
         )
     return items
-
-
-def _validate_positive_int(value: int, *, label: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ConfigError(f"{label} must be an integer >= 1, got {value!r}.")
-
-
-def _validate_nonnegative_int(value: int, *, label: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ConfigError(f"{label} must be an integer >= 0, got {value!r}.")
-
-
-def _validate_positive_number(value: int | float, *, label: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        raise ConfigError(f"{label} must be a finite number > 0, got {value!r}.")
-
-
-def _validate_probability(value: float, *, label: str) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or not 0.0 <= value < 1.0
-    ):
-        raise ConfigError(f"{label} must be a finite float in [0, 1), got {value!r}.")
-
-
-def _validate_bool(value: bool, *, label: str) -> None:
-    if not isinstance(value, bool):
-        raise ConfigError(f"{label} must be a bool, got {value!r}.")
 
 
 def _adaptable_leaf_names(root: nn.Module) -> list[str]:

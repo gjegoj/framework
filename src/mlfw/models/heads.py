@@ -31,13 +31,13 @@ def _build_pooling(pooling: str, in_features: int) -> tuple[nn.Module, int]:
 
 def _normalize_hidden_features(hidden_features: Sequence[int] | int) -> tuple[int, ...]:
     hidden = (hidden_features,) if isinstance(hidden_features, int) else hidden_features
-    if not isinstance(hidden, (list, tuple)) or not hidden or any(type(size) is not int or size < 1 for size in hidden):
+    if not hidden or any(size < 1 for size in hidden):
         raise ConfigError("MLP hidden_features must contain positive integer sizes.")
     return tuple(hidden)
 
 
 def _resolve_activation(name: str) -> Callable[[], nn.Module]:
-    if not isinstance(name, str) or not name:
+    if not name:
         raise ConfigError("MLP activation must be a nonempty timm activation name.")
     try:
         activation_factory: Callable[[], nn.Module] = get_act_layer(name)
@@ -47,7 +47,7 @@ def _resolve_activation(name: str) -> Callable[[], nn.Module]:
 
 
 def _build_norm(norm: str, channels: int) -> nn.Module:
-    if not isinstance(norm, str) or not norm:
+    if not norm:
         raise ConfigError("MLP norm must be a nonempty timm normalization name.")
     canonical = norm.replace("_", "").lower()
     if "2d" in canonical or canonical == "batchnorm":
@@ -140,7 +140,7 @@ class MLPHead(PooledHead):
         super().__init__(in_features, pooling)
         hidden = _normalize_hidden_features(hidden_features)
         activation_factory = _resolve_activation(activation)
-        if type(dropout) not in (int, float) or not 0 <= dropout <= 1:
+        if not 0.0 <= dropout <= 1.0:
             raise ConfigError(f"MLP dropout must be a probability between 0 and 1, got {dropout!r}.")
 
         self.out_features = out_features
@@ -192,7 +192,7 @@ class CosineHead(PooledHead):
         pooling: str | None = None,
     ) -> None:
         super().__init__(in_features, pooling)
-        if embedding_dim is not None and (type(embedding_dim) is not int or embedding_dim < 1):
+        if embedding_dim is not None and embedding_dim < 1:
             raise ConfigError(f"CosineHead embedding_dim must be a positive integer or None, got {embedding_dim!r}.")
         self.out_features = out_features
         self.embedding_dim = embedding_dim
@@ -219,7 +219,7 @@ class ConvHead(Head):
 
     def __init__(self, in_features: int, out_features: int, kernel_size: int = 1, bias: bool = True) -> None:
         super().__init__()
-        if type(kernel_size) is not int or kernel_size < 1 or kernel_size % 2 == 0:
+        if kernel_size < 1 or kernel_size % 2 == 0:
             raise ConfigError(f"ConvHead kernel_size must be a positive odd integer, got {kernel_size!r}.")
         self.out_features = out_features
         self.conv = nn.Conv2d(in_features, out_features, kernel_size=kernel_size, padding=kernel_size // 2, bias=bias)

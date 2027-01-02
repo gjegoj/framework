@@ -53,10 +53,6 @@ def test_composite_loss_reports_the_term_returning_a_python_float() -> None:
         (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"ce": -0.5}), "nonnegative"),
         (lambda: CompositeLoss({"a.b": nn.CrossEntropyLoss()}), "invalid or reserved"),
         (lambda: CompositeLoss({"training": nn.CrossEntropyLoss()}), "invalid or reserved"),
-        (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights=0), "mapping or None"),  # type: ignore[arg-type]
-        (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights=[]), "mapping or None"),  # type: ignore[arg-type]
-        (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"ce": True}), "finite nonnegative"),
-        (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"ce": "0.4"}), "finite nonnegative"),  # type: ignore[dict-item]
         (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"ce": float("nan")}), "finite nonnegative"),
         (lambda: CompositeLoss({"ce": nn.CrossEntropyLoss()}, weights={"ce": float("inf")}), "finite nonnegative"),
     ],

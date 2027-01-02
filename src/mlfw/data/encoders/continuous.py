@@ -38,7 +38,7 @@ class ContinuousEncoder(TargetEncoder):
     ) -> None:
         self.name = name
         self._context = f"ContinuousEncoder '{name}'"
-        if num_outputs is not None and (type(num_outputs) is not int or num_outputs < 1):
+        if num_outputs is not None and num_outputs < 1:
             raise ConfigError(f"{self._context}: 'num_outputs' must be a positive integer, got {num_outputs!r}.")
         if column is None:
             resolved_outputs = 1 if num_outputs is None else num_outputs

@@ -346,8 +346,8 @@ def test_conv_head_preserves_resolution_and_supports_bias_flag(kernel_size: int)
     assert head(features).shape == (2, 3, 12, 16)
 
 
-@pytest.mark.parametrize("bad_kernel", [0, -1, 2, 4, True])
-def test_conv_head_rejects_non_odd_positive_kernel_size(bad_kernel: Any) -> None:
+@pytest.mark.parametrize("bad_kernel", [0, -1, 2, 4])
+def test_conv_head_rejects_non_odd_positive_kernel_size(bad_kernel: int) -> None:
     with pytest.raises(ConfigError, match="kernel_size"):
         ConvHead(8, 3, kernel_size=bad_kernel)
 
@@ -388,7 +388,7 @@ def test_mlp_rejects_norm_incompatible_with_pooled_shape(norm: str) -> None:
         MLPHead(8, 2, hidden_features=4, norm=norm)
 
 
-@pytest.mark.parametrize("options", [{"norm": "unknown"}, {"dropout": -0.1}, {"dropout": 1.1}, {"dropout": True}])
+@pytest.mark.parametrize("options", [{"norm": "unknown"}, {"dropout": -0.1}, {"dropout": 1.1}])
 def test_mlp_rejects_invalid_regularization(options: dict[str, Any]) -> None:
     with pytest.raises(ConfigError, match=next(iter(options))):
         MLPHead(2, 1, hidden_features=3, **options)

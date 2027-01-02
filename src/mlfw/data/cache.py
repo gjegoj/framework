@@ -258,15 +258,6 @@ class _MmapReader:
         return _copy_array_slice(self._mmap, offset=offset, shape=shape, dtype=self._dtypes[dtype_id])
 
 
-def _validate_cache_options(*, mode: CacheMode, max_bytes: int, workers: int) -> None:
-    if mode not in ("bytes", "decoded"):
-        raise ConfigError(f"File cache mode must be 'bytes' or 'decoded', got {mode!r}.")
-    if type(max_bytes) is not int or max_bytes <= 0:
-        raise ConfigError(f"File cache max_bytes must be a positive int, got {max_bytes!r}.")
-    if type(workers) is not int or workers < 1:
-        raise ConfigError(f"File cache workers must be an int >= 1, got {workers!r}.")
-
-
 def _resolve_active_splits(datasets: Mapping[str, TableDataset], splits: Sequence[str]) -> list[_ActiveSplit]:
     active: list[_ActiveSplit] = []
     for split_name in splits:
@@ -541,7 +532,10 @@ def cached_dataset_files(
         cache_dir (Path | None): Optional directory for the temporary mmap file.
         on_progress (Callable[[int, int], None] | None): Optional ``(processed, total)`` callback.
     """
-    _validate_cache_options(mode=mode, max_bytes=max_bytes, workers=workers)
+    if max_bytes <= 0:
+        raise ConfigError(f"File cache max_bytes must be a positive int, got {max_bytes!r}.")
+    if workers < 1:
+        raise ConfigError(f"File cache workers must be an int >= 1, got {workers!r}.")
     active = _resolve_active_splits(datasets, splits)
     if not active:
         yield CacheStats(

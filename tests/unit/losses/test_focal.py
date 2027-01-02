@@ -88,10 +88,8 @@ def test_focal_loss_supports_4d_multiclass_binary_and_multilabel_modes() -> None
     assert sat_logits.grad is not None
     assert torch.isfinite(sat_logits.grad).all()
 
-    # Rejects mismatched alpha form and unknown mode at construction time.
+    # Rejects mismatched alpha form at construction time.
     with pytest.raises(ConfigError, match="scalar alpha"):
         FocalLoss(alpha=[0.2, 0.8], mode="binary")
     with pytest.raises(ConfigError, match="per-class alpha"):
         FocalLoss(alpha=0.25, mode="multiclass")
-    with pytest.raises(ConfigError, match="mode"):
-        FocalLoss(mode="unknown")  # type: ignore[arg-type]

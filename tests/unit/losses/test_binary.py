@@ -55,7 +55,5 @@ def test_bce_handles_two_column_mixup_soft_targets_and_zeroed_ignore_rows() -> N
 def test_bce_rejects_invalid_config_and_mismatched_shapes() -> None:
     with pytest.raises(ConfigError, match="pos_weight"):
         BinaryCrossEntropyLoss(pos_weight=0.0)
-    with pytest.raises(ConfigError, match="ignore_index"):
-        BinaryCrossEntropyLoss(ignore_index=True)
     with pytest.raises(DataError, match="incompatible"):
         BinaryCrossEntropyLoss()(torch.zeros(2, 3), torch.zeros(2))

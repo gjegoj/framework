@@ -206,7 +206,6 @@ def test_batch_one_of_instantiates_from_registry_and_respects_weights_and_probab
     ("factory", "exc", "match"),
     [
         (lambda: MixUp(alpha=0.0), ConfigError, "alpha"),
-        (lambda: MixUp(alpha=True), ConfigError, "alpha"),
         (lambda: CutMix(p=1.5), ConfigError, "'p'"),
         (lambda: MixUp(inputs="  "), ConfigError, "empty"),
         (lambda: MixUp(inputs=["a", "a"]), ConfigError, "duplicate"),
@@ -216,7 +215,6 @@ def test_batch_one_of_instantiates_from_registry_and_respects_weights_and_probab
         (lambda: Mosaic(split_range=(0.0, 0.5)), ConfigError, "split_range"),
         (lambda: Mosaic(split_range=(0.7, 0.3)), ConfigError, "split_range"),
         (lambda: Mosaic(split_range=(0.5, 1.0)), ConfigError, "split_range"),
-        (lambda: Mosaic(split_range=(True, 0.5)), ConfigError, "split_range"),
         (lambda: Mosaic(split_range=(0.5,)), ConfigError, "split_range"),
     ],
 )

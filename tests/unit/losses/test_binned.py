@@ -134,7 +134,7 @@ def test_hl_gauss_loss_matches_erf_cdf_and_handles_extreme_sigmas() -> None:
     assert clamped_hl(at_bin_0, torch.tensor([-10.0])).item() < uniform_loss
 
 
-@pytest.mark.parametrize("bad_sigma", [0.0, -1.0, float("nan"), float("inf"), True])
+@pytest.mark.parametrize("bad_sigma", [0.0, -1.0, float("nan"), float("inf")])
 def test_hl_gauss_loss_rejects_invalid_sigma(bad_sigma: Any) -> None:
     with pytest.raises(ConfigError, match="sigma"):
         HLGaussLoss(bin_centers=[0.0, 1.0, 2.0], sigma=bad_sigma)

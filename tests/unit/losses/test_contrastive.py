@@ -150,20 +150,18 @@ def test_in_batch_losses_reject_invalid_inputs_with_data_error(
 
 @pytest.mark.parametrize(
     "bad_temperature",
-    [0.0, -0.1, float("nan"), float("inf"), True, 1e-40, 1e46, "0.1"],
+    [0.0, -0.1, float("nan"), float("inf"), 1e-40, 1e46],
 )
 @pytest.mark.parametrize("loss_cls", [NTXentLoss, InfoNCELoss])
 def test_in_batch_losses_reject_invalid_temperature(
     loss_cls: type[NTXentLoss] | type[InfoNCELoss],
-    bad_temperature: object,
+    bad_temperature: float,
 ) -> None:
     with pytest.raises(ConfigError, match="temperature"):
-        loss_cls(temperature=bad_temperature)  # type: ignore[arg-type]
+        loss_cls(temperature=bad_temperature)
 
 
 def test_info_nce_rejects_invalid_learnable_temperature_settings() -> None:
-    with pytest.raises(ConfigError, match="learnable_temperature"):
-        InfoNCELoss(temperature=0.1, learnable_temperature=1)  # type: ignore[arg-type]
     with pytest.raises(ConfigError, match=r"0\.01"):
         InfoNCELoss(temperature=0.005, learnable_temperature=True)
 
@@ -213,9 +211,6 @@ def test_triplet_rejects_a_distance_reduced_across_the_batch() -> None:
     [
         ({"margin": 0}, "margin"),
         ({"margin": float("nan")}, "margin"),
-        ({"margin": True}, "margin"),
-        ({"swap": 1}, "swap"),
-        ({"swap": 0}, "swap"),
         ({"distance_function": "cosine"}, "callable"),
         ({"distance_function": torch.nn.PairwiseDistance(p=0)}, "PairwiseDistance.p"),
         ({"distance_function": torch.nn.PairwiseDistance(eps=-1e-6)}, "PairwiseDistance.eps"),

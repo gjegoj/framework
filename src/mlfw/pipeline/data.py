@@ -6,7 +6,7 @@ from collections.abc import Collection, Mapping, Sequence, Sized
 from dataclasses import dataclass
 from typing import Any
 
-from mlfw.callbacks._schedule import resolve_epoch_threshold
+from mlfw.callbacks import resolve_epoch_threshold
 from mlfw.config import ComponentConfig, ExperimentConfig, instantiate
 from mlfw.core import (
     BatchTransform,

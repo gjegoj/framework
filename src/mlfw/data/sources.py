@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -51,17 +50,34 @@ def validate_max_samples(max_samples: int | float | None) -> int | float | None:
     """Validate optional `max_samples`: `None`, integer >= 1, or fraction in `(0.0, 1.0]`."""
     if max_samples is None:
         return None
-    if isinstance(max_samples, bool) or not isinstance(max_samples, (int, float)):
-        raise ConfigError(
-            f"max_samples must be an int >= 1 or a float in (0.0, 1.0], got {max_samples!r}.",
-        )
     if isinstance(max_samples, float):
-        if not math.isfinite(max_samples) or not (0.0 < max_samples <= 1.0):
+        if not 0.0 < max_samples <= 1.0:
             raise ConfigError(f"max_samples as float must be in (0.0, 1.0], got {max_samples!r}.")
         return max_samples
-    if max_samples < 1:
-        raise ConfigError(f"max_samples as int must be >= 1, got {max_samples!r}.")
-    return max_samples
+    if isinstance(max_samples, int):
+        if max_samples < 1:
+            raise ConfigError(f"max_samples as int must be >= 1, got {max_samples!r}.")
+        return max_samples
+    raise ConfigError(f"max_samples must be an int >= 1 or a float in (0.0, 1.0], got {max_samples!r}.")
+
+
+def _cap_frame_validated(
+    frame: pd.DataFrame,
+    max_samples: int | float | None,
+    *,
+    seed: int = CAP_SEED,
+) -> pd.DataFrame:
+    if max_samples is None or len(frame) == 0:
+        return frame.reset_index(drop=True)
+    if isinstance(max_samples, float):
+        if max_samples == 1.0:
+            return frame.reset_index(drop=True)
+        target_n = max(1, round(len(frame) * max_samples))
+    else:
+        target_n = max_samples
+    if len(frame) <= target_n:
+        return frame.reset_index(drop=True)
+    return frame.sample(n=target_n, random_state=seed).reset_index(drop=True)
 
 
 def cap_frame(
@@ -71,18 +87,7 @@ def cap_frame(
     seed: int = CAP_SEED,
 ) -> pd.DataFrame:
     """Return a deterministic seeded subsample by row count (`int >= 1`) or fraction (`0 < float <= 1`)."""
-    validated = validate_max_samples(max_samples)
-    if validated is None or len(frame) == 0:
-        return frame.reset_index(drop=True)
-    if isinstance(validated, float):
-        if validated == 1.0:
-            return frame.reset_index(drop=True)
-        target_n = max(1, round(len(frame) * validated))
-    else:
-        target_n = validated
-    if len(frame) <= target_n:
-        return frame.reset_index(drop=True)
-    return frame.sample(n=target_n, random_state=seed).reset_index(drop=True)
+    return _cap_frame_validated(frame, validate_max_samples(max_samples), seed=seed)
 
 
 def _disambiguate_source_names(paths: Sequence[Path]) -> list[str]:

@@ -10,7 +10,6 @@ import torch
 
 from mlfw.core import ConfigError, DataError, TargetEncoder, TargetInfo
 from mlfw.data.columns import is_missing, normalize_label, read_cell, require_columns, validate_column
-from mlfw.data.encoders.base import validate_ignore_index
 from mlfw.data.encoders.vocabulary import ClassVocabulary, lookup_class, raise_unknown_classes, resolve_classes
 from mlfw.data.registry import target_registry
 
@@ -43,7 +42,7 @@ class LabelEncoder(TargetEncoder):
         self.name = name
         self._context = f"LabelEncoder '{name}'"
         self.column: str | None = None if column is None else validate_column(column, context=self._context)
-        self.ignore_index = validate_ignore_index(ignore_index, context=self._context)
+        self.ignore_index = ignore_index
         self.classes = resolve_classes(classes, context=self._context)
         if self.ignore_index is not None and 0 <= self.ignore_index < len(self.classes):
             raise ConfigError(

@@ -91,10 +91,6 @@ class InfoNCELoss(ContrastiveLoss):
 
     def __init__(self, temperature: float, learnable_temperature: bool = False) -> None:
         super().__init__()
-        if not isinstance(learnable_temperature, bool):
-            raise ConfigError(
-                f"InfoNCELoss: learnable_temperature must be a boolean, got {learnable_temperature!r}.",
-            )
         validated_temperature = _validate_temperature(
             temperature,
             min_value=_MIN_LEARNABLE_TEMPERATURE if learnable_temperature else None,
@@ -149,8 +145,6 @@ class TripletMarginLoss(ContrastiveLoss):
     ) -> None:
         super().__init__()
         _validate_positive(margin, name="TripletMarginLoss.margin")
-        if not isinstance(swap, bool):
-            raise ConfigError(f"TripletMarginLoss.swap must be a boolean, got {swap!r}.")
         if distance_function is not None and not callable(distance_function):
             raise ConfigError("TripletMarginLoss.distance_function must be callable.")
         if isinstance(distance_function, nn.PairwiseDistance):
@@ -198,12 +192,7 @@ class TripletMarginLoss(ContrastiveLoss):
 
 def _validate_positive(value: float, *, name: str, allow_zero: bool = False) -> None:
     """Check numeric options that native losses may silently accept outside their domain."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or (value < 0 if allow_zero else value <= 0)
-    ):
+    if not math.isfinite(value) or (value < 0 if allow_zero else value <= 0):
         kind = "nonnegative" if allow_zero else "positive"
         raise ConfigError(f"{name} must be a finite {kind} number, got {value!r}.")
 

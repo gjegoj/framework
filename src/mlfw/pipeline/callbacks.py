@@ -28,8 +28,8 @@ from mlfw.callbacks import (
     PreviewKind,
     SampleGrid,
     TaskPreview,
+    resolve_epoch_threshold,
 )
-from mlfw.callbacks._schedule import resolve_epoch_threshold
 from mlfw.config import ExperimentConfig, instantiate, resolve_callable
 from mlfw.core import (
     Category,

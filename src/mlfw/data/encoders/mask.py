@@ -18,7 +18,6 @@ from mlfw.data.encoders.base import (
     load_image_cell,
     require_path_column,
     to_contiguous_tensor,
-    validate_ignore_index,
 )
 from mlfw.data.encoders.vocabulary import ClassVocabulary, resolve_classes
 from mlfw.data.registry import input_registry, target_registry
@@ -128,7 +127,7 @@ class MaskEncoder(TargetEncoder):
         self._context = f"MaskEncoder '{name}'"
         self.column: str | None = None if column is None else validate_column(column, context=self._context)
         self.classes = resolve_classes(classes, context=self._context, min_classes=2)
-        self.ignore_index = validate_ignore_index(ignore_index, context=self._context)
+        self.ignore_index = ignore_index
         self.root_dir = Path(root_dir) if root_dir is not None else None
         self._image_input = image_input
         self._file_reader: FileReader | None = None

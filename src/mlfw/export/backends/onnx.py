@@ -106,14 +106,6 @@ class OnnxExporter(Exporter):
         verify: bool = True,
     ) -> None:
         super().__init__(atol=atol, rtol=rtol, verify=verify)
-        if opset is not None and (type(opset) is not int or opset < 1):
-            raise ConfigError(f"OnnxExporter 'opset' must be a positive integer or None, got {opset!r}.")
-        if not isinstance(optimize, bool):
-            raise ConfigError(f"OnnxExporter 'optimize' must be a bool, got {optimize!r}.")
-        if not isinstance(external_data, bool):
-            raise ConfigError(f"OnnxExporter 'external_data' must be a bool, got {external_data!r}.")
-        if not isinstance(generic_names, bool):
-            raise ConfigError(f"OnnxExporter 'generic_names' must be a bool, got {generic_names!r}.")
         self.opset = opset
         self.optimize = optimize
         self.external_data = external_data

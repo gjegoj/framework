@@ -44,13 +44,13 @@ def scheduled_value(
 
 
 def _validate_finite_float(value: float, *, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if not math.isfinite(value):
         raise ConfigError(f"{field} must be a finite number, got {value!r}.")
     return float(value)
 
 
 def _validate_parameter_path(parameter: str) -> str:
-    if not isinstance(parameter, str) or not parameter.strip():
+    if not parameter.strip():
         raise ConfigError(f"Anneal.parameter must be a non-empty string, got {parameter!r}.")
     cleaned = parameter.strip()
     parts = cleaned.split(".")
@@ -98,10 +98,8 @@ class Anneal(Callback):
         until: int | float | None = None,
     ) -> None:
         super().__init__()
-        if not isinstance(task, str) or not task.strip():
+        if not task.strip():
             raise ConfigError(f"Anneal.task must be a non-empty string, got {task!r}.")
-        if schedule not in _SCHEDULES:
-            raise ConfigError(f"Anneal.schedule must be one of {sorted(_SCHEDULES)}, got {schedule!r}.")
 
         self.task = task.strip()
         self.parameter = _validate_parameter_path(parameter)

@@ -793,10 +793,16 @@ def test_inherited_config_uses_explicit_named_order(tmp_path: Path) -> None:
     torch.testing.assert_close(features[:3, 0], torch.tensor([17.0, 18.0, 16.0]))
 
 
-@pytest.mark.parametrize("margin", [0, "invalid"])
-def test_triplet_constructor_errors_include_the_loss_path(tmp_path: Path, margin: int | str) -> None:
+@pytest.mark.parametrize(
+    ("margin", "pattern"),
+    [
+        (0, r"tasks\.score\.loss.*TripletMarginLoss.*margin"),
+        ("invalid", r"tasks\.score\.loss.*triplet.*margin"),
+    ],
+)
+def test_triplet_constructor_errors_include_the_loss_path(tmp_path: Path, margin: int | str, pattern: str) -> None:
     raw = _config(tmp_path, "triplet")
     raw["tasks"]["score"]["loss"]["margin"] = margin
-    with pytest.raises(ConfigError, match=r"tasks\.score\.loss.*TripletMarginLoss.*margin") as error:
+    with pytest.raises(ConfigError, match=pattern) as error:
         build_experiment(ExperimentConfig.model_validate(raw))
     assert error.value.__cause__ is not None

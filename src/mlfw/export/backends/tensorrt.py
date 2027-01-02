@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import torch
 from torch import Tensor
@@ -67,7 +67,8 @@ class TensorRtExporter(Exporter):
     """Build a TensorRT engine for the current GPU with one batch profile and fixed sample shapes.
 
     Args:
-        precision (str): Use the original FP32 graph or convert its internal floating-point operations to FP16.
+        precision (Literal["fp32", "fp16"]): Use the original FP32 graph or convert its internal
+            floating-point operations to FP16.
         min_batch (int): Smallest batch accepted at inference.
         opt_batch (int): Batch for which the builder optimizes kernels.
         max_batch (int): Largest batch accepted at inference.
@@ -84,7 +85,7 @@ class TensorRtExporter(Exporter):
     def __init__(
         self,
         *,
-        precision: str = "fp32",
+        precision: Literal["fp32", "fp16"] = "fp32",
         min_batch: int = 1,
         opt_batch: int = 1,
         max_batch: int = 1,
@@ -95,16 +96,10 @@ class TensorRtExporter(Exporter):
         rtol: float | None = None,
         verify: bool = True,
     ) -> None:
-        if not isinstance(precision, str) or precision not in ("fp32", "fp16"):
-            raise ConfigError(f"TensorRtExporter 'precision' must be 'fp32' or 'fp16', got {precision!r}.")
-        batches = (min_batch, opt_batch, max_batch)
-        if any(type(size) is not int for size in batches) or not 0 < min_batch <= opt_batch <= max_batch:
+        if not 0 < min_batch <= opt_batch <= max_batch:
+            batches = (min_batch, opt_batch, max_batch)
             raise ConfigError(
                 f"TensorRtExporter requires integers 0 < min_batch <= opt_batch <= max_batch, got {batches!r}."
-            )
-        if workspace_mb is not None and (type(workspace_mb) is not int or workspace_mb <= 0):
-            raise ConfigError(
-                f"TensorRtExporter 'workspace_mb' must be a positive integer or None, got {workspace_mb!r}."
             )
         self.precision = precision
         super().__init__(atol=atol, rtol=rtol, verify=verify)

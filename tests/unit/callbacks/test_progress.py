@@ -82,12 +82,9 @@ def test_render_metrics_table_shows_only_active_stage_columns_and_puts_loss_firs
 
 
 def test_metrics_progress_bar_observes_at_stage_boundaries_and_keeps_refresh_read_only() -> None:
-    for bad_filters in ("", [], ["a", "a"], [123]):
+    for bad_filters in ("", [], ["a", "a"]):
         with pytest.raises(ConfigError, match=r"MetricsProgressBar\.metric_filters"):
-            MetricsProgressBar(metric_filters=bad_filters)  # type: ignore[arg-type]
-
-    with pytest.raises(ConfigError, match=r"MetricsProgressBar\.show_per_class"):
-        MetricsProgressBar(show_per_class="yes")  # type: ignore[arg-type]
+            MetricsProgressBar(metric_filters=bad_filters)
 
     bar = MetricsProgressBar(metric_filters=["loss", "acc"])
     pl_module = SimpleNamespace(

@@ -99,7 +99,7 @@ def test_margin_ranking_converts_preferences_and_subtracts_in_fp32() -> None:
     torch.testing.assert_close(scores.grad, scores.new_tensor([[0.5, -0.5], [-0.5, 0.5]]))
 
 
-@pytest.mark.parametrize("margin", [-0.5, float("nan"), float("inf"), True])
+@pytest.mark.parametrize("margin", [-0.5, float("nan"), float("inf")])
 def test_margin_ranking_rejects_invalid_margin(margin: float) -> None:
     with pytest.raises(ConfigError, match="margin"):
         MarginRankingLoss(margin=margin)

@@ -63,24 +63,21 @@ def test_ema_validates_constructor_arguments() -> None:
     assert cb.after == 2
     assert cb.update_every_n_steps == 4
 
-    for bad_decay in (0.0, 1.0, -0.5, 1.2, float("nan"), float("inf"), True, "0.9"):
+    for bad_decay in (0.0, 1.0, -0.5, 1.2, float("nan"), float("inf")):
         with pytest.raises(ConfigError, match=r"EMA\.decay"):
-            EMA(decay=bad_decay)  # type: ignore[arg-type]
+            EMA(decay=bad_decay)
 
-    for bad_after in (0, -1, 0.0, 1.0, 1.5, float("nan"), True, False, "2"):
+    for bad_after in (0, -1, 0.0, 1.0, 1.5, float("nan")):
         with pytest.raises(ConfigError, match=r"EMA\.after"):
-            EMA(after=bad_after)  # type: ignore[arg-type]
+            EMA(after=bad_after)
 
-    for bad_steps in (0, -1, True, 1.5):
+    for bad_steps in (0, -1):
         with pytest.raises(ConfigError, match=r"EMA\.update_every_n_steps"):
-            EMA(update_every_n_steps=bad_steps)  # type: ignore[arg-type]
+            EMA(update_every_n_steps=bad_steps)
 
-    with pytest.raises(ConfigError, match=r"EMA\.use_buffers"):
-        EMA(use_buffers="yes")  # type: ignore[arg-type]
-
-    for bad_device in ("", "  ", "nonexistent_device_xyz", 123):
+    for bad_device in ("", "  ", "nonexistent_device_xyz"):
         with pytest.raises(ConfigError, match=r"EMA\.device"):
-            EMA(device=bad_device)  # type: ignore[arg-type]
+            EMA(device=bad_device)
 
 
 def test_ema_preserves_integer_buffers_while_averaging_floating_buffers() -> None:

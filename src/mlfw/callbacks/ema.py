@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from collections import defaultdict
 from collections.abc import Iterable
 from typing import Any
@@ -73,25 +72,14 @@ class EMA(WeightAveraging):
         use_buffers: bool = True,
         device: str | None = None,
     ) -> None:
-        if (
-            isinstance(decay, bool)
-            or not isinstance(decay, (int, float))
-            or not math.isfinite(decay)
-            or not 0.0 < decay < 1.0
-        ):
+        if not 0.0 < decay < 1.0:
             raise ConfigError(f"EMA.decay must be a finite float in (0, 1), got {decay!r}.")
-        if (
-            isinstance(update_every_n_steps, bool)
-            or not isinstance(update_every_n_steps, int)
-            or update_every_n_steps < 1
-        ):
+        if update_every_n_steps < 1:
             raise ConfigError(
                 f"EMA.update_every_n_steps must be an integer >= 1, got {update_every_n_steps!r}.",
             )
-        if not isinstance(use_buffers, bool):
-            raise ConfigError(f"EMA.use_buffers must be a bool, got {use_buffers!r}.")
         if device is not None:
-            if not isinstance(device, str) or not device.strip():
+            if not device.strip():
                 raise ConfigError(f"EMA.device must be a non-empty device string or None, got {device!r}.")
             try:
                 torch.device(device)

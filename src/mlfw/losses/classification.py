@@ -13,7 +13,6 @@ from torch import Tensor, nn
 from mlfw.core import ConfigError, DataError
 from mlfw.losses.registry import loss_registry
 
-_FOCAL_MODES = frozenset({"multiclass", "binary", "multilabel"})
 _PT_EPS = 1e-7
 
 
@@ -35,12 +34,7 @@ class CrossEntropyLoss(nn.CrossEntropyLoss):
         reduction: str = "mean",
         label_smoothing: float = 0.0,
     ) -> None:
-        if (
-            isinstance(label_smoothing, bool)
-            or not isinstance(label_smoothing, (int, float))
-            or not math.isfinite(label_smoothing)
-            or not 0.0 <= label_smoothing <= 1.0
-        ):
+        if not 0.0 <= label_smoothing <= 1.0:
             raise ConfigError(f"CrossEntropyLoss: label_smoothing must be in [0.0, 1.0], got {label_smoothing!r}.")
         super().__init__(
             weight=weight,
@@ -102,8 +96,6 @@ class BinaryCrossEntropyLoss(nn.Module):
         ignore_index: int | None = None,
     ) -> None:
         super().__init__()
-        if ignore_index is not None and (isinstance(ignore_index, bool) or not isinstance(ignore_index, int)):
-            raise ConfigError(f"BinaryCrossEntropyLoss: ignore_index must be an int or None, got {ignore_index!r}.")
         self.ignore_index = ignore_index
         self.register_buffer("pos_weight", _parse_pos_weight(pos_weight))
 
@@ -158,10 +150,8 @@ class FocalLoss(nn.Module):
         mode: Literal["multiclass", "binary", "multilabel"] = "multiclass",
     ) -> None:
         super().__init__()
-        if isinstance(gamma, bool) or not isinstance(gamma, (int, float)) or not math.isfinite(gamma) or gamma < 0.0:
+        if not math.isfinite(gamma) or gamma < 0.0:
             raise ConfigError(f"FocalLoss: gamma must be >= 0.0, got {gamma}.")
-        if mode not in _FOCAL_MODES:
-            raise ConfigError(f"FocalLoss: mode must be one of {sorted(_FOCAL_MODES)}, got {mode!r}.")
         parsed_alpha = _parse_alpha(alpha)
         if parsed_alpha is not None:
             if mode == "binary" and parsed_alpha.ndim != 0:
@@ -252,25 +242,21 @@ def _masked_mean(values: Tensor, valid: Tensor) -> Tensor:
 def _parse_pos_weight(pos_weight: float | Sequence[float] | None) -> Tensor | None:
     if pos_weight is None:
         return None
-    if isinstance(pos_weight, (int, float)) and not isinstance(pos_weight, bool):
+    if isinstance(pos_weight, (int, float)):
         if not math.isfinite(pos_weight) or pos_weight <= 0.0:
             raise ConfigError(
                 f"BinaryCrossEntropyLoss: pos_weight must be a finite positive number, got {pos_weight!r}."
             )
         return torch.tensor([float(pos_weight)], dtype=torch.float32)
-    if isinstance(pos_weight, Sequence) and not isinstance(pos_weight, (str, bytes, bytearray)):
-        values = list(pos_weight)
-        if not values:
-            raise ConfigError("BinaryCrossEntropyLoss: pos_weight sequence cannot be empty.")
-        for item in values:
-            if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item) or item <= 0.0:
-                raise ConfigError(
-                    f"BinaryCrossEntropyLoss: pos_weight entries must be finite positive numbers, got {item!r}.",
-                )
-        return torch.tensor([float(value) for value in values], dtype=torch.float32)
-    raise ConfigError(
-        f"BinaryCrossEntropyLoss: expected float or sequence for pos_weight, got {type(pos_weight).__name__}.",
-    )
+    values = list(pos_weight)
+    if not values:
+        raise ConfigError("BinaryCrossEntropyLoss: pos_weight sequence cannot be empty.")
+    for item in values:
+        if not math.isfinite(item) or item <= 0.0:
+            raise ConfigError(
+                f"BinaryCrossEntropyLoss: pos_weight entries must be finite positive numbers, got {item!r}.",
+            )
+    return torch.tensor([float(value) for value in values], dtype=torch.float32)
 
 
 def _prepare_binary_inputs(
@@ -327,16 +313,14 @@ def _prepare_binary_inputs(
 def _parse_alpha(alpha: float | Sequence[float] | None) -> Tensor | None:
     if alpha is None:
         return None
-    if isinstance(alpha, (int, float)) and not isinstance(alpha, bool):
-        if not math.isfinite(alpha) or not 0.0 < alpha < 1.0:
+    if isinstance(alpha, (int, float)):
+        if not 0.0 < alpha < 1.0:
             raise ConfigError(f"FocalLoss: scalar alpha must be in (0, 1), got {alpha!r}.")
         return torch.tensor(float(alpha), dtype=torch.float32)
-    if isinstance(alpha, Sequence) and not isinstance(alpha, (str, bytes, bytearray)):
-        values = list(alpha)
-        if not values:
-            raise ConfigError("FocalLoss: alpha sequence cannot be empty.")
-        for item in values:
-            if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item) or item < 0.0:
-                raise ConfigError(f"FocalLoss: alpha weights must be finite non-negative numbers, got {item!r}.")
-        return torch.tensor([float(value) for value in values], dtype=torch.float32)
-    raise ConfigError(f"FocalLoss: expected float or sequence for alpha, got {type(alpha).__name__}.")
+    values = list(alpha)
+    if not values:
+        raise ConfigError("FocalLoss: alpha sequence cannot be empty.")
+    for item in values:
+        if not math.isfinite(item) or item < 0.0:
+            raise ConfigError(f"FocalLoss: alpha weights must be finite non-negative numbers, got {item!r}.")
+    return torch.tensor([float(value) for value in values], dtype=torch.float32)

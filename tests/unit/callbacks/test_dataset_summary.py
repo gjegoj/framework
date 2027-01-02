@@ -100,13 +100,6 @@ def _sample_stats() -> DatasetStatistics:
     )
 
 
-def test_dataset_summary_config_validation() -> None:
-    with pytest.raises(ConfigError, match="include_masks"):
-        DatasetSummary(include_masks="yes")  # type: ignore[arg-type]
-    with pytest.raises(ConfigError, match="title"):
-        DatasetSummary(title="   ")
-
-
 def test_dataset_summary_singleton_conflict(tmp_path: Path) -> None:
     cfg = make_config(tmp_path)
     cfg.callbacks["s1"] = ComponentConfig(target="dataset_summary")

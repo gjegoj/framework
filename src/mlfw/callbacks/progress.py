@@ -14,7 +14,7 @@ from rich.table import Table
 from rich.text import Text
 
 from mlfw.callbacks.registry import callback_registry
-from mlfw.core import ConfigError, Stage, normalize_input_names
+from mlfw.core import Stage, normalize_input_names
 
 log = logging.getLogger(__name__)
 
@@ -172,8 +172,6 @@ class MetricsProgressBar(RichProgressBar):
         header_style: str = _DEFAULT_HEADER_STYLE,
         **options: Any,
     ) -> None:
-        if not isinstance(show_per_class, bool):
-            raise ConfigError(f"MetricsProgressBar.show_per_class must be a bool, got {show_per_class!r}.")
         self._filters = (
             None
             if metric_filters is None

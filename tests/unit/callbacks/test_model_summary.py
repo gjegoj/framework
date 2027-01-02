@@ -5,7 +5,6 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import lightning
-import pytest
 import torch
 from lightning.pytorch.callbacks import RichModelSummary
 from torch import nn
@@ -13,7 +12,7 @@ from torch.utils.data import Dataset
 
 from mlfw.callbacks import TreeModelSummary
 from mlfw.callbacks.model_summary import format_summary_data, tree_names
-from mlfw.core import ConfigError, DatasetInfo, ModelOutput, Sample, Stage, TargetInfo
+from mlfw.core import DatasetInfo, ModelOutput, Sample, Stage, TargetInfo
 from mlfw.tasks import ClassificationTask
 from mlfw.training import TrainingData, TrainingModule
 
@@ -62,7 +61,7 @@ def test_format_summary_data_drops_private_root_modules_and_optional_size_column
     assert without_sizes["Name"] == ["model", "└─ encoder", "tasks"]
 
 
-def test_tree_model_summary_validates_arguments_and_sets_defaults() -> None:
+def test_tree_model_summary_sets_defaults() -> None:
     default_cb = TreeModelSummary()
     assert default_cb._max_depth == 3
     assert default_cb._summarize_kwargs["show_sizes"] is False
@@ -72,13 +71,6 @@ def test_tree_model_summary_validates_arguments_and_sets_defaults() -> None:
     assert full_cb._max_depth == -1
     assert full_cb._summarize_kwargs["show_sizes"] is True
     assert full_cb._summarize_kwargs["header_style"] == "bold green"
-
-    for bad_depth in (-2, True, False, 1.5, "3"):
-        with pytest.raises(ConfigError, match=r"TreeModelSummary\.max_depth"):
-            TreeModelSummary(max_depth=bad_depth)  # type: ignore[arg-type]
-
-    with pytest.raises(ConfigError, match=r"TreeModelSummary\.show_sizes"):
-        TreeModelSummary(show_sizes="no")  # type: ignore[arg-type]
 
 
 def test_tree_model_summary_profiles_flops_from_datamodule_and_clears_example_input() -> None:

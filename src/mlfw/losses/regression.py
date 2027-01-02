@@ -90,7 +90,7 @@ class HLGaussLoss(BinnedRegressionLoss):
 
         if sigma is None:
             resolved_sigma = _DEFAULT_SIGMA_RATIO * float((centers[1:] - centers[:-1]).median().item())
-        elif isinstance(sigma, bool) or not isinstance(sigma, (int, float)) or not math.isfinite(sigma) or sigma <= 0.0:
+        elif not math.isfinite(sigma) or sigma <= 0.0:
             raise ConfigError(f"HLGaussLoss: 'sigma' must be a finite positive number, got {sigma!r}.")
         else:
             resolved_sigma = float(sigma)

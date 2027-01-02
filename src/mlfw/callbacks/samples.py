@@ -38,8 +38,6 @@ from mlviz import (
 
 log = logging.getLogger(__name__)
 
-_IMAGE_FORMATS = ("webp", "jpeg", "png")
-
 type PreviewKind = Literal[
     "classification",
     "binary_classification",
@@ -124,23 +122,8 @@ class SampleGrid(Callback):
         image_quality: int = DEFAULT_IMAGE_QUALITY,
     ) -> None:
         super().__init__()
-        if isinstance(num_images, bool) or not isinstance(num_images, int) or num_images < 1:
-            raise ConfigError(f"samples.num_images must be a positive int, got {num_images!r}.")
-        if isinstance(every_n_epochs, bool) or not isinstance(every_n_epochs, int) or every_n_epochs < 1:
+        if every_n_epochs < 1:
             raise ConfigError(f"samples.every_n_epochs must be a positive int, got {every_n_epochs!r}.")
-        valid_batch_index = batch_index == "random" or (
-            isinstance(batch_index, int) and not isinstance(batch_index, bool) and batch_index >= 0
-        )
-        if not valid_batch_index:
-            raise ConfigError(f"samples.batch_index must be a nonnegative int or 'random', got {batch_index!r}.")
-        if not isinstance(title, str) or not title.strip():
-            raise ConfigError(f"samples.title must be a nonblank string, got {title!r}.")
-        if max_side is not None and (isinstance(max_side, bool) or not isinstance(max_side, int) or max_side < 1):
-            raise ConfigError(f"samples.max_side must be a positive int or None, got {max_side!r}.")
-        if image_format not in _IMAGE_FORMATS:
-            raise ConfigError(f"samples.image_format must be one of {_IMAGE_FORMATS}, got {image_format!r}.")
-        if isinstance(image_quality, bool) or not isinstance(image_quality, int) or not (1 <= image_quality <= 100):
-            raise ConfigError(f"samples.image_quality must be an int in [1, 100], got {image_quality!r}.")
 
         self._stages = _parse_stages(stages)
         self._num_images = num_images

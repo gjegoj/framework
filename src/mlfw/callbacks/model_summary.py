@@ -9,7 +9,6 @@ import lightning
 from lightning.pytorch.callbacks import RichModelSummary
 
 from mlfw.callbacks.registry import callback_registry
-from mlfw.core import ConfigError
 
 _BRANCH = "├─ "
 _LAST = "└─ "
@@ -92,10 +91,6 @@ class TreeModelSummary(RichModelSummary):
         header_style: str = _DEFAULT_HEADER_STYLE,
         **summarize_kwargs: Any,
     ) -> None:
-        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < -1:
-            raise ConfigError(f"TreeModelSummary.max_depth must be an integer >= -1, got {max_depth!r}.")
-        if not isinstance(show_sizes, bool):
-            raise ConfigError(f"TreeModelSummary.show_sizes must be a bool, got {show_sizes!r}.")
         super().__init__(max_depth=max_depth, show_sizes=show_sizes, header_style=header_style, **summarize_kwargs)
 
     @override

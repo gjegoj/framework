@@ -13,11 +13,9 @@ from mlfw.training.registry import scheduler_registry
 
 
 def _validate_ratio(name: str, value: float, *, upper_inclusive: bool) -> float:
-    bound = "[0.0, 1.0]" if upper_inclusive else "[0.0, 1.0)"
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ConfigError(f"WarmupCosineLR '{name}' must be a finite float in {bound}, got {value!r}.")
     in_range = 0.0 <= value <= 1.0 if upper_inclusive else 0.0 <= value < 1.0
     if not in_range:
+        bound = "[0.0, 1.0]" if upper_inclusive else "[0.0, 1.0)"
         raise ConfigError(f"WarmupCosineLR '{name}' must be in {bound}, got {value!r}.")
     return float(value)
 
@@ -47,12 +45,12 @@ class WarmupCosineLR(LRScheduler):
         min_lr_ratio: float = 0.0,
         last_epoch: int = -1,
     ) -> None:
-        if isinstance(T_max, bool) or not isinstance(T_max, int) or T_max < 1:
+        if T_max < 1:
             raise ConfigError(f"WarmupCosineLR 'T_max' must be an integer >= 1, got {T_max!r}.")
         if (warmup_iters is None) == (warmup_ratio is None):
             raise ConfigError("WarmupCosineLR requires exactly one of 'warmup_iters' or 'warmup_ratio'.")
         if warmup_iters is not None:
-            if isinstance(warmup_iters, bool) or not isinstance(warmup_iters, int) or not 0 <= warmup_iters < T_max:
+            if not 0 <= warmup_iters < T_max:
                 raise ConfigError(
                     f"WarmupCosineLR 'warmup_iters' must be an integer in [0, {T_max}), got {warmup_iters!r}."
                 )

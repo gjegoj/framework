@@ -168,10 +168,6 @@ def test_failed_sdk_call_always_closes_handle(sdk: Mock, operation: str) -> None
     [
         (" ", "a", []),
         ("p", "", []),
-        ("p", "a", "foo"),
-        ("p", "a", [True]),
-        ("p", "a", [float("nan")]),
-        ("p", "a", [{}]),
     ],
 )
 def test_clearml_rejects_bad_names_and_tags(project: str, name: str, tags: Any) -> None:
@@ -333,16 +329,6 @@ def test_clearml_renders_supplied_axes_and_preserves_rows(sdk: Mock) -> None:
 
 def test_clearml_validates_artifact_options_and_forwards_output_uri(sdk: Mock) -> None:
     from mlfw.tracking import ClearMLTracker
-
-    invalid_cases: tuple[dict[str, Any], ...] = (
-        {"upload_exports": "yes"},
-        {"upload_checkpoints": 1},
-        {"output_uri": "   "},
-        {"output_uri": 123},
-    )
-    for kwargs in invalid_cases:
-        with pytest.raises(ConfigError):
-            ClearMLTracker("colors", "trial", **kwargs)
 
     tracker = ClearMLTracker("colors", "trial", output_uri="s3://bucket/runs")
     tracker.start({"lr": 0.1})

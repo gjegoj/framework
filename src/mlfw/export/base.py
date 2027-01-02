@@ -86,8 +86,6 @@ def _validate_tolerances(
     defaults: tuple[float, float],
     verify: bool,
 ) -> tuple[float, float]:
-    if not isinstance(verify, bool):
-        raise ConfigError(f"Exporter 'verify' must be a bool, got {verify!r}.")
     if not verify and (atol is not None or rtol is not None):
         raise ConfigError(
             f"Exporter received custom tolerances (atol={atol}, rtol={rtol}) with verify=False. "
@@ -97,7 +95,7 @@ def _validate_tolerances(
     raw_atol = default_atol if atol is None else atol
     raw_rtol = default_rtol if rtol is None else rtol
     for name, value in (("atol", raw_atol), ("rtol", raw_rtol)):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        if not math.isfinite(value) or value < 0:
             raise ConfigError(f"Exporter '{name}' must be a finite nonnegative number, got {value!r}.")
     resolved_atol, resolved_rtol = float(raw_atol), float(raw_rtol)
     if resolved_atol + resolved_rtol <= 0.0:

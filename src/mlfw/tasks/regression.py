@@ -108,7 +108,7 @@ class BinnedRegressionTask(Task):
 
     def __init__(self, target_info: TargetInfo, num_bins: int, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
-        if type(num_bins) is not int or num_bins < 2:
+        if num_bins < 2:
             raise ConfigError(f"{self._context}: num_bins must be an int >= 2, got {num_bins!r}.")
         self.num_bins = num_bins
         self.num_outputs = _require_continuous_target(target_info, context=self._context)

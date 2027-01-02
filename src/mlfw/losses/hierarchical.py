@@ -71,8 +71,6 @@ class HierarchicalLoss(nn.Module):
         ignore_index: int = _INTERNAL_IGNORE_INDEX,
     ) -> None:
         super().__init__()
-        if isinstance(ignore_index, bool) or not isinstance(ignore_index, int):
-            raise ConfigError(f"HierarchicalLoss: ignore_index must be an int, got {ignore_index!r}.")
         if isinstance(leaf_classes, (str, bytes, bytearray)) or not isinstance(leaf_classes, Sequence):
             raise ConfigError(
                 f"HierarchicalLoss: leaf_classes must be an ordered sequence of strings, "

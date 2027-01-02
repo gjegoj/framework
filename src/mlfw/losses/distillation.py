@@ -1,6 +1,7 @@
 """Distances between aligned student and teacher predictions or features."""
 
 from abc import ABC, abstractmethod
+from typing import Literal
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -35,21 +36,14 @@ class LogitKLLoss(DistillationLoss):
     """Temperature-scaled KL divergence from the teacher distribution to the student distribution.
 
     Args:
-        mode (str): Task-supplied mode, one of ``multiclass``, ``binary`` or ``multilabel``.
+        mode (Literal["multiclass", "binary", "multilabel"]): Task-supplied mode.
         temperature (float): Positive divisor for both sets of raw logits. Defaults to 1.
     """
 
-    def __init__(self, mode: str, temperature: float = 1.0) -> None:
+    def __init__(self, mode: Literal["multiclass", "binary", "multilabel"], temperature: float = 1.0) -> None:
         super().__init__()
-        if mode not in ("multiclass", "binary", "multilabel"):
-            raise ConfigError(f"LogitKLLoss mode must be 'multiclass', 'binary' or 'multilabel', got {mode!r}.")
         limits = torch.finfo(torch.float32)
-        if (
-            isinstance(temperature, bool)
-            or not isinstance(temperature, (int, float))
-            or temperature <= 0
-            or not limits.tiny <= temperature * temperature <= limits.max
-        ):
+        if temperature <= 0 or not limits.tiny <= temperature * temperature <= limits.max:
             raise ConfigError(
                 f"LogitKLLoss needs a positive temperature with a representable FP32 square, got {temperature!r}."
             )

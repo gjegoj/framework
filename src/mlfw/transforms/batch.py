@@ -7,7 +7,7 @@ import math
 from abc import abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Self, TypeGuard
+from typing import ClassVar, Self
 
 import torch
 from torch import Tensor
@@ -30,18 +30,14 @@ from mlfw.core import (
 from mlfw.transforms.registry import is_sample_only_transform, transform_registry
 
 
-def _is_finite_number(value: object) -> TypeGuard[int | float]:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
-
-
 def _validate_positive_float(value: float, *, name: str, context: str) -> float:
-    if not _is_finite_number(value) or value <= 0:
+    if not math.isfinite(value) or value <= 0:
         raise ConfigError(f"{context}: '{name}' must be a finite positive number, got {value!r}.")
     return float(value)
 
 
 def _validate_probability(probability: float, *, context: str) -> float:
-    if not _is_finite_number(probability) or not 0.0 <= probability <= 1.0:
+    if not 0.0 <= probability <= 1.0:
         raise ConfigError(f"{context}: 'p' must be in [0, 1], got {probability!r}.")
     return float(probability)
 
@@ -349,14 +345,10 @@ class Mosaic(_BatchMix):
         inputs: str | Sequence[str] | None = None,
     ) -> None:
         super().__init__(p=p, inputs=inputs)
-        if (
-            not isinstance(split_range, Sequence)
-            or isinstance(split_range, (str, bytes, bytearray))
-            or len(split_range) != 2
-        ):
+        if len(split_range) != 2:
             raise ConfigError(f"{self._context}: 'split_range' must be a (low, high) pair, got {split_range!r}.")
         low, high = split_range
-        if not (_is_finite_number(low) and _is_finite_number(high)) or not 0.0 < low <= high < 1.0:
+        if not 0.0 < low <= high < 1.0:
             raise ConfigError(
                 f"{self._context}: 'split_range' must satisfy 0 < low <= high < 1, got {split_range!r}.",
             )

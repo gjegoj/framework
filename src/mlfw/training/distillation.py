@@ -55,7 +55,7 @@ class DistillationTerm(nn.Module):
         weight: float = 1.0,
     ) -> None:
         super().__init__()
-        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0:
+        if not (math.isfinite(weight) and weight > 0):
             raise ConfigError(f"Distillation term weight must be finite and positive, got {weight!r}.")
         self.student = student
         self.teacher = teacher
@@ -105,9 +105,6 @@ class Distillation(nn.Module):
         super().__init__()
         if not terms:
             raise ConfigError("Distillation requires at least one term.")
-        for name in terms:
-            if not name.strip() or "." in name or "/" in name or name == "loss":
-                raise ConfigError(f"Invalid or reserved distillation term name {name!r}.")
         try:
             # Optimizers restore moments by position even when checkpoint weights are keyed by term name.
             self.terms = nn.ModuleDict(dict(sorted(terms.items())))

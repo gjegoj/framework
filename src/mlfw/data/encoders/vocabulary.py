@@ -8,7 +8,8 @@ from typing import Any, NoReturn
 
 from mlfw.core import ConfigError, DataError
 
-type ClassVocabulary = Sequence[str] | Mapping[int, str] | str | Path
+# Separate int/str Mapping arms are required for mypy key invariance while supporting JSON round-trip string keys.
+type ClassVocabulary = Sequence[str] | Mapping[int, str] | Mapping[str, str] | Mapping[int | str, str] | str | Path
 
 
 def _load_classes_from_file(path: Path, *, context: str) -> list[str]:
@@ -64,7 +65,7 @@ def resolve_classes(classes: ClassVocabulary, *, context: str, min_classes: int 
     """Resolve an explicit class vocabulary from a list, ``{index: name}`` mapping, or ``.txt`` file.
 
     Args:
-        classes (Sequence[str] | Mapping[int, str] | str | Path): Ordered class names, contiguous ``0..N-1`` index
+        classes (ClassVocabulary): Ordered class names, contiguous ``0..N-1`` index
             mapping, or path to a text file with one class name per line.
         context (str): Caller prefix for error messages.
         min_classes (int): Minimum required number of classes. Defaults to ``1``.

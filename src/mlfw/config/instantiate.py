@@ -10,6 +10,7 @@ from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from pydantic import ValidationError
 
+from mlfw.config._typecheck import validate_param_types
 from mlfw.config.introspect import read_parameters, unwrap_callable
 from mlfw.config.schema import ComponentConfig
 from mlfw.core.errors import ConfigError, RegistryError
@@ -51,6 +52,14 @@ def validate_component(
             user_kwargs,
             framework_kwargs=framework_kwargs,
             deferred_params=injected,
+        )
+        active_coercers = registry.type_coercers() if registry is not None else CATALOG.type_coercers()
+        validate_param_types(
+            factory,
+            user_kwargs,
+            active_coercers,
+            label=config.target,
+            allow_nested_targets=True,
         )
     except (ConfigError, RegistryError) as exc:
         message = str(exc)
@@ -109,6 +118,13 @@ def instantiate(
         raise ConfigError(
             f"Component '{config.target}' received conflicting framework-injected parameter(s): {collisions}.",
         )
+    validate_param_types(
+        factory,
+        user_kwargs,
+        active_coercers,
+        label=config.target,
+        allow_nested_targets=False,
+    )
     call_kwargs = _coerce_args(factory, {**user_kwargs, **injected_kwargs}, active_coercers, label=config.target)
     try:
         return factory(**call_kwargs)

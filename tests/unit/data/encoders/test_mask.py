@@ -55,8 +55,6 @@ def test_mask_encoder_resolves_classes_from_file_and_requires_at_least_two(tmp_p
 
     with pytest.raises(ConfigError, match="at least 2"):
         MaskEncoder(name="seg", column="mask", classes=["background"])
-    with pytest.raises(ConfigError, match="ignore_index"):
-        MaskEncoder(name="seg", column="mask", classes=["bg", "fg"], ignore_index=True)
 
 
 def test_target_mask_paths_are_required_before_decoding() -> None:

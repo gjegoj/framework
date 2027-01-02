@@ -255,7 +255,7 @@ class Task(nn.Module, ABC):
 
     def set_weight(self, weight: float) -> None:
         """Validate and update the nonnegative task loss weight."""
-        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
+        if not math.isfinite(weight) or weight < 0:
             raise ConfigError(f"{self._context}: weight must be a finite nonnegative number, got {weight!r}.")
         self.weight = float(weight)
 

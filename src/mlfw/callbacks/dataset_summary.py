@@ -17,7 +17,6 @@ from rich.text import Text
 from mlfw.callbacks.registry import callback_registry
 from mlfw.core import (
     CategoryData,
-    ConfigError,
     DatasetStatistics,
     HtmlTracker,
     IdentityData,
@@ -221,10 +220,6 @@ class DatasetSummary(Callback):
 
     def __init__(self, *, include_masks: bool = False, title: str = "dataset") -> None:
         super().__init__()
-        if not isinstance(include_masks, bool):
-            raise ConfigError(f"dataset_summary.include_masks must be a bool, got {include_masks!r}.")
-        if not isinstance(title, str) or not title.strip():
-            raise ConfigError(f"dataset_summary.title must be a nonblank string, got {title!r}.")
         self._include_masks = include_masks
         self._title = title.strip()
         self._report_name: str = self._title

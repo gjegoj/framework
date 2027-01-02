@@ -128,8 +128,6 @@ def test_metric_learning_task_validation_errors() -> None:
     valid_info = TargetInfo(name="id", classes=("a", "b"), open_set=True)
     with pytest.raises(ConfigError, match="embedding_dim"):
         MetricLearningTask(valid_info, embedding_dim=0)
-    with pytest.raises(ConfigError, match="embedding_dim"):
-        MetricLearningTask(valid_info, embedding_dim=True)
     with pytest.raises(ConfigError, match="global"):
         MetricLearningTask(
             TargetInfo(name="id", classes=("a", "b"), geometry=Geometry.MASK),

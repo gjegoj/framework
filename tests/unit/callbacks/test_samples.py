@@ -106,30 +106,14 @@ def _decode_data_uri(uri: str) -> np.ndarray[Any, Any]:
 
 
 def test_sample_grid_validation_errors() -> None:
-    with pytest.raises(ConfigError, match="num_images"):
-        SampleGrid(num_images=0)
     with pytest.raises(ConfigError, match="every_n_epochs"):
         SampleGrid(every_n_epochs=0)
-    with pytest.raises(ConfigError, match="batch_index"):
-        SampleGrid(batch_index=-1)
-    with pytest.raises(ConfigError, match="batch_index"):
-        SampleGrid(batch_index="foo")  # type: ignore[arg-type]
-    with pytest.raises(ConfigError, match="batch_index"):
-        SampleGrid(batch_index=True)
-    with pytest.raises(ConfigError, match="title"):
-        SampleGrid(title="   ")
     with pytest.raises(ConfigError, match="stages"):
         SampleGrid(stages=[])
     with pytest.raises(ConfigError, match="unknown stage"):
         SampleGrid(stages=["predict"])
     with pytest.raises(ConfigError, match="duplicate"):
         SampleGrid(stages=["val", "val"])
-    with pytest.raises(ConfigError, match="max_side"):
-        SampleGrid(max_side=0)
-    with pytest.raises(ConfigError, match="image_format"):
-        SampleGrid(image_format="gif")  # type: ignore[arg-type]
-    with pytest.raises(ConfigError, match="image_quality"):
-        SampleGrid(image_quality=101)
 
 
 def test_sample_grid_renders_all_seven_task_families_and_denormalizes(tmp_path: Path) -> None:

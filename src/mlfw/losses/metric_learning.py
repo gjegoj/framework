@@ -39,8 +39,6 @@ class CosineArcFaceLoss(nn.Module):
         super().__init__()
         self.margin = _validate_margin(margin, context="CosineArcFaceLoss")
         self.scale = _validate_scale(scale, context="CosineArcFaceLoss")
-        if ignore_index is not None and (isinstance(ignore_index, bool) or not isinstance(ignore_index, int)):
-            raise ConfigError(f"CosineArcFaceLoss: ignore_index must be an int or None, got {ignore_index!r}.")
         self.ignore_index = ignore_index
 
     def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
@@ -81,12 +79,15 @@ class ArcFaceLoss(nn.Module):
         ignore_index: int | None = None,
     ) -> None:
         super().__init__()
-        self.num_classes = _validate_positive_int(num_classes, name="num_classes", context="ArcFaceLoss", min_value=2)
-        self.embedding_dim = _validate_positive_int(embedding_dim, name="embedding_dim", context="ArcFaceLoss")
+        if num_classes < 2 or embedding_dim < 1:
+            raise ConfigError(
+                f"ArcFaceLoss requires num_classes >= 2 and embedding_dim >= 1, "
+                f"got num_classes={num_classes!r}, embedding_dim={embedding_dim!r}."
+            )
+        self.num_classes = num_classes
+        self.embedding_dim = embedding_dim
         self.margin = _validate_margin(margin, context="ArcFaceLoss")
         self.scale = _validate_scale(scale, context="ArcFaceLoss")
-        if ignore_index is not None and (isinstance(ignore_index, bool) or not isinstance(ignore_index, int)):
-            raise ConfigError(f"ArcFaceLoss: ignore_index must be an int or None, got {ignore_index!r}.")
         self.ignore_index = ignore_index
 
         self.prototypes = nn.Parameter(torch.empty(self.num_classes, self.embedding_dim))
@@ -111,23 +112,15 @@ class ArcFaceLoss(nn.Module):
 
 
 def _validate_margin(margin: float, *, context: str) -> float:
-    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin):
-        raise ConfigError(f"{context}: margin must be a finite number in [0, pi), got {margin!r}.")
     if not 0.0 <= margin < math.pi:
-        raise ConfigError(f"{context}: margin must be in [0, pi), got {margin!r}.")
+        raise ConfigError(f"{context}: margin must be a finite number in [0, pi), got {margin!r}.")
     return float(margin)
 
 
 def _validate_scale(scale: float, *, context: str) -> float:
-    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0.0:
+    if not math.isfinite(scale) or scale <= 0.0:
         raise ConfigError(f"{context}: scale must be a finite positive number, got {scale!r}.")
     return float(scale)
-
-
-def _validate_positive_int(value: int, *, name: str, context: str, min_value: int = 1) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
-        raise ConfigError(f"{context}: '{name}' must be an integer >= {min_value}, got {value!r}.")
-    return value
 
 
 def _angular_margin_loss(

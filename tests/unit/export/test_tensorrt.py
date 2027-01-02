@@ -6,7 +6,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import torch
@@ -40,25 +40,9 @@ def test_tensorrt_config_needs_no_runtime(monkeypatch: pytest.MonkeyPatch, tmp_p
 @pytest.mark.parametrize(
     "options",
     [
-        {"precision": "bf16"},
-        {"precision": 16},
-        {"min_batch": True},
-        {"opt_batch": True},
-        {"max_batch": True},
-        {"min_batch": 1.0},
-        {"opt_batch": 1.0},
-        {"max_batch": 2.5},
         {"min_batch": 0},
         {"min_batch": 2, "max_batch": 3},
         {"opt_batch": 3, "max_batch": 2},
-        {"workspace_mb": True},
-        {"workspace_mb": 0},
-        {"workspace_mb": -1},
-        {"workspace_mb": 1.5},
-        {"opset": False},
-        {"opset": 0},
-        {"generic_names": 1},
-        {"verify": 1},
         {"verify": False, "atol": 0.1},
         {"verify": False, "rtol": 0.1},
         {"atol": -1},
@@ -130,7 +114,7 @@ class TestTensorRtEngine:
         pytest.importorskip("tensorrt")
 
     @pytest.mark.parametrize("precision", ["fp32", "fp16"])
-    def test_dynamic_conv_parity_and_reload(self, tmp_path: Path, precision: str) -> None:
+    def test_dynamic_conv_parity_and_reload(self, tmp_path: Path, precision: Literal["fp32", "fp16"]) -> None:
         model = _ConvModel()
         model.add_head("label", "embedding", LinearHead(8, 3))
         graph = DeployableModel(model, ["image"], ["label"]).eval()

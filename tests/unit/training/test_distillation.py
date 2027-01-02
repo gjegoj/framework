@@ -260,8 +260,18 @@ def test_non_scalar_loss_is_rejected() -> None:
         distillation(ModelOutput({"score": torch.zeros(2, 1)}), _batch().inputs)
 
 
-@pytest.mark.parametrize("name", ["loss", "eval", "a.b", "a/b", " "])
-def test_invalid_term_name_is_rejected(name: str) -> None:
+def test_invalid_term_name_is_rejected() -> None:
     term = DistillationTerm(student=_score, teacher=_score, loss=nn.MSELoss())
     with pytest.raises(ConfigError, match="term"):
-        Distillation(teacher=_Scorer(), terms={name: term})
+        Distillation(teacher=_Scorer(), terms={"eval": term})
+
+
+def test_empty_terms_are_rejected() -> None:
+    with pytest.raises(ConfigError, match="at least one term"):
+        Distillation(teacher=_Scorer(), terms={})
+
+
+@pytest.mark.parametrize("bad_weight", [0, -0.5, float("nan"), float("inf")])
+def test_non_positive_or_non_finite_weight_is_rejected(bad_weight: float) -> None:
+    with pytest.raises(ConfigError, match="weight"):
+        DistillationTerm(student=_score, teacher=_score, loss=nn.MSELoss(), weight=bad_weight)

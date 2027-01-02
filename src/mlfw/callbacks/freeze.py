@@ -49,8 +49,6 @@ class Freeze(Callback):
         train_bn: bool = False,
     ) -> None:
         super().__init__()
-        if not isinstance(train_bn, bool):
-            raise ConfigError(f"Freeze.train_bn must be a bool, got {train_bn!r}.")
         self.modules = normalize_input_names(modules, field="Freeze.modules")
         self.until = validate_epoch_threshold(until, field="Freeze.until")
         self.train_bn = train_bn

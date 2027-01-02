@@ -97,9 +97,6 @@ def test_group_split_preserves_numeric_order_and_normalizes_mixed_keys() -> None
         (0.5, -0.1, 42),
         (0.6, 0.4, 42),
         (0.7, 0.5, 42),
-        (0.2, False, 42),
-        (True, 0.0, 42),
-        (0.2, 0.0, True),
     ],
 )
 def test_ratio_splits_reject_invalid_init_params(val_size: Any, test_size: Any, seed: Any) -> None:
@@ -116,7 +113,6 @@ def test_ratio_splits_reject_invalid_init_params(val_size: Any, test_size: Any, 
         (lambda: ColumnSplit(mapping={"tr": "unknown"}), "stage"),
         (lambda: StratifiedSplit(column=""), "column"),
         (lambda: StratifiedSplit(column="y", bins=1), "bins"),
-        (lambda: StratifiedSplit(column="y", bins=True), "bins"),
         (lambda: GroupSplit(column="   "), "column"),
     ],
 )

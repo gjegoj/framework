@@ -69,8 +69,6 @@ class MnnExporter(Exporter):
         rtol: float | None = None,
         verify: bool = True,
     ) -> None:
-        if not isinstance(fp16, bool):
-            raise ConfigError(f"MnnExporter 'fp16' must be a bool, got {fp16!r}.")
         self.fp16 = fp16
         super().__init__(atol=atol, rtol=rtol, verify=verify)
         self._onnx = OnnxExporter(opset=opset, generic_names=generic_names, verify=False)

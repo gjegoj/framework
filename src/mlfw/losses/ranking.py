@@ -63,7 +63,7 @@ class MarginRankingLoss(RankingLoss):
 
     def __init__(self, margin: float = 0.0) -> None:
         super().__init__()
-        if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin) or margin < 0:
+        if not math.isfinite(margin) or margin < 0:
             raise ConfigError(f"MarginRankingLoss.margin must be finite and nonnegative, got {margin!r}.")
         self.margin = float(margin)
 

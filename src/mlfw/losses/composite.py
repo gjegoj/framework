@@ -37,8 +37,6 @@ class CompositeLoss(nn.Module):
                 raise ConfigError(
                     f"CompositeLoss: child '{name}' must be a torch.nn.Module, got {type(module).__name__}.",
                 )
-        if weights is not None and not isinstance(weights, Mapping):
-            raise ConfigError(f"CompositeLoss: weights must be a mapping or None, got {type(weights).__name__}.")
         raw_weights = dict(weights) if weights is not None else {}
         unknown = sorted(set(raw_weights) - set(losses))
         if unknown:
@@ -109,6 +107,6 @@ def validate_term_name(name: str, *, context: str = "CompositeLoss") -> None:
 
 def validate_term_weight(name: str, weight: float, *, context: str = "CompositeLoss") -> float:
     """Validate a finite nonnegative scalar weight and return it as ``float``."""
-    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0.0:
+    if not math.isfinite(weight) or weight < 0.0:
         raise ConfigError(f"{context}: weight for '{name}' must be a finite nonnegative number, got {weight!r}.")
     return float(weight)

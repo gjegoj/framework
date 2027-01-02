@@ -33,12 +33,10 @@ def test_weighted_class_sampler_rejects_oversubscription_without_replacement() -
         ({"column": "   "}, "column"),
         ({"column": "y", "num_samples": 0}, "num_samples"),
         ({"column": "y", "num_samples": -3}, "num_samples"),
-        ({"column": "y", "num_samples": True}, "num_samples"),
         ({"column": "y", "power": 0.0}, "power"),
         ({"column": "y", "power": -0.5}, "power"),
         ({"column": "y", "power": 1.5}, "power"),
         ({"column": "y", "power": float("nan")}, "power"),
-        ({"column": "y", "power": True}, "power"),
     ],
 )
 def test_weighted_class_sampler_rejects_invalid_init_params(

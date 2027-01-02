@@ -793,11 +793,6 @@ def test_progress_callback_and_argument_validation(tmp_path: Path) -> None:
     assert events[-1] == (6, 6)
 
     with (
-        pytest.raises(ConfigError, match="mode"),
-        cached_dataset_files({"train": ds}, splits=("train",), mode="invalid", max_bytes=1024),  # type: ignore[arg-type]
-    ):
-        pass
-    with (
         pytest.raises(ConfigError, match="max_bytes"),
         cached_dataset_files({"train": ds}, splits=("train",), mode="decoded", max_bytes=0),
     ):

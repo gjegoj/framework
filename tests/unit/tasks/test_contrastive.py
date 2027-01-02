@@ -297,7 +297,7 @@ def test_contrastive_task_supports_custom_embedding_loss_and_enforces_scalar_out
         task.compute_loss(ModelOutput(outputs={"custom": torch.randn(2, 2, 3)}), _empty_target_batch(2), Stage.TRAIN)
 
 
-@pytest.mark.parametrize("embedding_dim", [0, -1, True])
+@pytest.mark.parametrize("embedding_dim", [0, -1])
 def test_contrastive_task_rejects_invalid_embedding_dim(embedding_dim: int) -> None:
     with pytest.raises(ConfigError, match="embedding_dim"):
         ContrastiveTask(TargetInfo("bad", has_target=False), embedding_dim=embedding_dim)
@@ -307,7 +307,7 @@ def test_contrastive_task_allows_zero_weight() -> None:
     assert ContrastiveTask(TargetInfo("aux", has_target=False), embedding_dim=2, weight=0.0).weight == 0.0
 
 
-@pytest.mark.parametrize("weight", [-1.0, float("inf"), float("nan"), True])
+@pytest.mark.parametrize("weight", [-1.0, float("inf"), float("nan")])
 def test_contrastive_task_rejects_invalid_weight(weight: float) -> None:
     with pytest.raises(ConfigError, match="weight"):
         ContrastiveTask(TargetInfo("bad", has_target=False), embedding_dim=4, weight=weight)

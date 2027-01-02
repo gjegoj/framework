@@ -1,5 +1,6 @@
 """Callback component registrations."""
 
+from mlfw.callbacks._schedule import resolve_epoch_threshold
 from mlfw.callbacks.anneal import Anneal
 from mlfw.callbacks.dataset_summary import DatasetSummary
 from mlfw.callbacks.ema import EMA
@@ -28,4 +29,5 @@ __all__ = [
     "TaskPreview",
     "TreeModelSummary",
     "callback_registry",
+    "resolve_epoch_threshold",
 ]

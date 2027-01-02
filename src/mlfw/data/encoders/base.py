@@ -11,15 +11,8 @@ import numpy as np
 import pandas as pd
 import torch
 
-from mlfw.core import ConfigError, DataError
+from mlfw.core import DataError
 from mlfw.data.columns import read_cell, require_column_values
-
-
-def validate_ignore_index(ignore_index: int | None, *, context: str) -> int | None:
-    """Ensure ``ignore_index`` is either ``None`` or a plain integer (not ``bool``)."""
-    if ignore_index is not None and type(ignore_index) is not int:
-        raise ConfigError(f"{context}: 'ignore_index' must be an int or None, got {ignore_index!r}.")
-    return ignore_index
 
 
 def require_path_column(frame: pd.DataFrame, column: str, *, context: str) -> None:

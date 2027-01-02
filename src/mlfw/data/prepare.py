@@ -28,7 +28,7 @@ from mlfw.core import (
 )
 from mlfw.data.dataset import TableDataset
 from mlfw.data.samplers import TrainSampler
-from mlfw.data.sources import cap_frame, validate_max_samples
+from mlfw.data.sources import _cap_frame_validated, validate_max_samples
 from mlfw.data.splits import split_table, validate_split_names
 
 log = logging.getLogger(__name__)
@@ -125,7 +125,7 @@ def _prepare_frames(
         raise DataError(f"Dataset must contain a non-empty '{Stage.TRAIN}' split.")
     if max_samples is not None:
         log.info("Capping each split to max_samples=%s", max_samples)
-    return {stage: cap_frame(frame, max_samples) for stage, frame in frames.items() if len(frame) > 0}
+    return {stage: _cap_frame_validated(frame, max_samples) for stage, frame in frames.items() if len(frame) > 0}
 
 
 def _validate_inputs(frames: Mapping[str, pd.DataFrame], encoders: Mapping[str, InputEncoder], *, role: str) -> None:

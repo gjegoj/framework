@@ -51,17 +51,15 @@ def _validate_partition(splits: Mapping[str, list[int]], rows: int) -> None:
         raise DataError(f"Row position {assigned.index(None)} has no split. Filter unwanted rows in the DataSource.")
 
 
-def _validate_ratio_params(val_size: float, test_size: float, seed: int) -> None:
-    if isinstance(val_size, bool) or not 0.0 < val_size < 1.0:
+def _validate_ratio_params(val_size: float, test_size: float) -> None:
+    if not 0.0 < val_size < 1.0:
         raise ConfigError(f"Split 'val_size' must be in (0, 1), got {val_size!r}.")
-    if isinstance(test_size, bool) or not 0.0 <= test_size < 1.0:
+    if not 0.0 <= test_size < 1.0:
         raise ConfigError(f"Split 'test_size' must be in [0, 1), got {test_size!r}.")
     if val_size + test_size >= 1.0:
         raise ConfigError(
             f"Split ratios 'val_size + test_size' must be strictly < 1.0, got {val_size} + {test_size}.",
         )
-    if isinstance(seed, bool) or not isinstance(seed, int):
-        raise ConfigError(f"Split 'seed' must be an int, got {seed!r}.")
 
 
 def _require_non_empty(frame: pd.DataFrame) -> None:
@@ -124,7 +122,12 @@ def _split_indices(
 class ColumnSplit(SplitStrategy):
     """Partitions rows according to explicit subset labels in a table column."""
 
-    def __init__(self, column: str = "split", mapping: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        column: str = "split",
+        # Separate str/int Mapping arms are required for mypy key invariance while supporting JSON round-trip keys.
+        mapping: Mapping[str, str] | Mapping[int, str] | Mapping[str | int, str] | None = None,
+    ) -> None:
         self.column = validate_column(column, context="ColumnSplit")
         if mapping is None:
             self.mapping: dict[str, str] | None = None
@@ -172,7 +175,7 @@ class RandomSplit(SplitStrategy):
     """Randomly partitions rows into `train`, `val`, and optional `test` subsets."""
 
     def __init__(self, val_size: float = 0.2, test_size: float = 0.0, seed: int = 42) -> None:
-        _validate_ratio_params(val_size, test_size, seed)
+        _validate_ratio_params(val_size, test_size)
         self.val_size = val_size
         self.test_size = test_size
         self.seed = seed
@@ -204,8 +207,8 @@ class StratifiedSplit(SplitStrategy):
         bins: int | None = None,
     ) -> None:
         self.column = validate_column(column, context="StratifiedSplit")
-        _validate_ratio_params(val_size, test_size, seed)
-        if bins is not None and (isinstance(bins, bool) or not isinstance(bins, int) or bins < 2):
+        _validate_ratio_params(val_size, test_size)
+        if bins is not None and bins < 2:
             raise ConfigError(f"StratifiedSplit: 'bins' must be an int >= 2, got {bins!r}.")
         self.val_size = val_size
         self.test_size = test_size
@@ -260,7 +263,7 @@ class GroupSplit(SplitStrategy):
         seed: int = 42,
     ) -> None:
         self.column = validate_column(column, context="GroupSplit")
-        _validate_ratio_params(val_size, test_size, seed)
+        _validate_ratio_params(val_size, test_size)
         self.val_size = val_size
         self.test_size = test_size
         self.seed = seed

@@ -533,9 +533,7 @@ def test_albumentations_pipeline_independent_vs_shared_draws_and_fixed_seed() ->
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({"views": True}, "views"),
         ({"views": 0}, "views"),
-        ({"independent": 1}, "independent"),
         ({"views": 2, "independent": True}, "cannot be combined"),
         ({"inputs": ("a", "b"), "views": 2}, "exactly one"),
     ],

@@ -62,10 +62,8 @@ class ClearMLTracker(ExperimentTracker):
         output_uri: str | bool | None = None,
     ) -> None:
         for key, value in (("project_name", project_name), ("task_name", task_name)):
-            if not isinstance(value, str) or not value.strip():
+            if not value.strip():
                 raise ConfigError(f"ClearML {key} must be a nonblank string, got {value!r}.")
-        if not isinstance(tags, Sequence) or isinstance(tags, (str, bytes, bytearray)):
-            raise ConfigError(f"ClearML tags must be a sequence of strings, numbers, or None, got {tags!r}.")
         normalized_tags: list[str] = []
         for tag in tags:
             if tag is None:
@@ -74,22 +72,8 @@ class ClearMLTracker(ExperimentTracker):
                 cleaned = tag.strip()
                 if cleaned:
                     normalized_tags.append(cleaned)
-            elif isinstance(tag, (int, float)) and not isinstance(tag, bool) and math.isfinite(tag):
-                normalized_tags.append(str(tag))
             else:
-                raise ConfigError(f"ClearML tags must be a sequence of strings, numbers, or None, got {tags!r}.")
-        if not isinstance(upload_exports, bool):
-            raise ConfigError(f"ClearML upload_exports must be a bool, got {upload_exports!r}.")
-        if not isinstance(upload_checkpoints, bool):
-            raise ConfigError(f"ClearML upload_checkpoints must be a bool, got {upload_checkpoints!r}.")
-        if (
-            output_uri is not None
-            and not isinstance(output_uri, bool)
-            and (not isinstance(output_uri, str) or not output_uri.strip())
-        ):
-            raise ConfigError(
-                f"ClearML output_uri must be a nonblank URI string, bool, or None, got {output_uri!r}.",
-            )
+                normalized_tags.append(str(tag))
         self.project_name = project_name
         self.task_name = task_name
         self.tags = list(dict.fromkeys(normalized_tags))

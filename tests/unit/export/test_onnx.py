@@ -15,7 +15,7 @@ from PIL import Image
 from torch import Tensor, nn
 
 from mlfw.config import ExperimentConfig
-from mlfw.core import Category, ComponentCatalog, ConfigError, ExportError, Layout, TargetInfo, TensorInfo
+from mlfw.core import Category, ComponentCatalog, ExportError, Layout, TargetInfo, TensorInfo
 from mlfw.export import DeployableModel, OnnxExporter, export_model
 from mlfw.models import ImageModel, LinearHead, Model
 from mlfw.pipeline import export_checkpoint, load_builtin_packages, run_experiment
@@ -75,20 +75,6 @@ def _make_multitask_graph() -> DeployableModel:
         "age": resolve_task_export(age_task)[1],
     }
     return DeployableModel(model, ["left", "right"], outputs)
-
-
-def test_onnx_exporter_validates_constructor_options() -> None:
-    invalid_cases: tuple[dict[str, Any], ...] = (
-        {"opset": 0},
-        {"opset": -1},
-        {"opset": True},
-        {"optimize": "yes"},
-        {"external_data": 1},
-        {"generic_names": "yes"},
-    )
-    for kwargs in invalid_cases:
-        with pytest.raises(ConfigError):
-            OnnxExporter(**kwargs)
 
 
 def test_onnx_exporter_writes_named_dynamic_graph_and_fuses_batchnorm(tmp_path: Path) -> None:

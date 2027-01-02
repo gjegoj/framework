@@ -171,8 +171,8 @@ def test_cap_frame_samples_deterministically_by_count_and_fraction() -> None:
     assert len(cap_frame(sorted_frame.iloc[:0], 0.5)) == 0
 
 
-@pytest.mark.parametrize("bad_cap", [0, -5, 0.0, -0.5, 1.5, float("nan"), float("inf"), True, False])
-def test_cap_frame_rejects_invalid_max_samples(bad_cap: Any) -> None:
+@pytest.mark.parametrize("bad_cap", [0, -5, 0.0, -0.5, 1.5, float("nan"), float("inf")])
+def test_cap_frame_rejects_invalid_max_samples(bad_cap: float) -> None:
     frame = pd.DataFrame({"label": ["a", "b"]})
     with pytest.raises(ConfigError, match="max_samples"):
         cap_frame(frame, bad_cap)

@@ -40,7 +40,7 @@ class Rotate90WithTarget(albumentations.RandomRotate90):
         group_element: RotationElement | None = None,
         group_elements: Sequence[RotationElement] | None = None,
     ) -> None:
-        if not isinstance(task, str) or not task.strip():
+        if not task.strip():
             raise ConfigError(f"Rotate90WithTarget: 'task' must be a non-empty string, got {task!r}.")
         elements = tuple(group_elements) if group_elements is not None else None
         super().__init__(p=p, group_element=group_element, group_elements=elements)

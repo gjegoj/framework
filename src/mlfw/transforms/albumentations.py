@@ -135,10 +135,8 @@ class AlbumentationsPipeline(ImageTransformPipeline):
                 "AlbumentationsPipeline: 'additional_targets' is derived from 'inputs', 'masks', and 'aux_masks' "
                 "and cannot be set manually.",
             )
-        if type(views) is not int or views < 1:
+        if views < 1:
             raise ConfigError(f"AlbumentationsPipeline: 'views' must be a positive integer, got {views!r}.")
-        if type(independent) is not bool:
-            raise ConfigError(f"AlbumentationsPipeline: 'independent' must be a bool, got {independent!r}.")
         if views > 1 and independent:
             raise ConfigError("AlbumentationsPipeline: 'views' > 1 and 'independent=True' cannot be combined.")
         self.views = views

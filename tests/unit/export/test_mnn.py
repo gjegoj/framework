@@ -71,9 +71,6 @@ def test_mnn_exporter_validates_options_and_selects_precision_tolerances() -> No
     assert MnnExporter(verify=False, fp16=True).verify is False
 
     invalid_cases: tuple[dict[str, Any], ...] = (
-        {"fp16": "yes"},
-        {"opset": 0},
-        {"generic_names": 1},
         {"verify": False, "atol": 1e-2},
         {"verify": False, "atol": 1e-4},
         {"atol": -1.0},

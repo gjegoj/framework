@@ -45,7 +45,7 @@ class MetricLearningTask(Task):
 
     def __init__(self, target_info: TargetInfo, embedding_dim: int, *, weight: float = 1.0) -> None:
         super().__init__(target_info, weight=weight)
-        if type(embedding_dim) is not int or embedding_dim < 1:
+        if embedding_dim < 1:
             raise ConfigError(
                 f"{self._context}: embedding_dim must be a positive integer, got {embedding_dim!r}.",
             )

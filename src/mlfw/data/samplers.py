@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from abc import ABC, abstractmethod
 from collections import Counter
 
@@ -53,16 +52,9 @@ class WeightedClassSampler(TrainSampler):
         replacement: bool = True,
     ) -> None:
         self.column = validate_column(column, context="WeightedClassSampler")
-        if (
-            isinstance(power, bool)
-            or not isinstance(power, (int, float))
-            or not math.isfinite(power)
-            or not (0.0 < power <= 1.0)
-        ):
+        if not 0.0 < power <= 1.0:
             raise ConfigError(f"WeightedClassSampler: 'power' must be in (0.0, 1.0], got {power!r}.")
-        if num_samples is not None and (
-            isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1
-        ):
+        if num_samples is not None and num_samples < 1:
             raise ConfigError(f"WeightedClassSampler: 'num_samples' must be an int >= 1, got {num_samples!r}.")
         self.power = float(power)
         self.num_samples = num_samples
