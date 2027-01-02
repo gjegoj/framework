@@ -34,10 +34,9 @@ Deferred ideas and future features tracked here to avoid adding code without an 
 - **Done (`test`):** Automatic single-pass per-source scalar metrics on `Stage.TEST` when a split has `> 1` `_source`, routed onto overall metric charts as `test/<source>`, summarized overall-only in `SummaryTracker`, hidden from `MetricsProgressBar`, and rendered in a `Test by source` Rich table (`mlfw train` and `mlfw test`).
 - **Deferred:** Extending per-source breakdown to `Stage.VAL` if needed.
 
-### Revisit Top-Level Package Layout After Core Capability Modules Settle
+### Revisit Top-Level Package Layout After Core Capability Modules Settle (DONE)
 - **Why:** Reduce top-level package sprawl once `models/`, `losses/`, `metrics/`, `tasks/`, `training/`, and `callbacks/` reach their real scope without introducing package dependency cycles.
-- **What's needed:**
-  - Evaluate folding Lightning-only `callbacks/` under `training/callbacks/` and (if still small) grouping `losses/` + `metrics/` under `tasks/`, while keeping `transforms/` separate from `data/` and preserving the acyclic layering rules in `tests/test_layering.py`.
+- **Decision (2027-01-02):** Kept the current flat 14-package layout; `callbacks/` (~2.2k LOC) and `losses/` (~1.8k LOC) outgrew subpackage size and preserve distinct third-party quarantines (`mlviz`/`rich` vs. `torchmetrics`/`smp`) and 1-to-1 alignment with YAML sections.
 
 ## 2026-12-09
 
@@ -220,3 +219,35 @@ Deferred ideas and future features tracked here to avoid adding code without an 
   is kept as a deprecated migration stub that logs a warning and raises `ExportError` guiding users to `pt2` or `onnx`.
 - **What's needed:** Delete `src/mlfw/export/backends/torchscript.py`, its exports/registration, and its stub test
   once existing configs finish migrating to `pt2` or `onnx`.
+
+## 2027-01-02
+
+### Hybrid Muon + AdamW Optimizer
+- **Why:** PyTorch 2.16 ships `torch.optim.Muon` (Newton-Schulz orthogonalized updates for 2D weight matrices),
+  which accelerates convergence on vision backbones, while `Muon` accepts only 2D tensors and fails on 1D norms,
+  biases, embeddings, and 4D convolutions if wired directly via `_target_: torch.optim.Muon`.
+- **What's needed:** Add a compact routing wrapper in `training/optimization.py` / `pipeline/optimization.py` sending
+  hidden 2D (and reshaped 4D conv) weights to `Muon` and remaining parameters (biases, 1D norms, embeddings, heads)
+  to `AdamW`, keeping checkpoint save/resume and per-task LR groups consistent.
+
+### Greedy Model Soups and WiSE-FT Weight-Space Ensembling
+- **Why:** Combining compatible checkpoints from an HPO sweep (`keep_checkpoints: all`) or multi-seed runs improves
+  accuracy and OOD robustness with zero extra inference latency (same exported ONNX/TensorRT graph).
+- **What's needed:** Add a post-training/HPO utility that greedily averages compatible checkpoints improving the
+  validation metric (Greedy Model Soup) and supports linear interpolation between pretrained and fine-tuned weights
+  (WiSE-FT).
+
+### Post-Training Probability Calibration (Temperature Scaling & ECE)
+- **Why:** Modern vision backbones (especially ViTs/ConvNeXt and runs with MixUp or ArcFace) produce overconfident
+  probabilities.
+- **What's needed:** Fit a scalar temperature `T` on validation logits (L-BFGS), report ECE/Brier calibration metrics,
+  and optionally fold `logits / T` directly into `DeployableModel` export postprocessing (`softmax`/`sigmoid`) for
+  calibrated ONNX/TensorRT/MNN outputs.
+
+### Modern CV Losses (Asymmetric Loss, LogitNorm, Logit Adjustment, SubCenter ArcFace, SigLIP) (DONE)
+- **Done (2027-01-02):** Added `AsymmetricLoss` (`asymmetric`), `LogitNormLoss` (`logit_norm`),
+  `LogitAdjustmentLoss` (`logit_adjustment`), `sub_centers: int = 1` support in `ArcFaceLoss` (checkpoint-compatible
+  at `sub_centers=1`), and `SigLIPLoss` (`siglip`) in `src/mlfw/losses/`, preserving `ignore_index`, MixUp soft
+  targets, and mixed-precision safety. Added `LabelEncoder.count_classes()` and lazy `Stage.TRAIN`-only
+  `class_priors` auto-injection in `src/mlfw/pipeline/tasks.py` (with explicit YAML override and `class_priors` in
+  `loss_registry.injected_params`).

@@ -27,6 +27,7 @@ from mlfw.core import (
     Category,
     ComponentCatalog,
     ConfigError,
+    DataError,
     DataSource,
     Geometry,
     InputEncoder,
@@ -1920,3 +1921,227 @@ def test_training_compile_runs_train_val_with_ema_and_freeze(tmp_path: Path) -> 
     assert result.best_checkpoint is not None and result.best_checkpoint.exists()
     saved = torch.load(result.best_checkpoint, map_location="cpu", weights_only=False)
     assert not any("_orig_mod" in key for key in saved["state_dict"])
+
+
+def _presplit_binary_config(
+    tmp_path: Path,
+    *,
+    train_labels: list[str],
+    val_labels: list[str],
+    test_labels: list[str],
+    classes: list[str] | None = None,
+) -> ExperimentConfig:
+    split_paths: dict[str, Path] = {}
+    for split_name, labels in (("train", train_labels), ("val", val_labels), ("test", test_labels)):
+        csv_path = tmp_path / f"{split_name}.csv"
+        pd.DataFrame({"feature": [float(i) for i in range(len(labels))], "label": labels}).to_csv(csv_path, index=False)
+        split_paths[split_name] = csv_path
+    return ExperimentConfig.model_validate(
+        {
+            "run": {"name": "logit-adj", "output_dir": tmp_path / "run"},
+            "data": {
+                "source": {"_target_": "table", "path": split_paths},
+                "inputs": {"features": {"_target_": f"{__name__}._VectorEncoder", "column": "feature"}},
+                "loader": {"batch_size": 2, "num_workers": 0},
+            },
+            "model": {"_target_": f"{__name__}._TinyModel"},
+            "tasks": {
+                "label": {
+                    "_target_": "classification",
+                    "target_encoder": {
+                        "_target_": "label",
+                        "column": "label",
+                        "classes": classes or ["cat", "dog"],
+                    },
+                    "loss": {"_target_": "logit_adjustment"},
+                },
+            },
+            "training": {
+                "optimizer": {"_target_": "SGD", "lr": 0.05},
+                "max_epochs": 1,
+                "accelerator": "cpu",
+                "devices": 1,
+            },
+        }
+    )
+
+
+def test_logit_adjustment_validate_and_auto_priors_from_train_split_and_composite(tmp_path: Path) -> None:
+    from mlfw.losses import CompositeLoss, LogitAdjustmentLoss
+
+    config = _presplit_binary_config(
+        tmp_path,
+        train_labels=["cat"] * 8 + ["dog"] * 2,
+        val_labels=["cat"] * 1 + ["dog"] * 9,
+        test_labels=["cat"] * 1 + ["dog"] * 9,
+    )
+    # Static validation passes without class_priors and without reading data files.
+    (tmp_path / "train.csv").unlink()
+    validate_experiment(config)
+
+    config = _presplit_binary_config(
+        tmp_path,
+        train_labels=["cat"] * 8 + ["dog"] * 2,
+        val_labels=["cat"] * 1 + ["dog"] * 9,
+        test_labels=["cat"] * 1 + ["dog"] * 9,
+    )
+    built = build_experiment(config)
+    loss = built.training_module.tasks["label"].loss
+    assert isinstance(loss, LogitAdjustmentLoss)
+    expected_log_priors = torch.tensor([0.8, 0.2], dtype=torch.float32).log()
+    torch.testing.assert_close(loss.log_priors, expected_log_priors)
+
+    # Inside CompositeLoss, logit_adjustment receives the same train-only priors.
+    config.tasks["label"].loss = ComponentConfig.model_validate(
+        {
+            "_target_": "composite",
+            "losses": {
+                "la": {"_target_": "logit_adjustment"},
+                "ce": {"_target_": "cross_entropy"},
+            },
+        }
+    )
+    composite = build_experiment(config).training_module.tasks["label"].loss
+    assert isinstance(composite, CompositeLoss)
+    la_child = composite.losses["la"]
+    assert isinstance(la_child, LogitAdjustmentLoss)
+    torch.testing.assert_close(la_child.log_priors, expected_log_priors)
+
+    # Explicit YAML class_priors overrides auto-priors without disagreement error.
+    config.tasks["label"].loss = ComponentConfig.model_validate(
+        {"_target_": "logit_adjustment", "class_priors": [0.3, 0.7]}
+    )
+    manual_loss = build_experiment(config).training_module.tasks["label"].loss
+    assert isinstance(manual_loss, LogitAdjustmentLoss)
+    torch.testing.assert_close(manual_loss.log_priors, torch.tensor([0.3, 0.7], dtype=torch.float32).log())
+
+    # LabelEncoder.count_classes skips missing cells with ignore_index and rejects them without it.
+    ignoring = LabelEncoder("y", "label", classes=["cat", "dog"], ignore_index=-100)
+    assert ignoring.count_classes(["cat", None, "dog", "cat"]) == [2, 1]
+    strict = LabelEncoder("y", "label", classes=["cat", "dog"])
+    with pytest.raises(DataError, match="missing label"):
+        strict.count_classes(["cat", None, "dog", "cat"])
+
+
+def test_logit_adjustment_rejects_zero_count_train_class_and_mask_without_manual_priors(tmp_path: Path) -> None:
+    from mlfw.losses import LogitAdjustmentLoss
+
+    missing_class_cfg = _presplit_binary_config(
+        tmp_path,
+        train_labels=["cat", "dog"],
+        val_labels=["cat", "bird"],
+        test_labels=["dog"],
+        classes=["cat", "dog", "bird"],
+    )
+    with pytest.raises(ConfigError, match="bird"):
+        build_experiment(missing_class_cfg)
+
+    seg_cfg = _mask_config(tmp_path)
+    seg_cfg.tasks["seg"].target_encoder = ComponentConfig(target="mask", column="img", classes=["bg", "fg"])
+    seg_cfg.tasks["seg"].loss = ComponentConfig(target="logit_adjustment")
+    with pytest.raises(ConfigError, match="class_priors"):
+        build_experiment(seg_cfg)
+
+    seg_cfg.tasks["seg"].loss = ComponentConfig(target="logit_adjustment", class_priors=[0.8, 0.2])
+    seg_loss = build_experiment(seg_cfg).training_module.tasks["seg"].loss
+    assert isinstance(seg_loss, LogitAdjustmentLoss)
+    torch.testing.assert_close(seg_loss.log_priors, torch.tensor([0.8, 0.2], dtype=torch.float32).log())
+
+    binary_cfg = _presplit_binary_config(
+        tmp_path,
+        train_labels=["cat", "dog"] * 2,
+        val_labels=["cat", "dog"],
+        test_labels=["cat", "dog"],
+    )
+    binary_cfg.tasks["label"] = TaskConfig.model_validate(
+        {
+            "_target_": "binary_classification",
+            "target_encoder": {"_target_": "label", "column": "label", "classes": ["cat", "dog"]},
+            "loss": {"_target_": "logit_adjustment", "class_priors": [0.8, 0.2]},
+        }
+    )
+    with pytest.raises(ConfigError, match="LogitAdjustmentLoss"):
+        build_experiment(binary_cfg)
+
+    multilabel_cfg = _presplit_binary_config(
+        tmp_path,
+        train_labels=["cat", "dog"] * 2,
+        val_labels=["cat", "dog"],
+        test_labels=["cat", "dog"],
+    )
+    multilabel_cfg.tasks["label"] = TaskConfig.model_validate(
+        {
+            "_target_": "multilabel",
+            "target_encoder": {"_target_": "multilabel", "column": "label", "classes": ["cat", "dog"]},
+            "loss": {"_target_": "logit_adjustment", "class_priors": [0.8, 0.2]},
+        }
+    )
+    with pytest.raises(ConfigError, match="LogitAdjustmentLoss"):
+        build_experiment(multilabel_cfg)
+
+
+def test_modern_losses_validate_across_supported_tasks(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.tasks = {
+        "tags": TaskConfig.model_validate(
+            {
+                "_target_": "multilabel",
+                "target_encoder": {"_target_": "multilabel", "column": "label", "classes": ["negative", "positive"]},
+                "loss": {"_target_": "asymmetric"},
+            }
+        ),
+        "cls": TaskConfig.model_validate(
+            {
+                "_target_": "classification",
+                "target_encoder": {"_target_": "label", "column": "label", "classes": ["negative", "positive"]},
+                "loss": {"_target_": "logit_norm"},
+            }
+        ),
+        "metric": TaskConfig.model_validate(
+            {
+                "_target_": "metric_learning",
+                "embedding_dim": 8,
+                "target_encoder": {"_target_": "label", "column": "label", "classes": ["negative", "positive"]},
+                "loss": {"_target_": "arcface", "sub_centers": 3},
+            }
+        ),
+        "contrast": TaskConfig.model_validate(
+            {
+                "_target_": "contrastive",
+                "embedding_dim": 8,
+                "loss": {"_target_": "siglip"},
+            }
+        ),
+    }
+    validate_experiment(config)
+
+
+def test_logit_adjustment_rejects_missing_train_split_without_manual_priors(tmp_path: Path) -> None:
+    from mlfw.core import DatasetInfo
+    from mlfw.data import PreparedData
+    from mlfw.pipeline.data import InputGrouping
+    from mlfw.pipeline.tasks import build_tasks
+
+    config = _presplit_binary_config(
+        tmp_path,
+        train_labels=["cat", "dog"],
+        val_labels=["cat", "dog"],
+        test_labels=["cat", "dog"],
+    )
+    catalog = load_builtin_packages(ComponentCatalog())
+    encoder = LabelEncoder("label", "label", classes=["cat", "dog"])
+    test_dataset = TableDataset(
+        pd.DataFrame({"feature": [0.0, 1.0], "label": ["cat", "dog"]}),
+        inputs={"features": _VectorEncoder("feature")},
+        targets={"label": encoder},
+    )
+    prepared = PreparedData(
+        datasets={Stage.TEST: test_dataset},
+        info=DatasetInfo(
+            inputs={"features": InputInfo(name="features", modality=Modality.TEXT)},
+            targets={"label": encoder.describe()},
+            split_sizes={Stage.TEST: 2},
+        ),
+    )
+    with pytest.raises(ConfigError, match=r"class_priors.*train"):
+        build_tasks(config, catalog, prepared=prepared, grouping=InputGrouping(), active_stages=(Stage.TEST,))

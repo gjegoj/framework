@@ -55,10 +55,11 @@ class CosineArcFaceLoss(nn.Module):
 
 @loss_registry.register("arcface")
 class ArcFaceLoss(nn.Module):
-    """ArcFace angular-margin loss owning trainable class prototypes ``(num_classes, embedding_dim)``.
+    """ArcFace angular-margin loss owning trainable class prototypes (with optional SubCenter support).
 
     Prototypes are trained alongside the model and saved in checkpoints, while model export ships only
-    the backbone and embedding head without training identities.
+    the backbone and embedding head without training identities. When ``sub_centers == 1``, prototypes
+    keep shape ``(num_classes, embedding_dim)`` for full checkpoint compatibility.
 
     Args:
         num_classes (int): Number of training identities (injected via ``loss_kwargs``).
@@ -66,6 +67,7 @@ class ArcFaceLoss(nn.Module):
         margin (float): Angular margin in radians in ``[0, pi)``. Defaults to ``0.5``.
         scale (float): Logit temperature multiplier ``> 0``. Defaults to ``64.0``.
         ignore_index (int | None): Optional integer target index excluded from the loss.
+        sub_centers (int): Number of trainable sub-centers per class (``>= 1``). Defaults to ``1``.
     """
 
     requires_hard_targets: ClassVar[bool] = True
@@ -77,6 +79,8 @@ class ArcFaceLoss(nn.Module):
         margin: float = 0.5,
         scale: float = 64.0,
         ignore_index: int | None = None,
+        *,
+        sub_centers: int = 1,
     ) -> None:
         super().__init__()
         if num_classes < 2 or embedding_dim < 1:
@@ -84,13 +88,16 @@ class ArcFaceLoss(nn.Module):
                 f"ArcFaceLoss requires num_classes >= 2 and embedding_dim >= 1, "
                 f"got num_classes={num_classes!r}, embedding_dim={embedding_dim!r}."
             )
+        if sub_centers < 1:
+            raise ConfigError(f"ArcFaceLoss requires sub_centers >= 1, got sub_centers={sub_centers!r}.")
         self.num_classes = num_classes
         self.embedding_dim = embedding_dim
+        self.sub_centers = sub_centers
         self.margin = _validate_margin(margin, context="ArcFaceLoss")
         self.scale = _validate_scale(scale, context="ArcFaceLoss")
         self.ignore_index = ignore_index
 
-        self.prototypes = nn.Parameter(torch.empty(self.num_classes, self.embedding_dim))
+        self.prototypes = nn.Parameter(torch.empty(self.num_classes * self.sub_centers, self.embedding_dim))
         nn.init.xavier_uniform_(self.prototypes)
 
     def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
@@ -101,6 +108,8 @@ class ArcFaceLoss(nn.Module):
             )
         with torch.autocast(device_type=outputs.device.type, enabled=False):
             cosines = F.normalize(outputs.float(), dim=1) @ F.normalize(self.prototypes.float(), dim=-1).T
+            if self.sub_centers > 1:
+                cosines = cosines.view(outputs.shape[0], self.num_classes, self.sub_centers).max(dim=2).values
         return _angular_margin_loss(
             cosines,
             targets,

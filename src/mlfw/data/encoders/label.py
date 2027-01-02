@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pandas as pd
@@ -103,6 +103,30 @@ class LabelEncoder(TargetEncoder):
             return torch.tensor(self.ignore_index, dtype=torch.long)
         idx = lookup_class(normalize_label(value), self._lookup, context=self._context)
         return torch.tensor(idx, dtype=torch.long)
+
+    def count_classes(self, values: Sequence[Any]) -> list[int]:
+        """Count occurrences of each declared class in ``values``, skipping missing cells when ignored.
+
+        Args:
+            values (Sequence[Any]): Raw label cells aligned with ``self.column``.
+
+        Returns:
+            list[int]: Class counts ordered by ``self.classes``.
+
+        Raises:
+            ConfigError: If ``self.column`` is ``None``.
+            DataError: If a cell is missing without ``ignore_index`` or not in ``self.classes``.
+        """
+        if self.column is None:
+            raise ConfigError(f"{self._context}: column is None; cannot read table data.")
+        counts = [0] * len(self.classes)
+        for raw in values:
+            if is_missing(raw):
+                if self.ignore_index is None:
+                    self._raise_missing()
+                continue
+            counts[lookup_class(normalize_label(raw), self._lookup, context=self._context)] += 1
+        return counts
 
     def _raise_missing(self) -> None:
         raise DataError(

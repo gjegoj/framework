@@ -8,9 +8,16 @@ from segmentation_models_pytorch import losses as smp_losses
 from torch import nn
 
 from mlfw.core import ConfigError
-from mlfw.losses.classification import BinaryCrossEntropyLoss, CrossEntropyLoss, FocalLoss
+from mlfw.losses.classification import (
+    AsymmetricLoss,
+    BinaryCrossEntropyLoss,
+    CrossEntropyLoss,
+    FocalLoss,
+    LogitAdjustmentLoss,
+    LogitNormLoss,
+)
 from mlfw.losses.composite import CompositeLoss, iter_loss_terms
-from mlfw.losses.contrastive import ContrastiveLoss, InfoNCELoss, NTXentLoss, TripletMarginLoss
+from mlfw.losses.contrastive import ContrastiveLoss, InfoNCELoss, NTXentLoss, SigLIPLoss, TripletMarginLoss
 from mlfw.losses.distillation import CosineDistanceLoss, DistillationLoss, LogitKLLoss
 from mlfw.losses.hierarchical import HierarchicalLoss
 from mlfw.losses.metric_learning import ArcFaceLoss, CosineArcFaceLoss
@@ -30,6 +37,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ArcFaceLoss",
+    "AsymmetricLoss",
     "BinaryCrossEntropyLoss",
     "BinnedRegressionLoss",
     "CompositeLoss",
@@ -43,11 +51,14 @@ __all__ = [
     "HLGaussLoss",
     "HierarchicalLoss",
     "InfoNCELoss",
+    "LogitAdjustmentLoss",
     "LogitKLLoss",
+    "LogitNormLoss",
     "MarginRankingLoss",
     "NTXentLoss",
     "RankNetLoss",
     "RankingLoss",
+    "SigLIPLoss",
     "TripletMarginLoss",
     "TwoHotLoss",
     "as_bin_centers",
@@ -62,7 +73,16 @@ __all__ = [
 
 _SYMMETRIC_TORCH_DISTANCES = (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss)
 _SMP_MASK_LOSSES = (smp_losses.DiceLoss, smp_losses.JaccardLoss)
-_MASK_LOSSES = (CrossEntropyLoss, BinaryCrossEntropyLoss, FocalLoss, HierarchicalLoss, *_SMP_MASK_LOSSES)
+_MASK_LOSSES = (
+    AsymmetricLoss,
+    CrossEntropyLoss,
+    BinaryCrossEntropyLoss,
+    FocalLoss,
+    HierarchicalLoss,
+    LogitAdjustmentLoss,
+    LogitNormLoss,
+    *_SMP_MASK_LOSSES,
+)
 
 
 def handles_all_ignored(loss: nn.Module, *, ignore_index: int) -> bool:
@@ -127,6 +147,26 @@ def validate_supervised_loss(
             raise ConfigError(
                 f"{context} does not accept raw torch.nn.BCEWithLogitsLoss at {path}. "
                 "Use '_target_: bce' for shape alignment and ignore_index support."
+            )
+        if effective_mode == "multiclass" and isinstance(term, AsymmetricLoss):
+            raise ConfigError(
+                f"{context} does not accept AsymmetricLoss at {path}: "
+                "requires logit_mode='binary' or 'multilabel', got 'multiclass'."
+            )
+        if effective_mode in ("binary", "multilabel") and isinstance(term, (LogitNormLoss, LogitAdjustmentLoss)):
+            raise ConfigError(
+                f"{context} does not accept {type(term).__name__} at {path}: "
+                f"requires logit_mode='multiclass', got {effective_mode!r}."
+            )
+        if (
+            target_info is not None
+            and isinstance(term, LogitAdjustmentLoss)
+            and target_info.num_classes is not None
+            and term.num_classes != target_info.num_classes
+        ):
+            raise ConfigError(
+                f"{context} at {path}: LogitAdjustmentLoss has {term.num_classes} classes, "
+                f"expected {target_info.num_classes} to match task target."
             )
         if (target_info is not None or effective_mode is not None) and isinstance(term, HierarchicalLoss):
             if effective_mode != "multiclass":

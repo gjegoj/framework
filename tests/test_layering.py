@@ -12,7 +12,6 @@ MLVIZ_ROOT = Path(__file__).resolve().parents[1] / "src" / "mlviz"
 
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "core": set(),
-    "visualization": set(),
     "config": {"core"},
     "losses": {"core"},
     "metrics": {"core"},
@@ -23,7 +22,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "tasks": {"core", "losses", "metrics"},
     "training": {"core", "data", "tasks", "metrics"},
     "export": {"core", "models"},
-    "callbacks": {"core", "visualization"},
+    "callbacks": {"core"},
     "pipeline": {
         "core",
         "config",
@@ -40,7 +39,6 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     },
     "hpo": {"core", "config", "pipeline", "tracking"},
     "cli": {"core", "config", "pipeline", "hpo"},
-    "api": {"core", "config", "pipeline"},
 }
 
 TOKEN_PATTERN = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
@@ -176,22 +174,6 @@ def test_config_is_independent_of_ml_frameworks() -> None:
             root = mod.split(".")[0]
             if root in forbidden:
                 violations.append(f"{path.relative_to(SRC_ROOT)}: ML framework leaked into src/mlfw/config ('{mod}')")
-    assert not violations, "\n".join(violations)
-
-
-def test_visualization_is_isolated_to_stdlib_and_numpy() -> None:
-    viz_dir = SRC_ROOT / "visualization"
-    if not viz_dir.exists():
-        return
-    allowed_roots = set(sys.stdlib_module_names) | {"numpy", "__future__"}
-    violations: list[str] = []
-    for path in sorted(viz_dir.rglob("*.py")):
-        for mod in _extract_imports(path):
-            if mod == "mlfw.visualization" or mod.startswith("mlfw.visualization."):
-                continue
-            root = mod.split(".")[0]
-            if root not in allowed_roots:
-                violations.append(f"{path.relative_to(SRC_ROOT)}: forbidden import '{mod}' in visualization")
     assert not violations, "\n".join(violations)
 
 

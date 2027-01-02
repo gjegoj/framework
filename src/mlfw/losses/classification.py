@@ -230,6 +230,179 @@ class FocalLoss(nn.Module):
         return _masked_mean(loss, valid)
 
 
+@loss_registry.register("asymmetric")
+class AsymmetricLoss(nn.Module):
+    """Asymmetric focusing loss with negative probability shifting for imbalanced binary and multilabel tasks.
+
+    Implements Ridnik et al. (ICCV 2021) using separate focusing exponents for positives and negatives and
+    optional hard thresholding (``clip``) on easy negative probabilities.
+
+    Args:
+        gamma_neg (float): Negative focusing exponent ``>= 0.0``. Defaults to ``4.0``.
+        gamma_pos (float): Positive focusing exponent ``>= 0.0``. Defaults to ``1.0``.
+        clip (float): Probability shift/threshold for negative examples in ``[0.0, 1.0)``. Defaults to ``0.05``.
+        ignore_index (int | None): Optional integer target value excluded from the loss.
+    """
+
+    def __init__(
+        self,
+        gamma_neg: float = 4.0,
+        gamma_pos: float = 1.0,
+        clip: float = 0.05,
+        ignore_index: int | None = None,
+    ) -> None:
+        super().__init__()
+        if not math.isfinite(gamma_neg) or gamma_neg < 0.0:
+            raise ConfigError(f"AsymmetricLoss: gamma_neg must be a finite number >= 0.0, got {gamma_neg!r}.")
+        if not math.isfinite(gamma_pos) or gamma_pos < 0.0:
+            raise ConfigError(f"AsymmetricLoss: gamma_pos must be a finite number >= 0.0, got {gamma_pos!r}.")
+        if not 0.0 <= clip < 1.0:
+            raise ConfigError(f"AsymmetricLoss: clip must be in [0.0, 1.0), got {clip!r}.")
+        self.gamma_neg = float(gamma_neg)
+        self.gamma_pos = float(gamma_pos)
+        self.clip = float(clip)
+        self.ignore_index = ignore_index
+
+    def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
+        """Compute asymmetric loss over valid entries, returning 0 with live grad if all ignored."""
+        if outputs.dtype in (torch.float16, torch.bfloat16):
+            outputs = outputs.float()
+        logits, target_probs, valid = _prepare_binary_inputs(
+            outputs,
+            targets,
+            ignore_index=self.ignore_index,
+            context="AsymmetricLoss",
+        )
+        probs = logits.sigmoid()
+        pos_weight: Tensor | float = (
+            1.0 if self.gamma_pos == 0.0 else (1.0 - probs).clamp_min(_PT_EPS) ** self.gamma_pos
+        )
+        pos_loss = -target_probs * pos_weight * F.logsigmoid(logits)
+
+        if self.clip == 0.0:
+            neg_weight: Tensor | float = 1.0 if self.gamma_neg == 0.0 else probs.clamp_min(_PT_EPS) ** self.gamma_neg
+            neg_loss = -(1.0 - target_probs) * neg_weight * F.logsigmoid(-logits)
+        else:
+            p_m = (probs - self.clip).clamp_min(0.0)
+            log_neg = (1.0 - p_m).clamp_min(_PT_EPS).log()
+            # Guard 0 * inf = NaN in backward for fractional gamma_neg (0 < gamma_neg < 1) when p_m == 0.
+            neg_weight = (
+                1.0 if self.gamma_neg == 0.0 else torch.where(p_m > 0.0, p_m.clamp_min(_PT_EPS) ** self.gamma_neg, 0.0)
+            )
+            neg_loss = -(1.0 - target_probs) * neg_weight * log_neg
+
+        loss = pos_loss + neg_loss
+        if valid is None:
+            return loss.mean()
+        return _masked_mean(loss, valid)
+
+
+@loss_registry.register("logit_norm")
+class LogitNormLoss(nn.Module):
+    """Cross-entropy over L2-normalized logits divided by temperature (Wei et al., ICML 2022).
+
+    Reduces overconfidence and improves robustness to label noise by making predictions invariant to
+    positive logit scaling while preserving exact zero-row stability under mixed precision.
+
+    Args:
+        temperature (float): Positive scaling temperature with finite float32 reciprocal. Defaults to ``0.04``.
+        weight (Tensor | None): Optional per-class weight tensor forwarded to ``CrossEntropyLoss``.
+        ignore_index (int): Integer class index excluded from the loss. Defaults to ``-100``.
+        label_smoothing (float): Label smoothing factor in ``[0.0, 1.0]``. Defaults to ``0.0``.
+    """
+
+    def __init__(
+        self,
+        temperature: float = 0.04,
+        weight: Tensor | None = None,
+        ignore_index: int = -100,
+        label_smoothing: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if not math.isfinite(temperature) or temperature <= 0.0:
+            raise ConfigError(f"LogitNormLoss: temperature must be a finite positive number, got {temperature!r}.")
+        value = float(temperature)
+        reciprocal = torch.tensor(1.0 / value, dtype=torch.float32).item()
+        if not math.isfinite(reciprocal) or reciprocal <= 0.0:
+            raise ConfigError(
+                "LogitNormLoss: temperature must have a finite positive float32 reciprocal (1 / temperature), "
+                f"got {temperature!r}.",
+            )
+        self.temperature = value
+        self.ignore_index = ignore_index
+        self._ce = CrossEntropyLoss(weight=weight, ignore_index=ignore_index, label_smoothing=label_smoothing)
+
+    def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
+        """Compute logit-normalized cross-entropy over 2D ``(B, C)`` or spatial ``(B, C, ...)`` logits."""
+        if outputs.ndim < 2 or outputs.shape[1] < 2:
+            raise DataError(
+                f"LogitNormLoss requires outputs with at least 2 dimensions and 2 channels, "
+                f"got shape {tuple(outputs.shape)}.",
+            )
+        with torch.autocast(device_type=outputs.device.type, enabled=False):
+            logits_f32 = outputs.float()
+            normalized = F.normalize(logits_f32, dim=1, eps=_PT_EPS)
+            nonzero = (logits_f32 != 0).any(dim=1, keepdim=True)
+            safe_norm = torch.where(nonzero, normalized, 0.0)
+            return self._ce.forward(safe_norm / self.temperature, targets)
+
+
+@loss_registry.register("logit_adjustment")
+class LogitAdjustmentLoss(nn.Module):
+    """Cross-entropy with prior-adjusted logits for long-tail multiclass classification (Menon et al., ICLR 2021).
+
+    Adds ``tau * log(priors)`` to the raw logits before computing cross-entropy. Accepts either normalized
+    class probabilities or raw positive class counts and normalizes them into the ``log_priors`` buffer.
+
+    Args:
+        class_priors (Sequence[float]): Sequence of at least 2 finite strictly positive probabilities or counts.
+        tau (float): Adjustment strength ``>= 0.0`` (``0.0`` reduces to standard cross-entropy). Defaults to ``1.0``.
+        ignore_index (int): Integer class index excluded from the loss. Defaults to ``-100``.
+        label_smoothing (float): Label smoothing factor in ``[0.0, 1.0]``. Defaults to ``0.0``.
+    """
+
+    log_priors: Tensor
+
+    def __init__(
+        self,
+        class_priors: Sequence[float],
+        tau: float = 1.0,
+        ignore_index: int = -100,
+        label_smoothing: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if not math.isfinite(tau) or tau < 0.0:
+            raise ConfigError(f"LogitAdjustmentLoss: tau must be a finite number >= 0.0, got {tau!r}.")
+        values = list(class_priors)
+        if len(values) < 2:
+            raise ConfigError(
+                f"LogitAdjustmentLoss: class_priors must contain at least 2 entries, got {len(values)}.",
+            )
+        for item in values:
+            if not math.isfinite(item) or item <= 0.0:
+                raise ConfigError(
+                    f"LogitAdjustmentLoss: class_priors entries must be finite positive numbers, got {item!r}.",
+                )
+        raw = torch.tensor([float(value) for value in values], dtype=torch.float32)
+        priors = raw / raw.sum()
+        self.register_buffer("log_priors", priors.log())
+        self.tau = float(tau)
+        self.ignore_index = ignore_index
+        self.num_classes = len(values)
+        self._ce = CrossEntropyLoss(ignore_index=ignore_index, label_smoothing=label_smoothing)
+
+    def forward(self, outputs: Tensor, targets: Tensor) -> Tensor:
+        """Compute logit-adjusted cross-entropy over 2D ``(B, C)`` or spatial ``(B, C, ...)`` logits."""
+        if outputs.ndim < 2 or outputs.shape[1] != self.num_classes:
+            raise DataError(
+                f"LogitAdjustmentLoss expected {self.num_classes} channels on dim 1, got shape {tuple(outputs.shape)}.",
+            )
+        with torch.autocast(device_type=outputs.device.type, enabled=False):
+            priors_view = self.log_priors.float().view(1, -1, *([1] * (outputs.ndim - 2)))
+            adjusted = outputs.float() + self.tau * priors_view
+            return self._ce.forward(adjusted, targets)
+
+
 def _masked_mean(values: Tensor, valid: Tensor) -> Tensor:
     """Mean over entries where ``valid`` is True without host-device sync; returns 0 with live grad if none valid."""
     masked = torch.where(valid, values, 0.0)

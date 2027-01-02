@@ -136,3 +136,59 @@ def test_cosine_head_and_cosine_arcface_work_with_2d_and_pooled_4d_features() ->
 
     with pytest.raises(ConfigError, match="embedding_dim"):
         CosineHead(in_features=8, out_features=3, embedding_dim=0)
+
+
+def test_arcface_sub_centers_preserves_default_shape_and_uses_max_subcenter() -> None:
+    torch.manual_seed(0)
+    default_loss = ArcFaceLoss(num_classes=4, embedding_dim=6, margin=0.2, scale=16.0)
+    explicit_one = ArcFaceLoss(num_classes=4, embedding_dim=6, margin=0.2, scale=16.0, sub_centers=1)
+    assert default_loss.prototypes.shape == (4, 6)
+    assert list(default_loss.state_dict().keys()) == ["prototypes"]
+    assert explicit_one.prototypes.shape == (4, 6)
+    assert list(explicit_one.state_dict().keys()) == ["prototypes"]
+    explicit_one.prototypes.data.copy_(default_loss.prototypes.data)
+
+    sample_emb = torch.randn(5, 6)
+    sample_labels = torch.tensor([0, 1, 2, 3, 1])
+    torch.testing.assert_close(default_loss(sample_emb, sample_labels), explicit_one(sample_emb, sample_labels))
+
+    # Multi sub-center matches manual max over each class's sub-centers.
+    sub_loss = ArcFaceLoss(num_classes=3, embedding_dim=4, sub_centers=3, margin=0.0, scale=16.0, ignore_index=255)
+    assert sub_loss.prototypes.shape == (9, 4)
+    emb = torch.randn(5, 4)
+    targets = torch.tensor([0, 2, 1, 0, 2])
+    cos_all = F.normalize(emb, dim=1) @ F.normalize(sub_loss.prototypes, dim=-1).T
+    expected = F.cross_entropy(cos_all.view(5, 3, 3).max(dim=2).values * 16.0, targets)
+    torch.testing.assert_close(sub_loss(emb, targets), expected, atol=1e-5, rtol=1e-5)
+
+    # Single-row backward sends gradient only to the winning sub-center per class.
+    single_emb = torch.randn(1, 4, requires_grad=True)
+    sub_loss.zero_grad()
+    single_cos = F.normalize(single_emb.detach(), dim=1) @ F.normalize(sub_loss.prototypes.detach(), dim=-1).T
+    winners = single_cos.view(3, 3).argmax(dim=1)
+    loss_val = sub_loss(single_emb, torch.tensor([1]))
+    loss_val.backward()
+    assert sub_loss.prototypes.grad is not None
+    grad_by_class = sub_loss.prototypes.grad.view(3, 3, 4)
+    for class_idx in range(3):
+        winner = int(winners[class_idx].item())
+        for sub_idx in range(3):
+            row_grad = grad_by_class[class_idx, sub_idx]
+            if sub_idx == winner:
+                assert row_grad.abs().sum().item() > 0.0
+            else:
+                torch.testing.assert_close(row_grad, torch.zeros_like(row_grad), rtol=0.0, atol=0.0)
+
+    # bfloat16 autocast and ignore_index=255 stay finite; all-ignored returns 0.0.
+    bf16_emb = torch.randn(4, 4, dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        bf16_loss = sub_loss(bf16_emb, torch.tensor([0, 255, 2, 1]))
+    assert torch.isfinite(bf16_loss)
+    bf16_loss.backward()
+    assert bf16_emb.grad is not None and torch.isfinite(bf16_emb.grad).all()
+    all_ignored = sub_loss(torch.randn(3, 4), torch.tensor([255, 255, 255]))
+    assert all_ignored.item() == 0.0
+
+    for bad_sub_centers in (0, -2):
+        with pytest.raises(ConfigError, match="sub_centers"):
+            ArcFaceLoss(num_classes=3, embedding_dim=4, sub_centers=bad_sub_centers)

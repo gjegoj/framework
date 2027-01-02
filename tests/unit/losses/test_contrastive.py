@@ -7,15 +7,17 @@ from typing import Any
 
 import pytest
 import torch
+import torch.nn.functional as F  # noqa: N812
 
 from mlfw.core import ConfigError, DataError
-from mlfw.losses import InfoNCELoss, NTXentLoss, TripletMarginLoss, loss_registry
+from mlfw.losses import InfoNCELoss, NTXentLoss, SigLIPLoss, TripletMarginLoss, loss_registry
 
 
 def test_contrastive_losses_are_registered() -> None:
     assert loss_registry.get("triplet_margin") is TripletMarginLoss
     assert loss_registry.get("nt_xent") is NTXentLoss
     assert loss_registry.get("info_nce") is InfoNCELoss
+    assert loss_registry.get("siglip") is SigLIPLoss
 
 
 def test_in_batch_losses_match_closed_form_on_identity_and_symmetry() -> None:
@@ -234,3 +236,76 @@ def test_triplet_forbids_broadcasting_or_mismatched_inputs(negative: torch.Tenso
 def test_triplet_requires_three_positional_tensors() -> None:
     with pytest.raises(DataError, match="three"):
         TripletMarginLoss()(torch.eye(2), torch.eye(2))
+
+
+def test_siglip_matches_closed_form_learnable_and_fixed_params_fp16_and_validation() -> None:
+    loss_fn = SigLIPLoss(temperature=0.5, bias=-1.0, learnable_temperature=True, learnable_bias=True)
+    assert loss_fn.uses_in_batch_negatives is True
+    assert list(loss_fn.state_dict().keys()) == ["log_scale", "bias"]
+
+    eye = torch.eye(3, dtype=torch.float32)
+    rand_u = torch.tensor([[1.0, 0.2, -0.3], [0.1, 0.9, 0.4], [-0.7, 0.3, 0.6]])
+    rand_v = torch.tensor([[0.8, 0.1, -0.2], [-0.1, 0.95, 0.3], [-0.6, 0.4, 0.5]])
+    for first, second in ((eye, eye), (rand_u, rand_v)):
+        u = F.normalize(first, dim=1, eps=1e-12)
+        v = F.normalize(second, dim=1, eps=1e-12)
+        labels = 2.0 * torch.eye(first.shape[0]) - 1.0
+        expected = -F.logsigmoid(labels * ((u @ v.T) * 2.0 - 1.0)).sum() / first.shape[0]
+        actual = loss_fn(first, second)
+        assert actual.ndim == 0 and actual.dtype is torch.float32
+        torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+
+    # Both learnable parameters receive gradients, and log_scale clamps at log(100).
+    loss_fn.zero_grad()
+    loss_fn(rand_u, rand_v).backward()
+    assert loss_fn.log_scale is not None and loss_fn.log_scale.grad is not None
+    assert loss_fn.bias is not None and loss_fn.bias.grad is not None
+    assert loss_fn.log_scale.grad.abs().item() > 0.0
+    assert loss_fn.bias.grad.abs().item() > 0.0
+
+    with torch.no_grad():
+        loss_fn.log_scale.fill_(math.log(100.0) + 5.0)
+        loss_fn.bias.fill_(-2.5)
+    loss_fn.zero_grad()
+    clamped = loss_fn(rand_u, rand_v)
+    fixed_cap = SigLIPLoss(
+        temperature=0.01,
+        bias=-2.5,
+        learnable_temperature=False,
+        learnable_bias=False,
+    )
+    assert fixed_cap.state_dict() == {}
+    torch.testing.assert_close(clamped, fixed_cap(rand_u, rand_v), rtol=1e-6, atol=1e-6)
+    clamped.backward()
+    assert loss_fn.log_scale.grad is not None and loss_fn.log_scale.grad.item() == 0.0
+
+    # Layout validation.
+    with pytest.raises(ConfigError, match="two aligned embeddings"):
+        loss_fn.validate_layout(num_embeddings=3, embedding_dim=4)
+    with pytest.raises(ConfigError, match="embedding_dim >= 2"):
+        loss_fn.validate_layout(num_embeddings=2, embedding_dim=1)
+
+    # Zero row in fp16 under bfloat16 autocast gives finite loss and exact zero grad on that row.
+    zero_first = torch.tensor([[0.0, 0.0], [1.0, 0.0]], dtype=torch.float16, requires_grad=True)
+    zero_second = torch.eye(2, dtype=torch.float16, requires_grad=True)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        fp16_loss = fixed_cap(zero_first, zero_second)
+    assert fp16_loss.dtype is torch.float32 and torch.isfinite(fp16_loss)
+    fp16_loss.backward()
+    assert zero_first.grad is not None and torch.isfinite(zero_first.grad).all()
+    torch.testing.assert_close(zero_first.grad[0], torch.zeros(2, dtype=torch.float16), rtol=0.0, atol=0.0)
+
+    # Singleton batch raises DataError.
+    with pytest.raises(DataError, match="at least 2 samples"):
+        fixed_cap(torch.randn(1, 2), torch.randn(1, 2))
+
+    # Parameter validation.
+    invalid_kwargs: tuple[tuple[dict[str, Any], str], ...] = (
+        ({"temperature": 0.0}, "temperature"),
+        ({"temperature": 0.005, "learnable_temperature": True}, r"0\.01"),
+        ({"bias": float("nan")}, "bias"),
+        ({"bias": float("inf")}, "bias"),
+    )
+    for kwargs, pattern in invalid_kwargs:
+        with pytest.raises(ConfigError, match=pattern):
+            SigLIPLoss(**kwargs)

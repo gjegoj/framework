@@ -125,6 +125,76 @@ class InfoNCELoss(ContrastiveLoss):
             return 0.5 * (F.cross_entropy(logits, targets) + F.cross_entropy(logits.T, targets))
 
 
+@loss_registry.register("siglip")
+class SigLIPLoss(ContrastiveLoss):
+    """Pairwise sigmoid contrastive loss (SigLIP, Zhai et al., ICCV 2023) over aligned view embeddings.
+
+    Computes ``-logsigmoid(labels * (S * scale + bias)).sum() / B`` where ``labels`` is ``+1`` on the
+    diagonal and ``-1`` off-diagonal over cosine similarities ``S`` between the two view groups.
+
+    Args:
+        temperature (float): Positive initial (or fixed) temperature ``T``. Must be ``>= 0.01``
+            when ``learnable_temperature=True`` so the initial scale respects the ``100`` cap.
+            Defaults to ``0.1``.
+        bias (float): Finite initial (or fixed) logit bias. Defaults to ``-10.0``.
+        learnable_temperature (bool): Whether to optimize ``log_scale`` (clamped at ``log(100)``).
+            Defaults to ``True``.
+        learnable_bias (bool): Whether to optimize ``bias``. Defaults to ``True``.
+    """
+
+    uses_in_batch_negatives = True
+
+    def __init__(
+        self,
+        temperature: float = 0.1,
+        bias: float = -10.0,
+        learnable_temperature: bool = True,
+        learnable_bias: bool = True,
+    ) -> None:
+        super().__init__()
+        validated_temperature = _validate_temperature(
+            temperature,
+            min_value=_MIN_LEARNABLE_TEMPERATURE if learnable_temperature else None,
+            context="SigLIPLoss",
+        )
+        if not math.isfinite(bias):
+            raise ConfigError(f"SigLIPLoss.bias must be a finite number, got {bias!r}.")
+        self.log_scale: nn.Parameter | None
+        if learnable_temperature:
+            self.log_scale = nn.Parameter(torch.tensor(math.log(1.0 / validated_temperature), dtype=torch.float32))
+        else:
+            self.log_scale = None
+            self.temperature = validated_temperature
+        self.bias: nn.Parameter | None
+        if learnable_bias:
+            self.bias = nn.Parameter(torch.tensor(float(bias), dtype=torch.float32))
+        else:
+            self.bias = None
+            self.fixed_bias = float(bias)
+
+    def validate_layout(self, *, num_embeddings: int | None, embedding_dim: int, named: bool | None = None) -> None:
+        if num_embeddings not in (None, 2):
+            raise ConfigError("SigLIPLoss requires two aligned embeddings per row.")
+        if embedding_dim < 2:
+            raise ConfigError("SigLIPLoss requires embedding_dim >= 2.")
+
+    def forward(self, *embeddings: Tensor) -> Tensor:
+        """Compute SigLIP loss over two paired view embedding batches ``(B, D)``."""
+        first, second = _pair_embeddings(embeddings, context="SigLIPLoss")
+        with torch.autocast(device_type=first.device.type, enabled=False):
+            first_unit = _normalize_embeddings(first)
+            second_unit = _normalize_embeddings(second)
+            scale: Tensor | float = (
+                self.log_scale.float().clamp(max=_MAX_LOG_SCALE).exp()
+                if self.log_scale is not None
+                else 1.0 / self.temperature
+            )
+            bias_val: Tensor | float = self.bias.float() if self.bias is not None else self.fixed_bias
+            logits = (first_unit @ second_unit.T) * scale + bias_val
+            labels = 2.0 * torch.eye(first_unit.shape[0], device=first_unit.device, dtype=torch.float32) - 1.0
+            return -F.logsigmoid(labels * logits).sum() / first_unit.shape[0]
+
+
 @loss_registry.register("triplet_margin")
 class TripletMarginLoss(ContrastiveLoss):
     """Separate an anchor from a negative by at least the positive distance plus a margin.

@@ -8,9 +8,28 @@ from typing import Any
 
 from torch import nn
 
-from mlfw.config import ComponentConfig, ExperimentConfig, MetricConfig, TaskConfig, instantiate, split_forwarded_losses
-from mlfw.core import Category, ComponentCatalog, ConfigError, FrameworkError, Registry, Stage, TargetInfo, TensorInfo
-from mlfw.data import PreparedData
+from mlfw.config import (
+    ComponentConfig,
+    ExperimentConfig,
+    MetricConfig,
+    TaskConfig,
+    instantiate,
+    read_parameters,
+    resolve_callable,
+    split_forwarded_losses,
+)
+from mlfw.core import (
+    Category,
+    ComponentCatalog,
+    ConfigError,
+    FrameworkError,
+    Registry,
+    RegistryError,
+    Stage,
+    TargetInfo,
+    TensorInfo,
+)
+from mlfw.data import LabelEncoder, PreparedData
 from mlfw.losses import iter_loss_terms
 from mlfw.metrics.results import is_native_plot, matches_metric_key, validate_curve_options
 from mlfw.models import FeatureKey, Model
@@ -60,7 +79,13 @@ def build_tasks(
 
         loss = None
         if task_config.loss is not None:
-            loss = _build_task_loss(task_config.loss, catalog, task_name=task_name, loss_kwargs=task.loss_kwargs())
+            loss = _build_task_loss(
+                task_config.loss,
+                catalog,
+                prepared=prepared,
+                task_name=task_name,
+                loss_kwargs=task.loss_kwargs(),
+            )
         task.set_loss(loss)
         task.lr = task_config.lr
         if getattr(task.loss, "uses_in_batch_negatives", False):
@@ -170,15 +195,56 @@ def _validate_grouped_task(task_name: str, task_config: TaskConfig, *, has_proje
         raise ConfigError(f"Task '{task_name}' requires an explicit loss.")
 
 
+def _accepts_class_priors(term_config: ComponentConfig, registry: Registry[Any]) -> bool:
+    try:
+        factory = resolve_callable(term_config, registry)
+    except ConfigError, RegistryError:
+        return False
+    parameters = read_parameters(factory)
+    return parameters is not None and "class_priors" in parameters
+
+
+def _compute_train_class_priors(prepared: PreparedData, *, task_name: str, path: str) -> list[float]:
+    dataset = prepared.datasets.get(Stage.TRAIN)
+    if dataset is None:
+        raise ConfigError(
+            f"{path}: automatic class_priors requires a '{Stage.TRAIN}' split; provide class_priors explicitly in YAML."
+        )
+    encoder = dataset.targets.get(task_name)
+    if not isinstance(encoder, LabelEncoder) or encoder.column is None:
+        raise ConfigError(
+            f"{path}: automatic class_priors requires LabelEncoder; provide class_priors explicitly in YAML."
+        )
+    counts = encoder.count_classes(dataset.columns[encoder.column])
+    missing = [name for name, count in zip(encoder.classes, counts, strict=True) if count == 0]
+    if missing:
+        raise ConfigError(
+            f"{path}: cannot compute class_priors because training split has 0 samples for class(es) {missing}; "
+            "adjust split or provide class_priors explicitly."
+        )
+    return [float(count) for count in counts]
+
+
 def _build_task_loss(
     loss_config: ComponentConfig,
     catalog: ComponentCatalog,
     *,
+    prepared: PreparedData,
     task_name: str,
     loss_kwargs: Mapping[str, Any],
 ) -> nn.Module:
     path = f"tasks.{task_name}.loss"
     registry = catalog.lookup(Category.LOSSES)
+    cached_priors: list[float] | None = None
+
+    def _term_context(term_config: ComponentConfig, term_path: str) -> dict[str, Any]:
+        nonlocal cached_priors
+        term_kwargs: Mapping[str, Any] = loss_kwargs
+        if "class_priors" not in term_config.extra_kwargs() and _accepts_class_priors(term_config, registry):
+            if cached_priors is None:
+                cached_priors = _compute_train_class_priors(prepared, task_name=task_name, path=term_path)
+            term_kwargs = {**loss_kwargs, "class_priors": cached_priors}
+        return _resolve_task_context(term_config, term_kwargs, term_path)
 
     def _build_loss_term(term_config: ComponentConfig, term_path: str) -> nn.Module:
         split = split_forwarded_losses(term_config, registry, path=term_path)
@@ -188,9 +254,9 @@ def _build_task_loss(
                 child_name: _build_loss_term(child_cfg, f"{term_path}.losses.{child_name}")
                 for child_name, child_cfg in children.items()
             }
-            context = _resolve_task_context(outer, loss_kwargs, term_path)
+            context = _term_context(outer, term_path)
             return instantiate_module(outer, registry, path=term_path, context=context, losses=built_children)
-        context = _resolve_task_context(term_config, loss_kwargs, term_path)
+        context = _term_context(term_config, term_path)
         return instantiate_module(term_config, registry, path=term_path, context=context)
 
     return _build_loss_term(loss_config, path)
